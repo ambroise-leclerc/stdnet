@@ -16,13 +16,18 @@
 #include "features.hpp"
 #include "scheduler.hpp"
 
-#if STDNET_USE_STDEXEC
-
 namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
+// Declared in every configuration (the module exports it whatever the std::execution backend).
 struct task_context {
     using start_scheduler_type = bound_scheduler;
 };
+
+} // namespace stdnet
+
+#if STDNET_USE_STDEXEC
+
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 template <class T = void>
 using task = ex::task<T, task_context>;
