@@ -467,3 +467,22 @@ TEST("tls stream: a stop requested before start completes with set_stopped, not 
     test::drive_until(ctx, [&] { return out.done; });
     CHECK(out.stopped);
 }
+
+TEST("tls listener: destroying a secure listener completes a pending async_accept") {
+    stdnet::io_context ctx;
+    auto params = stdnet::security_parameters{}.local_identity(test_identity());
+    auto l = std::make_unique<stdnet::listener>(
+        ctx, stdnet::preconnection(stdnet::local_endpoint().with_address(stdnet::ip::address_v4::loopback()), {}, params));
+    CHECK(l->secure());
+    test::running accept(stdnet::async_accept(*l));
+    l.reset(); // the waiter is posted; the listener state must outlive its completion
+    test::drive_until(ctx, [&] { return accept.out.done; });
+    CHECK(accept.out.error && *accept.out.error == std::errc::operation_canceled);
+}
+
+TEST("tls listener: a secure listener needs a local identity") {
+    stdnet::io_context ctx;
+    std::error_code ec;
+    stdnet::listener l(ctx, stdnet::preconnection(stdnet::local_endpoint().with_address(stdnet::ip::address_v4::loopback())), ec);
+    CHECK(ec == tls::errc::no_local_identity);
+}

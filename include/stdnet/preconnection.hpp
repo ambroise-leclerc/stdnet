@@ -593,7 +593,13 @@ inline detail::initiate_sender initiate(io_context::scheduler_type sch, preconne
 namespace detail {
 
 // An async_accept on a secure listener, waiting for a connection whose handshake is complete.
+struct listener_state;
+
 struct accept_waiter : op_base {
+    // Keeps the listener state alive until the completion has run: close() (also from the
+    // listener's destructor) posts the pending waiters, which may run after the listener is gone.
+    std::shared_ptr<listener_state> keep;
+    io_context* ctx = nullptr;
     accept_waiter* next_waiter = nullptr;
     bool queued = false;
     std::optional<connection> result;
@@ -950,13 +956,19 @@ struct secure_accept_op : accept_waiter {
     };
     stop_hook<Rcvr, on_stop> hook;
 
-    secure_accept_op(listener_state* s, Rcvr r) : st(s), rcvr(std::move(r)) { complete_fn_ = &do_complete; }
+    secure_accept_op(listener_state* s, Rcvr r) : st(s), rcvr(std::move(r)) {
+        complete_fn_ = &do_complete;
+        ctx = &s->acc.context();
+#if defined(STDNET_LIB_TLS)
+        keep = s->weak_self.lock();
+#endif
+    }
     secure_accept_op(secure_accept_op&&) = delete;
 
     void start() & noexcept {
         if (hook.stop_requested(rcvr)) {
             stopped = true;
-            st->acc.context().post(this);
+            ctx->post(this);
             return;
         }
         hook.arm(rcvr, on_stop{this});
@@ -966,12 +978,13 @@ struct secure_accept_op : accept_waiter {
     }
     static void do_complete(op_base* b) noexcept {
         auto* self = static_cast<secure_accept_op*>(b);
-        if (resume_on_start_context(b, &self->st->acc.context(), self->rcvr, &finish)) return;
+        if (resume_on_start_context(b, self->ctx, self->rcvr, &finish)) return;
         finish(b);
     }
     static void finish(op_base* b) noexcept {
         auto* self = static_cast<secure_accept_op*>(b);
-        self->hook.disarm();
+        self->hook.disarm(); // no more cancel() into the listener state
+        const auto keep = std::move(self->keep); // the state may go once the waiter is delivered
         if (self->stopped) ex::set_stopped(std::move(self->rcvr));
         else if (self->ec) ex::set_error(std::move(self->rcvr), self->ec);
         else ex::set_value(std::move(self->rcvr), std::move(*self->result));

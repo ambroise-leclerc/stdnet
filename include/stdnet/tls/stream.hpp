@@ -416,6 +416,11 @@ struct tls_op {
         timer_stop_.request_stop();
         arrive();
     }
+    // Delivers the result. As P2300 allows, the receiver may destroy this operation state inside
+    // its completion (a secure listener reuses the handshake slot at once, possibly from another
+    // thread): nothing in this object is touched after set_value/set_error/set_stopped, and none
+    // of the callers up the stack (finish, advance, on_io, the child completions) touches it once
+    // arrive() returns.
     void arrive() noexcept {
         if (pending_.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
         outer_cb_.reset();
