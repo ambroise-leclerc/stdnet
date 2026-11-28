@@ -122,9 +122,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
       - run: python3 tests/embedded/run.py --markdown embedded-report.md
-      - run: cat embedded-report.md >> "$GITHUB_STEP_SUMMARY"
+      - run: if [ -f embedded-report.md ]; then cat embedded-report.md >> "$GITHUB_STEP_SUMMARY"; fi
         if: always()
       - uses: actions/upload-artifact@v7
         if: always()
