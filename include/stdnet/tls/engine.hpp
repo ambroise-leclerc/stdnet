@@ -139,9 +139,10 @@ class basic_builtin_engine {
 public:
     static constexpr std::size_t max_record = RecordLimit;
     // A protected record within the advertised limit; unprotected records (a ClientHello, a
-    // ServerHello) are not subject to the limit (RFC 8449 §4) and may take up to 2 KiB.
+    // ServerHello) are not subject to the limit (RFC 8449 §4): they may carry a whole handshake
+    // message up to HandshakeLimit.
     static constexpr std::size_t max_input_record =
-        RecordLimit == detail::max_plaintext ? detail::max_ciphertext : std::max<std::size_t>(RecordLimit + detail::record_overhead, 2048);
+        RecordLimit == detail::max_plaintext ? detail::max_ciphertext : std::max(RecordLimit + detail::record_overhead, HandshakeLimit);
     static constexpr std::size_t input_capacity = detail::record_header + max_input_record;
     static constexpr std::size_t output_capacity = detail::record_header + RecordLimit + 256;
     static constexpr std::size_t max_handshake_message = HandshakeLimit; // ClientHello, server Certificate

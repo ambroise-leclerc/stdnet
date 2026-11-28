@@ -239,8 +239,9 @@ path). Their size comes from two build options, written to `<stdnet/config_site.
   and sends. It is advertised to the peer with the `record_size_limit` extension (RFC 8449), in
   the ClientHello and in the server's EncryptedExtensions; the peer's limit bounds the records sent
   to it. A peer that ignores the extension and sends larger records gets `record_overflow`.
-  Unprotected handshake records (a ClientHello, a ServerHello) are not subject to the limit and may
-  take up to 2 KiB. OpenSSL does not implement RFC 8449 (`-max_send_frag` caps its records);
+  Unprotected handshake records (a ClientHello, a ServerHello) are not subject to the limit: the
+  input buffer also holds one of `STDNET_TLS_MAX_HANDSHAKE` bytes. Without a reduced limit, the
+  content of a record is checked once its padding is removed (at most 2^14 bytes). OpenSSL does not implement RFC 8449 (`-max_send_frag` caps its records);
   mbedTLS does with `MBEDTLS_SSL_RECORD_SIZE_LIMIT`.
 * `STDNET_TLS_MAX_HANDSHAKE` (2048 to 16384, default 16384): the largest handshake message it
   accepts (a ClientHello on a server, the server's Certificate on a client, kept for
@@ -256,12 +257,12 @@ closes; code size of the whole program, without the start-up code's few hundred 
 | Target | Limits (record / handshake) | Code (.text) | Constants (.rodata) | RAM per engine | Peak stack | Heap |
 |---|---|---|---|---|---|---|
 | Cortex-M0+ (RP2040, built only) | 16384 / 16384 | 34.0 KiB | 6.7 KiB | 67.7 KiB | – | – |
-| Cortex-M0+ (RP2040, built only) | 2048 / 4096 | 33.9 KiB | 6.7 KiB | 15.5 KiB | – | – |
+| Cortex-M0+ (RP2040, built only) | 2048 / 4096 | 33.9 KiB | 6.7 KiB | 17.5 KiB | – | – |
 | Cortex-M3 (QEMU mps2-an385) | 16384 / 16384 | 34.8 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
 | Cortex-M4 (QEMU mps2-an386) | 16384 / 16384 | 35.2 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
-| Cortex-M4 (QEMU mps2-an386) | 2048 / 4096 | 35.2 KiB | 6.2 KiB | 15.5 KiB | 3.4 KiB | 1.7 KiB |
+| Cortex-M4 (QEMU mps2-an386) | 2048 / 4096 | 35.2 KiB | 6.2 KiB | 17.5 KiB | 3.4 KiB | 1.7 KiB |
 | Cortex-M33 (QEMU mps2-an505) | 16384 / 16384 | 34.7 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
-| Cortex-M33 (QEMU mps2-an505) | 2048 / 4096 | 34.6 KiB | 6.2 KiB | 15.5 KiB | 3.4 KiB | 1.7 KiB |
+| Cortex-M33 (QEMU mps2-an505) | 2048 / 4096 | 34.6 KiB | 6.2 KiB | 17.5 KiB | 3.4 KiB | 1.7 KiB |
 
 The heap holds the configurations and the credentials (loaded once); the handshakes and records
 do not allocate. The peak stack is the deepest one of the whole run (ECDSA signing on the server).
@@ -269,7 +270,7 @@ The CI job `embedded` prints the full report (every target, both limits) in its 
 
 The code (X25519, P-256 signing and verification, SHA-256, HMAC, ChaCha20-Poly1305, both roles)
 fits the 2 MiB flash of an RP2040 and the 4 MiB of an ESP32 many times over. With the default
-limits, one connection needs 68 KiB of RAM (an RP2040 has 264 KiB); with 2048 / 4096, 15.5 KiB.
+limits, one connection needs 68 KiB of RAM (an RP2040 has 264 KiB); with 2048 / 4096, 17.5 KiB.
 On the ESP32 (Xtensa) only the mbedTLS path is planned; the built-in engine is portable C++ and
 should compile there unchanged, unmeasured.
 

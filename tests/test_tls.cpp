@@ -239,8 +239,8 @@ TEST("tls: record protection refuses oversized records and corrupted tags, accep
     CHECK(receiver.open(view(r).first(5), payload, type, plain) == d::no_error);
     CHECK(type == d::application_data && plain == 1 && payload[0] == 0x70);
 
-    // Padding follows the inner type; the whole TLSInnerPlaintext (content, type and padding) is
-    // limited to 2^14 + 1 bytes (RFC 8446 §5.4), or to the record_size_limit (RFC 8449).
+    // Padding follows the inner type; the content is limited to 2^14 bytes once the padding is
+    // removed, and with a reduced record_size_limit the whole TLSInnerPlaintext is (RFC 8449).
     const auto key = d::expand_label(d::zeros, "key");
     d::nonce iv;
     std::ranges::copy_n(d::expand_label(d::zeros, "iv", {}, 12).begin(), iv.size(), iv.begin());
@@ -261,7 +261,7 @@ TEST("tls: record protection refuses oversized records and corrupted tags, accep
     };
     std::size_t out = 0;
     CHECK(open(d::max_plaintext, 0, out) == d::no_error && out == d::max_plaintext);
-    CHECK(open(d::max_plaintext, 1, out) == tls::errc::record_overflow);
+    CHECK(open(d::max_plaintext, 1, out) == d::no_error && out == d::max_plaintext); // padding beyond 2^14 + 1 tolerated
     CHECK(open(10, 200, out) == d::no_error && out == 10);
     CHECK(open(0, 0, out) == d::no_error && out == 0);
     CHECK(open(d::max_plaintext + 1, 0, out) == tls::errc::record_overflow);
@@ -788,12 +788,14 @@ TEST("tls: the ClientHello's record_size_limit is parsed and checked (RFC 8449)"
     CHECK(d::parse_record_header(hex("1703030211"), true, info, 512 + 17) == d::no_error);
     CHECK(d::parse_record_header(hex("1703030212"), true, info, 512 + 17) == tls::errc::record_overflow);
     CHECK(d::parse_record_header(hex("1603030800"), false, info, 2048) == d::no_error); // unprotected
+    // A ClientHello of 3 KiB (post-quantum key shares) reaches a server with a small record limit.
+    static_assert(tls::basic_builtin_engine<512, 4096>::max_input_record >= 4096);
 }
 
 TEST("tls engine: record_size_limit shrinks the records sent to a constrained peer (RFC 8449)") {
     using small_engine = tls::basic_builtin_engine<512, 4096>;
     static_assert(tls::engine<small_engine>);
-    static_assert(small_engine::input_capacity < 3000 && small_engine::output_capacity < 1000);
+    static_assert(small_engine::input_capacity < 5000 && small_engine::output_capacity < 1000);
     const std::string big(3000, 'x');
     const auto check_records = [](view wire, std::size_t limit) {
         const auto sizes = record_sizes(wire);
@@ -855,6 +857,31 @@ TEST("tls engine: record_size_limit shrinks the records sent to a constrained pe
         REQUIRE(client.handshake_complete() && server.handshake_complete());
         auto room = server.write_buffer();
         CHECK(room.size() == 512);
+    }
+    {
+        // Unprotected records are not subject to the limit: a 3 KiB ClientHello (here padded
+        // with the padding extension, as post-quantum key shares make it) is answered.
+        auto hello = trace_hello();
+        std::size_t at = 4 + 2 + 32;
+        at += 1 + hello[at];                                    // session id
+        at += 2 + (std::size_t{hello[at]} << 8 | hello[at + 1]); // cipher suites
+        at += 1 + hello[at];                                    // compression methods
+        constexpr std::size_t padding = 2900;
+        const std::size_t extensions = (std::size_t{hello[at]} << 8 | hello[at + 1]) + 4 + padding;
+        hello[at] = static_cast<d::byte>(extensions >> 8);
+        hello[at + 1] = static_cast<d::byte>(extensions);
+        hello.insert(hello.begin() + static_cast<std::ptrdiff_t>(at + 2),
+                     {0, 21, static_cast<d::byte>(padding >> 8), static_cast<d::byte>(padding)});
+        hello.insert(hello.begin() + static_cast<std::ptrdiff_t>(at + 6), padding, 0);
+        const std::size_t body = hello.size() - 4;
+        hello[1] = static_cast<d::byte>(body >> 16);
+        hello[2] = static_cast<d::byte>(body >> 8);
+        hello[3] = static_cast<d::byte>(body);
+        small_engine server(config());
+        server.set_role(tls::role::server);
+        feed(server, record(d::handshake_record, hello));
+        CHECK(!server.failed());
+        CHECK(!drain(server).empty()); // ServerHello and the encrypted flight
     }
     {
         // A peer that ignores the limit: a protected record beyond it is record_overflow.

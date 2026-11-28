@@ -322,8 +322,10 @@ public:
         auto iv = iv_;
         if (!record_nonce(iv, sequence_)) return errc::sequence_exhausted;
         const auto length = payload.size() - 16;
-        // RFC 8446 §5.4 and RFC 8449 §4: the TLSInnerPlaintext (content, type and padding).
-        if (length > limit + 1) return errc::record_overflow;
+        // RFC 8449 §4: an advertised limit bounds the whole TLSInnerPlaintext (content, type and
+        // padding). Without a reduced limit the content is checked once the padding is removed,
+        // as other implementations do (RFC 8446 §5.4 asks senders for 2^14 + 1 at most).
+        if (limit < max_plaintext && length > limit + 1) return errc::record_overflow;
         const auto ciphertext = payload.first(length);
         const auto expected = poly_tag(key_, iv, header, ciphertext);
         if (!equal_secret(expected, view(payload).subspan(length))) return errc::bad_record_mac;
@@ -345,6 +347,7 @@ public:
         STDNET_TLS_DECLASSIFY(&inner, sizeof(inner));
         STDNET_TLS_DECLASSIFY(&position, sizeof(position));
         if (found == 0) return errc::unexpected_message; // no inner content type
+        if (position > limit) return errc::record_overflow;
         type = inner;
         size = position;
         return no_error;
