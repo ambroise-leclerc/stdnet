@@ -12,8 +12,9 @@
 // The callable returns a sender completing with set_value(bool): true accepts the server, false
 // rejects it (alert certificate_unknown). set_error is a rejection. set_stopped stops the handshake
 // (with tls::errc::handshake_timeout when the handshake deadline requested it). The sender runs
-// with a stop token and the io_context's scheduler in its environment; the request's views stay
-// valid until it completes. The callable may be invoked concurrently by several handshakes.
+// with a stop token and the io_context's scheduler in its environment; the request (and its
+// views) stays valid until it completes, so the sender may refer to it. The callable may be
+// invoked concurrently by several handshakes.
 #pragma once
 
 #include "../config.hpp"

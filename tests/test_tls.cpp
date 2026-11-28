@@ -383,6 +383,16 @@ TEST("tls engine: refusals produce a plaintext alert") {
         CHECK(drain(e).empty()); // the transport is gone: no alert
     }
     {
+        // The random source fails: internal_error (80) is sent.
+        auto c = std::make_shared<tls::engine_config>(*config());
+        c->random = [](std::span<std::byte>) noexcept { return false; };
+        tls::builtin_engine e(c);
+        e.set_role(tls::role::server);
+        feed(e, record(d::handshake_record, trace_hello()));
+        CHECK(e.error() == tls::errc::entropy_unavailable);
+        CHECK(eq(drain(e), hex("15030300020250")));
+    }
+    {
         tls::builtin_engine e(nullptr);
         e.set_role(tls::role::server);
         CHECK(e.error() == tls::errc::no_local_identity);
@@ -868,11 +878,13 @@ TEST("tls stream: the trust-verification sender accepts, rejects, or is stopped 
         std::string seen_name;
         std::size_t seen_chain = 0;
         c->verify_trust = [&](const tls::trust_request& r) {
-            seen_name = r.server_name;
-            seen_chain = r.certificates.size();
-            // Decided later, on the io_context.
+            // Decided later, on the io_context: the request is still valid then.
             return stdnet::async_resume_after(ctx.get_scheduler(), std::chrono::milliseconds(1)) |
-                   stdnet::ex::then([] { return true; });
+                   stdnet::ex::then([&] {
+                       seen_name = r.server_name;
+                       seen_chain = r.certificates.size();
+                       return std::ranges::equal(r.certificates.front(), test_identity().leaf_certificate());
+                   });
         };
         stream_pair p(ctx, c);
         test::running server_hs(tls::async_handshake(*p.server, tls::role::server, 10s));
@@ -917,8 +929,10 @@ TEST("taps: initiate with security connects to a secure listener and authenticat
     stdnet::io_context ctx;
     using namespace std::chrono_literals;
     auto listening = stdnet::security_parameters{}.local_identity(test_identity()).alpn({"h2", "http/1.1"});
-    stdnet::listener l(ctx, stdnet::preconnection(stdnet::local_endpoint().with_address(stdnet::ip::address_v4::loopback()),
-                                                  stdnet::transport_properties::reliable_stream(), listening));
+    auto owned = std::make_unique<stdnet::listener>(
+        ctx, stdnet::preconnection(stdnet::local_endpoint().with_address(stdnet::ip::address_v4::loopback()),
+                                   stdnet::transport_properties::reliable_stream(), listening));
+    auto& l = *owned;
     const auto port = l.local_port();
     const auto pin = tls::certificate::from_pem(read_file(fixtures + "/cert.pem"));
     const auto remote = stdnet::remote_endpoint().with_hostname("localhost").with_port(port);
@@ -972,4 +986,7 @@ TEST("taps: initiate with security connects to a secure listener and authenticat
         CHECK(r.value.has_value() && asked == 1);
         REQUIRE(test::drive_until(ctx, [&] { return accepted.out.done; }));
     }
+    // The listener's internal operations complete on the context: run it once the listener is gone.
+    owned.reset();
+    ctx.run_for(std::chrono::milliseconds(200));
 }

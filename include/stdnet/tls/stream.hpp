@@ -249,6 +249,7 @@ struct tls_op final : trust_target {
     bool owns_transmission_ = false;
     bool owns_sending_ = false;
     bool needs_trust_ = false;                    // the engine waits for the trust decision
+    trust_request trust_request_;                 // what the verification sender is given
     std::unique_ptr<trust_operation> trust_op_;   // the trust-verification sender, once started
 
     tls_op(stream<Stream, Engine>& s, Seq bufs, std::chrono::steady_clock::duration timeout, Rcvr r, bool client = false)
@@ -390,17 +391,17 @@ struct tls_op final : trust_target {
 
     // ---- trust verification (client handshake)
 
-    // Outside of the engine's lock. The engine does not change while it waits for the decision,
-    // so the request's views stay valid until the sender completes.
+    // Outside of the engine's lock. The request lives in this operation and its views in the engine
+    // and the configuration, which do not change while the engine waits for the decision: all stay
+    // valid until the sender completes.
     void start_trust() noexcept {
         needs_trust_ = false;
-        trust_request request;
         {
             std::lock_guard lk(state_->mutex);
-            request = {state_->config ? std::string_view(state_->config->server_name) : std::string_view{},
-                       state_->engine.peer_certificates()};
+            trust_request_ = {state_->config ? std::string_view(state_->config->server_name) : std::string_view{},
+                              state_->engine.peer_certificates()};
         }
-        if (state_->config) trust_op_ = state_->config->verify_trust.connect(request, *this);
+        if (state_->config) trust_op_ = state_->config->verify_trust.connect(trust_request_, *this);
         if (!trust_op_) return trust_value(false); // no verifier, or it threw: a rejection
         trust_op_->start();                        // may complete (and destroy *this) at once
     }

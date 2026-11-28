@@ -276,7 +276,8 @@ private:
         error_ = e;
         flight_count_ = flight_index_ = flight_offset_ = 0;
         app_begin_ = app_end_ = 0;
-        const auto value = static_cast<int>(e);
+        auto value = static_cast<int>(e);
+        if (e == errc::entropy_unavailable || e == errc::no_local_identity) value = static_cast<int>(errc::internal_error);
         if (send_alert && value < 256 && !close_written_) pending_alert_ = static_cast<byte>(value);
     }
 
@@ -1073,5 +1074,8 @@ private:
 };
 
 static_assert(engine<builtin_engine>);
+
+// The name of the built-in engine when it was server-only (#33 phase 1).
+using server_engine = builtin_engine;
 
 } // namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls

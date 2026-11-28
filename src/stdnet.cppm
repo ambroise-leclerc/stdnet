@@ -132,6 +132,7 @@ using stdnet::tls::builtin_engine;
 using stdnet::tls::engine;
 using stdnet::tls::engine_config;
 using stdnet::tls::random_source;
+using stdnet::tls::server_engine;
 using stdnet::tls::system_random;
 #endif
 } // namespace stdnet::tls
