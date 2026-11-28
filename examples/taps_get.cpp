@@ -24,7 +24,7 @@ ex::task<std::string> get(net::io_context::scheduler_type sch, std::string host,
                           std::string path) {
     net::preconnection pc(net::remote_endpoint().with_hostname(host).with_port(port),
                           net::transport_properties::reliable_stream(),
-                          net::security_parameters::disabled()); // TLS is not implemented yet
+                          net::security_parameters::disabled()); // cleartext: no TLS client yet (#33)
 
     net::connection conn = co_await net::initiate(sch, std::move(pc));
 

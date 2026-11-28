@@ -12,6 +12,7 @@
 //   STDNET_LIB_TAPS         connection layer (TAPS): preconnection, initiate, listen, connection
 //   STDNET_LIB_AS_EXPECTED  the `as_expected` adaptor (needs <expected>)
 //   STDNET_LIB_TASK         stdnet::task, a std::execution::task bound to an io_context
+//   STDNET_LIB_TLS          TLS 1.3 (built-in engine): security_parameters{}, tls::stream (#33)
 //
 // In the standard these would be __cpp_lib_net_<feature> in <version>.
 #pragma once
@@ -27,4 +28,8 @@
 
 #if STDNET_USE_STDEXEC
 #define STDNET_LIB_TASK 202611L
+#endif
+
+#if STDNET_TLS_BUILTIN
+#define STDNET_LIB_TLS 202612L
 #endif
