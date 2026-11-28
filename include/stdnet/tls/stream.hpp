@@ -95,8 +95,15 @@ public:
     auto native_handle() const noexcept { return next_.native_handle(); }
 
     // Negotiated application protocol (empty if none).
-    std::string_view alpn() const noexcept { return state_->engine.alpn(); }
-    bool handshake_complete() const noexcept { return state_->engine.handshake_complete(); }
+    // Locked: a handshake may be updating the engine on another thread of the io_context.
+    std::string_view alpn() const noexcept {
+        std::lock_guard lk(state_->mutex);
+        return state_->engine.alpn();
+    }
+    bool handshake_complete() const noexcept {
+        std::lock_guard lk(state_->mutex);
+        return state_->engine.handshake_complete();
+    }
     // DER certificate of the peer (empty: the built-in server engine does not ask for one).
     std::span<const std::byte> peer_certificate() const noexcept { return {}; }
 
