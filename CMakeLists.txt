@@ -54,7 +54,9 @@ if(MSVC)
     # Required by stdexec (and by any std::execution implementation relying on __VA_OPT__):
     # they are propagated to every C++ consumer of the library, because the headers cannot be
     # parsed without them. Applied to C++ sources only.
-    target_compile_options(stdnet INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus /Zc:preprocessor /EHsc>)
+    # /bigobj: a translation unit including <network> (senders, TLS) can exceed the default
+    # section limit of COFF objects (C1128).
+    target_compile_options(stdnet INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus /Zc:preprocessor /EHsc /bigobj>)
 endif()
 
 # std::execution: use the standard library's when it has senders (__cpp_lib_senders), else stdexec.
