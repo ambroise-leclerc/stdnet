@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #pragma once
 
+#include "detail/config_macros.hpp" // STDNET_CONFIG_NAMESPACE, before any declaration
+
 #include <algorithm>
 #include <array>
 #include <concepts>

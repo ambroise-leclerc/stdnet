@@ -38,3 +38,26 @@ add_test(NAME stdnet_config_mismatch_fails_to_link
 set_tests_properties(stdnet_config_mismatch_fails_to_link PROPERTIES
     PASS_REGULAR_EXPRESSION "undefined reference to `pending\\(stdnet::cfg_|unresolved external symbol.*pending.*stdnet::cfg_|LNK2038.*stdnet_config|Undefined symbols.*pending\\(stdnet::cfg_|undefined symbol: pending\\(stdnet::cfg_"
     TIMEOUT 300)
+
+# Every public header compiles on its own and declares its entities in the configuration namespace
+# (a header that opened the namespace before the configuration macros were defined would declare
+# them in `stdnet::STDNET_CONFIG_NAMESPACE`). Built, not run.
+file(GLOB STDNET_PUBLIC_HEADERS RELATIVE ${PROJECT_SOURCE_DIR}/include
+     ${PROJECT_SOURCE_DIR}/include/stdnet/*.hpp)
+list(APPEND STDNET_PUBLIC_HEADERS network)
+set(STDNET_HEADER_TUS)
+foreach(header ${STDNET_PUBLIC_HEADERS})
+    string(MAKE_C_IDENTIFIER ${header} id)
+    set(tu ${CMAKE_CURRENT_BINARY_DIR}/standalone/${id}.cpp)
+    file(CONFIGURE OUTPUT ${tu} CONTENT "#include <${header}>
+// Fails if the header declared a namespace literally named STDNET_CONFIG_NAMESPACE.
+#pragma push_macro(\"STDNET_CONFIG_NAMESPACE\")
+#undef STDNET_CONFIG_NAMESPACE
+namespace stdnet { struct STDNET_CONFIG_NAMESPACE; }
+#pragma pop_macro(\"STDNET_CONFIG_NAMESPACE\")
+int stdnet_standalone_${id}() { return 0; }
+")
+    list(APPEND STDNET_HEADER_TUS ${tu})
+endforeach()
+add_library(stdnet_standalone_headers OBJECT ${STDNET_HEADER_TUS})
+target_link_libraries(stdnet_standalone_headers PRIVATE stdnet::stdnet)

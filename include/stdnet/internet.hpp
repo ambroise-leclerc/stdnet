@@ -2,6 +2,8 @@
 // [internet] -- IP addresses, endpoints and the tcp/udp protocols.
 #pragma once
 
+#include "detail/config_macros.hpp" // STDNET_CONFIG_NAMESPACE, before any declaration
+
 #include "detail/platform.hpp"
 #include "error.hpp"
 
