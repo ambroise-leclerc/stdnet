@@ -20,6 +20,7 @@
 
 #include "../buffer.hpp"
 #include "../config.hpp"
+#include "../error.hpp"
 #include "../scheduler.hpp"
 #include "../senders.hpp"
 #include "engine.hpp"
@@ -235,8 +236,8 @@ struct tls_op {
     bool owns_transmission_ = false;
     bool owns_sending_ = false;
 
-    tls_op(stream<Stream, Engine>& s, Seq bufs, std::chrono::steady_clock::duration timeout, Rcvr r)
-        : stream_(&s), state_(&s.state()), bufs_(std::move(bufs)), rcvr_(std::move(r)), timeout_(timeout) {
+    tls_op(stream<Stream, Engine>& s, Seq bufs, std::chrono::steady_clock::duration timeout, Rcvr r, bool client = false)
+        : stream_(&s), state_(&s.state()), bufs_(std::move(bufs)), rcvr_(std::move(r)), timeout_(timeout), client_(client) {
         post_.op = this;
         post_.complete_fn_ = &post_node::run;
     }
@@ -247,9 +248,16 @@ struct tls_op {
             auto token = ex::get_stop_token(ex::get_env(rcvr_));
             outer_cb_.emplace(token, forward_stop{this});
         }
+        if constexpr (Kind == op_kind::handshake) {
+            if (client_ != (stream_->native_engine().role() == role::client)) {
+                outcome_ = outcome::error; // e.g. role::client with the server-only built-in engine
+                ec_ = stdnet::make_error_code(stdnet::error::not_supported);
+            }
+        }
         if constexpr (Kind == op_kind::send || Kind == op_kind::shutdown) {
             std::lock_guard lk(state_->mutex);
-            if (state_->sending) {
+            if (outcome_ != outcome::none) {
+            } else if (state_->sending) {
                 outcome_ = outcome::error;
                 ec_ = std::make_error_code(std::errc::operation_in_progress);
             } else {
@@ -269,18 +277,22 @@ struct tls_op {
 
     // Decides the next step under the engine's lock, then starts the I/O outside of it.
     void advance(bool from_start = false) noexcept {
-        if (io_stop_.stop_requested()) return on_io_stopped();
         std::span<const std::byte> to_send;
         std::span<std::byte> to_receive;
         bool complete = false;
         {
             std::lock_guard lk(state_->mutex);
-            complete = step(state_->engine, to_send, to_receive);
+            if (io_stop_.stop_requested()) {
+                set_stopped_outcome();
+                complete = true;
+            } else {
+                complete = step(state_->engine, to_send, to_receive);
+            }
             if (complete) release(lk);
         }
         // The lock is released first: completing may destroy the stream and its state.
         if (complete) {
-            if (from_start) stream_->context().post(&post_); // never complete inside start() (SPEC D3)
+            if (from_start) complete_later(); // never complete inside start() (SPEC D3)
             else finish();
             return;
         }
@@ -386,9 +398,17 @@ struct tls_op {
             std::lock_guard lk(state_->mutex);
             release(lk);
         }
+        set_stopped_outcome();
+        finish();
+    }
+    void set_stopped_outcome() noexcept {
         if (timed_out_.load(std::memory_order_relaxed)) complete_error(make_error_code(errc::handshake_timeout));
         else outcome_ = outcome::stopped;
-        finish();
+    }
+    // Completion decided inside start(): stop the timer, and deliver from the io_context.
+    void complete_later() noexcept {
+        timer_stop_.request_stop();
+        stream_->context().post(&post_);
     }
 
     // The I/O chain is over: stop the timer, then deliver once both are done.
@@ -409,6 +429,7 @@ struct tls_op {
     }
 
     bool child_is_send_ = false;
+    bool client_ = false;
 };
 
 template <op_kind Kind, class Stream, class Engine, class Seq>
@@ -418,10 +439,11 @@ struct tls_sender {
     stream<Stream, Engine>* s;
     Seq bufs;
     std::chrono::steady_clock::duration timeout{};
+    bool client = false;
 
     template <class Rcvr>
     tls_op<Kind, Stream, Engine, Seq, Rcvr> connect(Rcvr r) const {
-        return {*s, bufs, timeout, std::move(r)};
+        return {*s, bufs, timeout, std::move(r), client};
     }
     stdnet::detail::io_env get_env() const noexcept { return {&s->context()}; }
 };
@@ -433,8 +455,8 @@ struct tls_sender {
 // with errc::handshake_timeout.
 template <class Stream, class Engine>
 auto async_handshake(stream<Stream, Engine>& s, role r, std::chrono::steady_clock::duration deadline = {}) {
-    (void)r; // checked by the engine type: server_engine only answers as a server
-    return detail::tls_sender<detail::op_kind::handshake, Stream, Engine, detail::no_buffers>{&s, {}, deadline};
+    return detail::tls_sender<detail::op_kind::handshake, Stream, Engine, detail::no_buffers>{&s, {}, deadline,
+                                                                                         r == role::client};
 }
 
 // Receives decrypted bytes: set_value(n), n == 0 when the peer sent close_notify (an authenticated

@@ -416,3 +416,54 @@ int main(int argc, char** argv) { return check::run_all(argc, argv); }
 static_assert(stdnet::byte_stream<stdnet::ip::tcp::socket>);
 static_assert(stdnet::byte_stream<tls::stream<stdnet::ip::tcp::socket>>);
 static_assert(stdnet::byte_stream<stdnet::connection>);
+
+#include "driver.hpp"
+
+namespace {
+// A connected loopback pair: (server side, client side).
+std::pair<stdnet::ip::tcp::socket, stdnet::ip::tcp::socket> socket_pair(stdnet::io_context& ctx) {
+    using stdnet::ip::tcp;
+    tcp::acceptor acc(ctx, tcp::endpoint(stdnet::ip::address_v4::loopback(), 0));
+    tcp::socket client(ctx);
+    client.connect(acc.local_endpoint());
+    return {acc.accept(), std::move(client)};
+}
+} // namespace
+
+TEST("tls stream: an immediate completion is not delayed by the handshake deadline") {
+    stdnet::io_context ctx;
+    using namespace std::chrono_literals;
+    {
+        auto [server, client] = socket_pair(ctx);
+        tls::stream<stdnet::ip::tcp::socket> s(std::move(server), nullptr); // no identity
+        const auto start = std::chrono::steady_clock::now();
+        auto r = test::run(ctx, tls::async_handshake(s, tls::role::server, 30s));
+        CHECK(r.error && *r.error == tls::errc::no_local_identity);
+        CHECK(std::chrono::steady_clock::now() - start < 5s);
+    }
+    {
+        // The built-in engine is server-only: a client handshake is not supported.
+        auto [server, client] = socket_pair(ctx);
+        tls::stream<stdnet::ip::tcp::socket> s(std::move(client), config());
+        const auto start = std::chrono::steady_clock::now();
+        auto r = test::run(ctx, tls::async_handshake(s, tls::role::client, 30s));
+        CHECK(r.error && *r.error == stdnet::error::not_supported);
+        CHECK(std::chrono::steady_clock::now() - start < 5s);
+    }
+}
+
+TEST("tls stream: a stop requested before start completes with set_stopped, not inside start()") {
+    stdnet::io_context ctx;
+    auto [server, client] = socket_pair(ctx);
+    tls::stream<stdnet::ip::tcp::socket> s(std::move(server), config());
+    using sndr = decltype(tls::async_handshake(s, tls::role::server, std::chrono::seconds(30)));
+    test::outcome<test::values_of<sndr>> out;
+    stdnet::ex::inplace_stop_source stop;
+    stop.request_stop();
+    auto op = stdnet::ex::connect(tls::async_handshake(s, tls::role::server, std::chrono::seconds(30)),
+                                  test::receiver<test::values_of<sndr>>{&out, stop.get_token()});
+    stdnet::ex::start(op);
+    CHECK(!out.done); // deferred to the io_context (SPEC D3)
+    test::drive_until(ctx, [&] { return out.done; });
+    CHECK(out.stopped);
+}
