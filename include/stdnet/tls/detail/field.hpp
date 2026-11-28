@@ -3,8 +3,8 @@
 //
 // Extracted from WebFront's built-in TLS (WebFront #631, ADR-024). The code works on fixed-size
 // arrays, never allocates and never throws. Operations on secrets run in constant time: branches
-// and memory addresses never depend on a secret (verified with Valgrind for x25519 and p256_base,
-// see docs/TLS.md; the rest of the engine has not been audited yet).
+// and memory addresses never depend on a secret (checked with Valgrind on the host and with QEMU
+// traces on Cortex-M, see docs/TLS.md, "Constant time").
 #pragma once
 
 #include "../../detail/config_macros.hpp"
@@ -13,6 +13,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+
+// Marks a value computed from secrets as public: its disclosure is intended (a signature, the
+// outcome of a MAC check, a rejected nonce candidate). Nothing by default; the constant-time check
+// (tests/tls_constant_time.cpp) defines it to tell Valgrind that the value may drive branches.
+#if !defined(STDNET_TLS_DECLASSIFY)
+#define STDNET_TLS_DECLASSIFY(address, size) ((void)(address), (void)(size))
+#endif
 
 namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls::detail {
 
@@ -24,12 +31,14 @@ inline void wipe(void* data, std::size_t size) noexcept {
     while (size--) *out++ = 0;
 }
 
-// Comparison whose duration does not depend on the contents.
+// Comparison whose duration does not depend on the contents. Its outcome is public.
 inline bool equal_secret(std::span<const byte> a, std::span<const byte> b) noexcept {
     if (a.size() != b.size()) return false;
     unsigned difference = 0;
     for (std::size_t i = 0; i != a.size(); ++i) difference |= unsigned{a[i]} ^ b[i];
-    return difference == 0;
+    const bool equal = ((difference - 1) >> 8 & 1) != 0; // difference == 0, without a branch
+    STDNET_TLS_DECLASSIFY(&equal, sizeof(equal));
+    return equal;
 }
 
 using integer = std::array<std::uint32_t, 8>; // eight little-endian limbs
@@ -65,6 +74,39 @@ constexpr std::uint32_t selection_mask(std::uint32_t choice) noexcept {
         const volatile std::uint32_t mask = 0u - choice;
         return mask;
     }
+}
+
+// The value, hidden from the optimiser: it cannot recombine the expression around it (GCC turns
+// x + (x << 2) into x * 5, a long multiplication on a 32-bit target).
+template <class T>
+constexpr T value_barrier(T value) noexcept {
+    if consteval {
+        return value;
+    } else {
+#if defined(__GNUC__) || defined(__clang__)
+        asm("" : "+r"(value));
+#endif
+        return value;
+    }
+}
+
+// a * b, in a time that does not depend on a and b. The Cortex-M0/M0+ (ARMv6-M) and M23
+// (ARMv8-M Baseline) have no long multiplication, and libgcc's __aeabi_lmul branches on its
+// operands; the Cortex-M3's UMULL/UMLAL terminate early on small operands. There, four 16 x 16-bit
+// MUL, which take a fixed time, form the product (tests/embedded: QEMU traces and the instructions
+// of every secret function). Elsewhere (Cortex-M4, M7, M33, the hosted CPUs) the long multiply
+// takes a fixed time.
+constexpr std::uint64_t multiply_wide(std::uint32_t a, std::uint32_t b) noexcept {
+#if defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || defined(__ARM_ARCH_8M_BASE__)
+    const std::uint32_t al = a & 0xffff, ah = a >> 16, bl = b & 0xffff, bh = b >> 16;
+    const std::uint32_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+    const std::uint32_t middle = (ll >> 16) + (lh & 0xffff) + (hl & 0xffff);
+    const std::uint32_t low = (ll & 0xffff) | (middle << 16);
+    const std::uint32_t high = hh + (lh >> 16) + (hl >> 16) + (middle >> 16);
+    return std::uint64_t{high} << 32 | low;
+#else
+    return std::uint64_t{a} * b;
+#endif
 }
 
 // choice ? second : first, without a branch.
@@ -123,7 +165,7 @@ struct field {
         for (const auto digit : a) {
             std::uint64_t carry = 0;
             for (std::size_t j = 0; j != limbs; ++j) {
-                carry += std::uint64_t{digit} * b[j] + work[j];
+                carry += multiply_wide(digit, b[j]) + work[j];
                 work[j] = static_cast<std::uint32_t>(carry);
                 carry >>= 32;
             }
@@ -133,9 +175,9 @@ struct field {
 
             // Cancel the low limb by adding a multiple of the modulus, then divide by 2^32.
             const auto multiple = work[0] * negative_inverse;
-            carry = (std::uint64_t{multiple} * Modulus[0] + work[0]) >> 32;
+            carry = (multiply_wide(multiple, Modulus[0]) + work[0]) >> 32;
             for (std::size_t j = 1; j != limbs; ++j) {
-                carry += std::uint64_t{multiple} * Modulus[j] + work[j];
+                carry += multiply_wide(multiple, Modulus[j]) + work[j];
                 work[j - 1] = static_cast<std::uint32_t>(carry);
                 carry >>= 32;
             }

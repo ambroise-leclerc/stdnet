@@ -58,7 +58,8 @@ bytes_t record(d::byte type, view payload) {
     return r;
 }
 
-void feed(tls::builtin_engine& e, view data) {
+template <class E>
+void feed(E& e, view data) {
     while (!data.empty()) {
         auto room = e.receive_buffer();
         if (room.empty()) return;
@@ -69,7 +70,8 @@ void feed(tls::builtin_engine& e, view data) {
     }
 }
 
-bytes_t drain(tls::builtin_engine& e) {
+template <class E>
+bytes_t drain(E& e) {
     bytes_t out;
     for (auto b = e.send_buffer(); !b.empty(); b = e.send_buffer()) {
         auto* p = reinterpret_cast<const d::byte*>(b.data());
@@ -237,10 +239,12 @@ TEST("tls: record protection refuses oversized records and corrupted tags, accep
     CHECK(receiver.open(view(r).first(5), payload, type, plain) == d::no_error);
     CHECK(type == d::application_data && plain == 1 && payload[0] == 0x70);
 
-    // Padding follows the inner type; the content limit applies once it is removed.
+    // Padding follows the inner type; the whole TLSInnerPlaintext (content, type and padding) is
+    // limited to 2^14 + 1 bytes (RFC 8446 §5.4), or to the record_size_limit (RFC 8449).
     const auto key = d::expand_label(d::zeros, "key");
     d::nonce iv;
     std::ranges::copy_n(d::expand_label(d::zeros, "iv", {}, 12).begin(), iv.size(), iv.begin());
+    std::size_t limit = d::max_plaintext;
     const auto open = [&](std::size_t content, std::size_t padding, std::size_t& out) {
         bytes_t p(content + 1 + padding, 0);
         p[content] = d::application_data;
@@ -251,12 +255,20 @@ TEST("tls: record protection refuses oversized records and corrupted tags, accep
         d::traffic rx;
         rx.install(d::zeros);
         d::byte ty = 0;
-        return rx.open(header, p, ty, out);
+        const auto e = rx.open(header, p, ty, out, limit);
+        CHECK(e != d::no_error || ty == d::application_data);
+        return e;
     };
     std::size_t out = 0;
-    CHECK(open(d::max_plaintext, 1, out) == d::no_error && out == d::max_plaintext);
+    CHECK(open(d::max_plaintext, 0, out) == d::no_error && out == d::max_plaintext);
+    CHECK(open(d::max_plaintext, 1, out) == tls::errc::record_overflow);
     CHECK(open(10, 200, out) == d::no_error && out == 10);
+    CHECK(open(0, 0, out) == d::no_error && out == 0);
     CHECK(open(d::max_plaintext + 1, 0, out) == tls::errc::record_overflow);
+    limit = 1023; // a record_size_limit of 1024
+    CHECK(open(1023, 0, out) == d::no_error && out == 1023);
+    CHECK(open(1000, 23, out) == d::no_error && out == 1000);
+    CHECK(open(1000, 24, out) == tls::errc::record_overflow);
 
     // The sequence number never wraps.
     d::nonce n{};
@@ -519,8 +531,8 @@ std::shared_ptr<tls::engine_config> client_config(std::vector<std::string> alpn 
 
 // Moves bytes between two engines until neither has anything to send. `tamper` may change the
 // bytes going from the server to the client.
-template <class Tamper>
-void pump(tls::builtin_engine& client, tls::builtin_engine& server, Tamper tamper) {
+template <class C, class S, class Tamper>
+void pump(C& client, S& server, Tamper tamper) {
     for (bool moved = true; moved;) {
         moved = false;
         if (auto out = drain(client); !out.empty()) {
@@ -534,17 +546,20 @@ void pump(tls::builtin_engine& client, tls::builtin_engine& server, Tamper tampe
         }
     }
 }
-void pump(tls::builtin_engine& client, tls::builtin_engine& server) {
+template <class C, class S>
+void pump(C& client, S& server) {
     pump(client, server, [](bytes_t&) {});
 }
 
-void write(tls::builtin_engine& e, std::string_view text) {
+template <class E>
+void write(E& e, std::string_view text) {
     auto room = e.write_buffer();
     REQUIRE(room.size() >= text.size());
     std::memcpy(room.data(), text.data(), text.size());
     e.commit(text.size());
 }
-std::string read(tls::builtin_engine& e) {
+template <class E>
+std::string read(E& e) {
     auto data = e.read_buffer();
     std::string text(reinterpret_cast<const char*>(data.data()), data.size());
     e.consume(data.size());
@@ -741,6 +756,121 @@ TEST("tls engine: a client refuses a TLS 1.2 ServerHello and a wrong session ech
 
 int main(int argc, char** argv) { return check::run_all(argc, argv); }
 
+namespace {
+
+// The sizes of the records in `wire` (TLSCiphertext lengths).
+std::vector<std::size_t> record_sizes(view wire) {
+    std::vector<std::size_t> sizes;
+    while (wire.size() >= 5) {
+        const std::size_t size = std::size_t{wire[3]} << 8 | wire[4];
+        sizes.push_back(size);
+        wire = wire.subspan(std::min(wire.size(), 5 + size));
+    }
+    return sizes;
+}
+
+} // namespace
+
+TEST("tls: the ClientHello's record_size_limit is parsed and checked (RFC 8449)") {
+    const auto with_limit = [](unsigned limit) {
+        auto h = trace_hello(); // ends with record_size_limit 0x4001
+        h[h.size() - 2] = static_cast<d::byte>(limit >> 8);
+        h[h.size() - 1] = static_cast<d::byte>(limit);
+        return h;
+    };
+    d::client_hello hello;
+    CHECK(d::parse_client_hello(with_limit(0x4001), false, hello) == d::no_error && hello.record_size_limit == 0x4001);
+    CHECK(d::parse_client_hello(with_limit(64), false, hello) == d::no_error && hello.record_size_limit == 64);
+    CHECK(d::parse_client_hello(with_limit(63), false, hello) == tls::errc::illegal_parameter);
+    CHECK(d::parse_client_hello(with_limit(0xffff), false, hello) == d::no_error); // capped by the server
+
+    d::record_header_info info;
+    CHECK(d::parse_record_header(hex("1703030211"), true, info, 512 + 17) == d::no_error);
+    CHECK(d::parse_record_header(hex("1703030212"), true, info, 512 + 17) == tls::errc::record_overflow);
+    CHECK(d::parse_record_header(hex("1603030800"), false, info, 2048) == d::no_error); // unprotected
+}
+
+TEST("tls engine: record_size_limit shrinks the records sent to a constrained peer (RFC 8449)") {
+    using small_engine = tls::basic_builtin_engine<512, 4096>;
+    static_assert(tls::engine<small_engine>);
+    static_assert(small_engine::input_capacity < 3000 && small_engine::output_capacity < 1000);
+    const std::string big(3000, 'x');
+    const auto check_records = [](view wire, std::size_t limit) {
+        const auto sizes = record_sizes(wire);
+        CHECK(!sizes.empty());
+        for (auto size : sizes) CHECK(size <= limit + 1 + 16);
+    };
+    {
+        // A constrained server: the client learns its limit from EncryptedExtensions.
+        tls::builtin_engine client(client_config({"http/1.1"}));
+        small_engine server(config({"http/1.1"}));
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        std::size_t written = 0;
+        bytes_t wire;
+        while (written != big.size()) {
+            auto room = client.write_buffer();
+            REQUIRE(!room.empty());
+            CHECK(room.size() <= 512);
+            const auto n = std::min(room.size(), big.size() - written);
+            std::memcpy(room.data(), big.data() + written, n);
+            client.commit(n);
+            written += n;
+            const auto out = drain(client);
+            wire.insert(wire.end(), out.begin(), out.end());
+        }
+        check_records(wire, 512);
+        std::string received;
+        for (view rest = wire; !rest.empty() || !server.read_buffer().empty();) {
+            if (auto r = read(server); !r.empty()) {
+                received += r;
+                continue;
+            }
+            auto room = server.receive_buffer();
+            REQUIRE(!room.empty());
+            const auto n = std::min(room.size(), rest.size());
+            std::memcpy(room.data(), rest.data(), n);
+            server.received(n);
+            rest = rest.subspan(n);
+        }
+        CHECK(received == big);
+        CHECK(!server.failed());
+    }
+    {
+        // A constrained client: the server's flight (Certificate included) and its data respect
+        // the client's limit.
+        small_engine client(client_config());
+        tls::builtin_engine server(config());
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        feed(server, drain(client));
+        const auto flight = drain(server);
+        auto encrypted = view(flight);
+        while (encrypted.size() >= 5 && encrypted[0] != d::application_data) encrypted = encrypted.subspan(5 + (std::size_t{encrypted[3]} << 8 | encrypted[4]));
+        check_records(encrypted, 512);
+        feed(client, flight);
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        auto room = server.write_buffer();
+        CHECK(room.size() == 512);
+    }
+    {
+        // A peer that ignores the limit: a protected record beyond it is record_overflow.
+        small_engine client(client_config());
+        tls::builtin_engine server(config());
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.handshake_complete());
+        auto oversized = hex("1703030212"); // 512 + 1 + 17 bytes: one byte beyond the limit
+        oversized.resize(5 + 0x212);
+        feed(client, oversized);
+        CHECK(client.failed() && client.error() == tls::errc::record_overflow);
+    }
+}
+
 static_assert(stdnet::byte_stream<stdnet::ip::tcp::socket>);
 static_assert(stdnet::byte_stream<tls::stream<stdnet::ip::tcp::socket>>);
 static_assert(stdnet::byte_stream<stdnet::connection>);
@@ -769,9 +899,12 @@ TEST("tls stream: an immediate completion is not delayed by the handshake deadli
         CHECK(std::chrono::steady_clock::now() - start < 5s);
     }
     {
-        // A client with no way to authenticate the server fails at once.
+        // A client with no way to authenticate the server fails at once (no pin, no trust
+        // verification, and no name for the engines that validate with the Web PKI).
         auto [server, client] = socket_pair(ctx);
-        tls::stream<stdnet::ip::tcp::socket> s(std::move(client), client_config({}, nullptr));
+        auto c = client_config({}, nullptr);
+        c->server_name.clear();
+        tls::stream<stdnet::ip::tcp::socket> s(std::move(client), c);
         const auto start = std::chrono::steady_clock::now();
         auto r = test::run(ctx, tls::async_handshake(s, tls::role::client, 30s));
         CHECK(r.error && *r.error == tls::errc::no_trust_policy);
@@ -921,7 +1054,8 @@ TEST("tls stream: the trust-verification sender accepts, rejects, or is stopped 
         test::running client_hs(tls::async_handshake(*p.client, tls::role::client, 10s));
         REQUIRE(test::drive_until(ctx, [&] { return server_hs.out.done && client_hs.out.done; }));
         CHECK(client_hs.out.error && *client_hs.out.error == tls::errc::certificate_unknown);
-        CHECK(server_hs.out.error && *server_hs.out.error == tls::errc::certificate_unknown);
+        // mbedTLS reports a plaintext alert received after its Finished as bad_record_mac.
+        CHECK(server_hs.out.error && (STDNET_TLS_ENGINE_ID == 3 || *server_hs.out.error == tls::errc::certificate_unknown));
     }
     {
         // A verification that only ends when stopped: the client's deadline stops it.
@@ -982,8 +1116,10 @@ TEST("taps: initiate with security connects to a secure listener and authenticat
         CHECK(eof.out.value && std::get<0>(*eof.out.value) == 0);
     }
     {
-        // Secure by default: no pin and no trust verification, nothing is sent.
-        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(), stdnet::preconnection(remote)));
+        // Secure by default: no pin, no trust verification and no name to validate with the Web
+        // PKI (OpenSSL and mbedTLS engines), nothing is sent.
+        const auto by_address = stdnet::remote_endpoint().with_address(stdnet::ip::address_v4::loopback()).with_port(port);
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(), stdnet::preconnection(by_address)));
         CHECK(r.error && *r.error == tls::errc::no_trust_policy);
     }
     {

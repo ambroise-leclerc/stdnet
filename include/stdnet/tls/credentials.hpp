@@ -103,8 +103,20 @@ inline bool private_key(view input, bool pkcs8, secret<>& out) noexcept {
     return true;
 }
 
+// The value of a base64 digit, or -1. Neither a branch nor a table lookup depends on the
+// character: PEM text carries private keys.
+inline int base64_digit(char character) noexcept {
+    const auto c = static_cast<unsigned>(static_cast<unsigned char>(character));
+    const auto in = [c](unsigned low, unsigned high) { return 0u - ((((c - low) | (high - c)) >> 31) ^ 1u); };
+    const unsigned upper = in('A', 'Z'), lower = in('a', 'z'), digit = in('0', '9'), plus = in('+', '+'), slash = in('/', '/');
+    const unsigned value = (upper & (c - 'A')) | (lower & (c - 'a' + 26)) | (digit & (c - '0' + 52)) | (plus & 62u) | (slash & 63u);
+    const unsigned valid = upper | lower | digit | plus | slash;
+    return static_cast<int>((value & valid) | ~valid);
+}
+
 // Decodes the next PEM block with the given label. Returns false on a malformed block; `found`
-// is false when only whitespace remains.
+// is false when only whitespace remains. The decoding of the base64 digits is constant time; the
+// layout (line breaks, padding) is not secret.
 inline bool pem_block(std::string_view& source, std::string_view label, std::vector<byte>& decoded, bool& found) {
     constexpr std::string_view whitespace = " \r\n\t";
     decoded.clear();
@@ -118,7 +130,6 @@ inline bool pem_block(std::string_view& source, std::string_view label, std::vec
     source.remove_prefix(begin.size());
     const auto stop = source.find(end);
     if (stop == source.npos) return false;
-    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     decoded.reserve(stop / 4 * 3 + 3);
     unsigned bits = 0, count = 0, padding = 0;
     for (const auto character : source.substr(0, stop)) {
@@ -127,8 +138,8 @@ inline bool pem_block(std::string_view& source, std::string_view label, std::vec
             ++padding;
             continue;
         }
-        const auto digit = alphabet.find(character);
-        if (digit == alphabet.npos || padding) return false;
+        const int digit = base64_digit(character);
+        if (digit < 0 || padding) return false;
         bits = (bits << 6) | static_cast<unsigned>(digit);
         count += 6;
         if (count >= 8) {
@@ -214,12 +225,14 @@ public:
         if (key_pem.find_first_not_of(" \r\n\t") != key_pem.npos) return {}; // extra key material
         return credentials(detail::make_identity(chain, key, pkcs8, ec));
     }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) // the throwing overloads need exceptions
     static credentials from_pem(std::string_view chain_pem, std::string_view key_pem) {
         std::error_code ec;
         auto c = from_pem(chain_pem, key_pem, ec);
         if (ec) throw std::system_error(ec, "tls::credentials::from_pem");
         return c;
     }
+#endif
 
     // From DER: the certificates (leaf first) and a PKCS#8 or SEC 1 private key.
     static credentials from_der(std::span<const std::span<const std::byte>> chain, std::span<const std::byte> key,
@@ -237,12 +250,14 @@ public:
         const bool pkcs8 = version.size() == 1 && version.front() == 0;
         return credentials(detail::make_identity(certificates, key_der, pkcs8, ec));
     }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) // the throwing overloads need exceptions
     static credentials from_der(std::span<const std::span<const std::byte>> chain, std::span<const std::byte> key) {
         std::error_code ec;
         auto c = from_der(chain, key, ec);
         if (ec) throw std::system_error(ec, "tls::credentials::from_der");
         return c;
     }
+#endif
 
     // Hosted convenience: reads two PEM files (each at most 256 KiB).
     static credentials from_pem_files(const std::filesystem::path& chain, const std::filesystem::path& key,
@@ -258,12 +273,14 @@ public:
         }
         return from_pem(chain_pem, key_pem, ec);
     }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) // the throwing overloads need exceptions
     static credentials from_pem_files(const std::filesystem::path& chain, const std::filesystem::path& key) {
         std::error_code ec;
         auto c = from_pem_files(chain, key, ec);
         if (ec) throw std::system_error(ec, "tls::credentials::from_pem_files");
         return c;
     }
+#endif
 
     credentials() = default; // empty: no identity
     explicit operator bool() const noexcept { return identity_ != nullptr; }
@@ -308,22 +325,26 @@ public:
         if (!detail::pem_block(pem, "CERTIFICATE", extra, found) || found) return {}; // more than one
         return make(std::move(der), ec);
     }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) // the throwing overloads need exceptions
     static certificate from_pem(std::string_view pem) {
         std::error_code ec;
         auto c = from_pem(pem, ec);
         if (ec) throw std::system_error(ec, "tls::certificate::from_pem");
         return c;
     }
+#endif
     static certificate from_der(std::span<const std::byte> der, std::error_code& ec) {
         const auto* p = reinterpret_cast<const detail::byte*>(der.data());
         return make(std::vector<detail::byte>(p, p + der.size()), ec);
     }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) // the throwing overloads need exceptions
     static certificate from_der(std::span<const std::byte> der) {
         std::error_code ec;
         auto c = from_der(der, ec);
         if (ec) throw std::system_error(ec, "tls::certificate::from_der");
         return c;
     }
+#endif
 
     certificate() = default; // empty
     explicit operator bool() const noexcept { return der_ != nullptr; }

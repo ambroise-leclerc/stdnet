@@ -11,7 +11,8 @@ C++ networking library could use that model. Its public API has four main featur
 * **no data lost in the error channel** — byte counts are values, end of stream is
   `set_value(0)`, and `| as_expected` turns `error_code`s into `std::expected` values;
 * **secure by default** — the TAPS layer requires an explicit opt-out for cleartext, and
-  `security_parameters{}` gives TLS 1.3 with the built-in engine ([docs/TLS.md](docs/TLS.md)).
+  `security_parameters{}` gives TLS 1.3 with the built-in engine, or OpenSSL or mbedTLS
+  ([docs/TLS.md](docs/TLS.md)).
 
 The specification is in [docs/SPEC.md](docs/SPEC.md); the survey of the papers it is based on
 is in [docs/RESEARCH.md](docs/RESEARCH.md); measurements against raw sockets and Asio are in
@@ -144,14 +145,16 @@ module include:
 | `STDNET_REACTOR_INTERVAL` | `256` | Completions run before the reactor is polled again ([PERF](docs/PERF.md)) |
 | `STDNET_ENABLE_STATS` | `OFF` | Reactor counters in `io_context::stats()` (benchmarks) |
 | `STDNET_USE_STDEXEC` | `OFF` | Use stdexec even when the standard library has senders |
-| `STDNET_TLS_ENGINE` | `builtin` | `builtin`: TLS 1.3 client and server engine ([TLS](docs/TLS.md)); `none`: no TLS (`security_parameters{}` reports `not_supported`) |
+| `STDNET_TLS_ENGINE` | `builtin` | Engine of the TAPS layer ([TLS](docs/TLS.md)): `builtin` (TLS 1.3 client and server, no dependency), `openssl` (OpenSSL 3, Web PKI), `mbedtls` (mbedTLS 3.6), `none` (no TLS: `security_parameters{}` reports `not_supported`) |
+| `STDNET_TLS_MAX_RECORD` | `16384` | Built-in engine: largest record, advertised with RFC 8449 `record_size_limit` (smaller buffers on embedded targets) |
+| `STDNET_TLS_MAX_HANDSHAKE` | `16384` | Built-in engine: largest handshake message accepted |
 
 ```sh
 cmake -S . -B build -DSTDNET_BACKEND=poll -DSTDNET_INLINE_DEPTH=8
 ```
 
 The settings name the namespace that holds every stdnet entity (`stdnet::inline
-cfg_epoll_i0_r256_s0_x1_t1`, never named by user code), so two translation units built with
+cfg_epoll_i0_r256_s0_x1_t1_m16384_h16384`, never named by user code), so two translation units built with
 different settings cannot exchange stdnet types: the program fails to link instead of silently
 violating the ODR (MSVC also reports `LNK2038` through `#pragma detect_mismatch`). Without CMake
 the header is absent and the defaults apply. Defining the former macros (`-DSTDNET_INLINE_DEPTH=8`,
@@ -187,9 +190,10 @@ stdexec, included in the global module fragment, exposes TU-local entities.
 Version 0.2. Tested on Linux with GCC 13 and Clang 18, with the epoll and poll backends, under
 AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer. The macOS (poll) and Windows
 (WSAPoll) code paths are written and in the CI matrix but not yet verified. TLS 1.3 is available
-as a server and as a client authenticating servers by pinning or a trust-verification sender (not
-audited, no Web PKI validation, see [docs/TLS.md](docs/TLS.md)); QUIC and the other extensions
-listed in SPEC §10 are not implemented.
+as a server and as a client: the built-in engine authenticates servers by pinning or a
+trust-verification sender and is reviewed for constant time on x86-64 and Cortex-M (no external
+audit); the OpenSSL and mbedTLS engines add Web PKI validation (see [docs/TLS.md](docs/TLS.md)).
+QUIC and the other extensions listed in SPEC §10 are not implemented.
 
 ## Development and releases
 

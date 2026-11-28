@@ -10,8 +10,8 @@
 // "secure by default" (P1860), so a preconnection must either carry security parameters the
 // implementation supports or explicitly opt out with security_parameters::disabled(). TLS 1.3
 // (#33) is available for listen() with a local identity and for initiate() with a pinned server
-// certificate or a trust-verification sender; secure datagram transports report
-// error::not_supported.
+// certificate, a trust-verification sender, or (OpenSSL and mbedTLS engines) the Web PKI; secure
+// datagram transports report error::not_supported.
 #pragma once
 
 #include "config.hpp"
@@ -98,6 +98,14 @@ public:
         verify_ = std::move(v);
         return *this;
     }
+    // stdnet extension: the root certificates a client trusts for Web PKI validation (path
+    // building, validity dates, the server's name), instead of the system's trust store. Used by
+    // the OpenSSL and mbedTLS engines when neither a pin nor a trust-verification sender is given;
+    // the built-in engine does no path validation and ignores them.
+    security_parameters& trust_anchors(std::vector<tls::certificate> roots) {
+        anchors_ = std::move(roots);
+        return *this;
+    }
     // stdnet extension: time allowed for a handshake (listener: from accept to the client's
     // Finished; initiate: from the TCP connection to the end of the handshake), and number of
     // handshakes a listener runs at once (more TCP connections wait in the backlog).
@@ -115,6 +123,7 @@ public:
     const std::vector<std::string>& alpn() const noexcept { return alpn_; }
     const std::vector<tls::certificate>& pinned_server_certificate() const noexcept { return pinned_; }
     const tls::trust_verifier& trust_verification() const noexcept { return verify_; }
+    const std::vector<tls::certificate>& trust_anchors() const noexcept { return anchors_; }
     std::chrono::milliseconds handshake_timeout() const noexcept { return handshake_timeout_; }
     std::size_t max_concurrent_handshakes() const noexcept { return max_handshakes_; }
 
@@ -124,6 +133,7 @@ private:
     std::vector<std::string> alpn_;
     std::vector<tls::certificate> pinned_;
     tls::trust_verifier verify_;
+    std::vector<tls::certificate> anchors_;
     std::chrono::milliseconds handshake_timeout_{10000};
     std::size_t max_handshakes_ = 16;
 };
@@ -380,7 +390,7 @@ struct connection_io_sender {
         std::optional<plain_op> plain;
 #if defined(STDNET_LIB_TLS)
         using secure_op = tls::detail::tls_op<Send ? tls::detail::op_kind::send : tls::detail::op_kind::receive,
-                                              ip::tcp::socket, tls::builtin_engine, Seq, Rcvr>;
+                                              ip::tcp::socket, tls::default_engine, Seq, Rcvr>;
         std::optional<secure_op> secure;
 #endif
         op(connection& c, const Seq& b, Rcvr r) {
@@ -479,7 +489,7 @@ struct initiate_impl {
         void set_stopped() && noexcept { ex::set_stopped(std::move(*self->rcvr)); }
         ex::env_of_t<Rcvr> get_env() const noexcept { return ex::get_env(*self->rcvr); }
     };
-    using handshake_state = tls::detail::tls_op<tls::detail::op_kind::handshake, ip::tcp::socket, tls::builtin_engine,
+    using handshake_state = tls::detail::tls_op<tls::detail::op_kind::handshake, ip::tcp::socket, tls::default_engine,
                                                 tls::detail::no_buffers, handshake_rcvr>;
     std::shared_ptr<const tls::engine_config> tls_config; // null: cleartext
     std::chrono::milliseconds handshake_timeout{};
@@ -633,16 +643,17 @@ struct initiate_op : op_base {
     // or a trust-verification sender the server cannot be authenticated, and nothing is sent.
     std::shared_ptr<const tls::engine_config> make_tls_config(std::error_code& error) noexcept {
         const auto& sp = pc.security();
-        if (sp.pinned_server_certificate().empty() && !sp.trust_verification()) {
-            error = make_error_code(tls::errc::no_trust_policy);
-            return nullptr;
-        }
         try {
             auto c = std::make_shared<tls::engine_config>();
             c->alpn = sp.alpn();
             c->server_name = pc.remote()->hostname().value_or("");
             c->pinned_certificates = sp.pinned_server_certificate();
             c->verify_trust = sp.trust_verification();
+            c->trust_anchors = sp.trust_anchors();
+            if (!tls::default_engine::can_authenticate_server(*c)) {
+                error = make_error_code(tls::errc::no_trust_policy);
+                return nullptr;
+            }
             return c;
         } catch (...) {
             error = std::make_error_code(std::errc::not_enough_memory);
@@ -713,7 +724,7 @@ struct listener_state {
         void set_stopped() && noexcept { st->on_handshake(sl, std::make_error_code(std::errc::operation_canceled)); }
         internal_env get_env() const noexcept { return {st}; }
     };
-    using handshake_op = tls::detail::tls_op<tls::detail::op_kind::handshake, ip::tcp::socket, tls::builtin_engine,
+    using handshake_op = tls::detail::tls_op<tls::detail::op_kind::handshake, ip::tcp::socket, tls::default_engine,
                                              tls::detail::no_buffers, handshake_rcvr>;
     struct slot {
         enum class phase { free, handshaking, ready } state = phase::free;

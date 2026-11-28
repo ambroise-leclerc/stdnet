@@ -1,5 +1,5 @@
 set(STDNET_EXAMPLES http_hello taps_get echo_senders)
-if(STDNET_TLS_ENGINE STREQUAL "builtin")
+if(NOT STDNET_TLS_ENGINE STREQUAL "none")
     list(APPEND STDNET_EXAMPLES https_hello)
 endif()
 foreach(example ${STDNET_EXAMPLES})

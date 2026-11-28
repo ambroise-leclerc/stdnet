@@ -1,0 +1,24 @@
+/* Linker script of the Cortex-M builds of tests/embedded, filled in by run.py per board. */
+MEMORY {
+    FLASH (rx) : ORIGIN = @FLASH_ORIGIN@, LENGTH = @FLASH_LENGTH@
+    RAM (rwx) : ORIGIN = @RAM_ORIGIN@, LENGTH = @RAM_LENGTH@
+}
+SECTIONS {
+    .text : {
+        KEEP(*(.vectors))
+        *(.text*)
+        KEEP(*(.init)) KEEP(*(.fini))
+        . = ALIGN(4);
+        __preinit_array_start = .; KEEP(*(.preinit_array)) __preinit_array_end = .;
+        __init_array_start = .; KEEP(*(SORT(.init_array.*))) KEEP(*(.init_array)) __init_array_end = .;
+        __fini_array_start = .; KEEP(*(.fini_array)) __fini_array_end = .;
+    } > FLASH
+    .rodata : { *(.rodata*) . = ALIGN(4); } > FLASH
+    .ARM.exidx : { *(.ARM.exidx*) } > FLASH
+    .data : { __data_start = .; *(.data*) . = ALIGN(4); __data_end = .; } > RAM AT > FLASH
+    __data_load = LOADADDR(.data);
+    .bss (NOLOAD) : { __bss_start = .; *(.bss*) *(COMMON) . = ALIGN(8); __bss_end = .; } > RAM
+    end = .;
+    __stack_top = ORIGIN(RAM) + LENGTH(RAM);
+    __stack_limit = __stack_top - @STACK_SIZE@;
+}

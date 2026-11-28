@@ -3,6 +3,8 @@
 //
 //   taps_get localhost 8443 / server-cert.pem    HTTPS: TLS 1.3, the server authenticated by the
 //                                                public key of its pinned certificate
+//   taps_get example.com 443 / web-pki           HTTPS: the server validated with the Web PKI
+//                                                (STDNET_TLS_ENGINE=openssl, the system's roots)
 //   taps_get localhost 8080 /                    HTTP: cleartext, requested explicitly
 //
 // With https_hello and the test identity: https_hello tests/fixtures/tls/cert.pem
@@ -14,6 +16,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 
 // STDNET_EXAMPLE_MODULE: the same program built with the named module (#34).
@@ -29,11 +32,13 @@ namespace ex = stdnet::ex;
 namespace {
 
 ex::task<std::string> get(net::io_context::scheduler_type sch, std::string host, net::ip::port_type port,
-                          std::string path, std::optional<net::tls::certificate> pin) {
+                          std::string path, std::optional<net::tls::certificate> pin, bool web_pki) {
     // Secure by default: security_parameters{} requires TLS, and the client must be able to
-    // authenticate the server. Cleartext has to be asked for.
-    auto security = pin ? net::security_parameters{}.pinned_server_certificate({*pin}).alpn({"http/1.1"})
-                        : net::security_parameters::disabled();
+    // authenticate the server (a pin, or the Web PKI of the OpenSSL and mbedTLS engines; the
+    // built-in engine refuses with no_trust_policy). Cleartext has to be asked for.
+    auto security = pin       ? net::security_parameters{}.pinned_server_certificate({*pin}).alpn({"http/1.1"})
+                    : web_pki ? net::security_parameters{}.alpn({"http/1.1"})
+                              : net::security_parameters::disabled();
     net::preconnection pc(net::remote_endpoint().with_hostname(host).with_port(port),
                           net::transport_properties::reliable_stream(), std::move(security));
 
@@ -75,7 +80,8 @@ int main(int argc, char** argv) {
     auto port = static_cast<net::ip::port_type>(argc > 2 ? std::stoi(argv[2]) : 80);
     std::string path = argc > 3 ? argv[3] : "/";
     std::optional<net::tls::certificate> pin;
-    if (argc > 4 && !(pin = load_pin(argv[4]))) return 1;
+    const bool web_pki = argc > 4 && std::string_view(argv[4]) == "web-pki";
+    if (argc > 4 && !web_pki && !(pin = load_pin(argv[4]))) return 1;
 
     net::io_context ctx;
     // Drive the I/O on a second thread while sync_wait runs the coroutine on this one.
@@ -83,7 +89,7 @@ int main(int argc, char** argv) {
     std::thread io([&] { ctx.run(); });
     int rc = 0;
     try {
-        auto [response] = ex::sync_wait(get(ctx.get_scheduler(), host, port, path, pin)).value();
+        auto [response] = ex::sync_wait(get(ctx.get_scheduler(), host, port, path, pin, web_pki)).value();
         std::fwrite(response.data(), 1, response.size(), stdout);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

@@ -106,6 +106,14 @@ namespace std::net {
     struct trust_request;            // server name and certificate chain given to trust verification
     class trust_verifier;            // trust_request -> sender of bool (RFC 9622 trust verification)
     inline constexpr bool available;
+    // engines (§9.5, extension): sans-I/O state machines driven by the adaptors
+    struct engine_config;            // identity, ALPN, server name, pins, trust verifier, trust anchors, random
+    template<class E> concept engine;
+    template<size_t Record, size_t Handshake> class basic_builtin_engine;  // RFC 8449 limits
+    using builtin_engine = basic_builtin_engine</* STDNET_TLS_MAX_RECORD, STDNET_TLS_MAX_HANDSHAKE */>;
+    class openssl_engine;            // <stdnet/tls/openssl.hpp>, OpenSSL 3
+    class mbedtls_engine;            // <stdnet/tls/mbedtls.hpp>, mbedTLS 3.6
+    using default_engine = /* the engine selected by STDNET_TLS_ENGINE */;
   }
 
   // §3.2 adaptor
@@ -291,7 +299,8 @@ meaning from RFC 9622 §6.3 (the TAPS security parameters P3482 builds on): `loc
 order), `pinned_server_certificate(std::vector<tls::certificate>)` (a client accepts a server
 whose leaf certificate carries the public key of one of them) and `trust_verification(tls::trust_verifier)`
 (the trust-verification callback, as a sender of `bool`: see below). `handshake_timeout(...)`
-(listener and client) and `max_concurrent_handshakes(...)` (listener) are implementation
+(listener and client), `max_concurrent_handshakes(...)` (listener) and `trust_anchors(...)`
+(client: the roots of a Web PKI validation, for the engines that do one) are implementation
 extensions. With security, the selected stack is TLS 1.3 over TCP; a secure datagram transport,
 or security without a TLS engine, is `error::not_supported`, never cleartext.
 
@@ -300,8 +309,10 @@ completes with `set_value(bool)`: it runs once the server has proved possession 
 (CertificateVerify) and after the pin check, with a stop token (the handshake deadline) and the
 `io_context`'s scheduler in its environment. `false`, or `set_error`, rejects the server
 (`tls::errc::certificate_unknown`). A client with neither a pinned certificate nor a trust
-verification cannot authenticate the server: `initiate` fails with `tls::errc::no_trust_policy`
-before connecting (secure by default; the built-in engine does no Web PKI path validation).
+verification cannot authenticate the server with the built-in engine: `initiate` fails with
+`tls::errc::no_trust_policy` before connecting (secure by default). The OpenSSL and mbedTLS
+engines then validate the server with the Web PKI (the server's name, the system's trust store or
+`trust_anchors`); without a name to check, they fail the same way.
 The remaining RFC 9622 parameters (groups, cipher suites, signature algorithms, session cache,
 PSK) and the identity-challenge callback are planned (§10).
 Details, profile and limits: [TLS.md](TLS.md).
@@ -353,7 +364,15 @@ security state.
 `tls::stream<Stream>` (with `tls::async_handshake`, `async_shutdown` and the `async_receive` /
 `async_send` overloads) adapts the socket layer. It is a **stdnet extension, not proposed for
 standardisation**: the standard-track way to get TLS is §9.1. Code that only uses §9.1 is portable;
-code that uses `tls::stream` relies on stdnet. Engines model the sans-I/O `tls::engine` concept.
+code that uses `tls::stream` relies on stdnet.
+
+The adaptors drive any type modelling the sans-I/O `tls::engine` concept (buffers in both
+directions, the role, close_notify, the trust decision, state queries; listed in
+[TLS.md](TLS.md#the-engine-concept)). stdnet provides the built-in engine (no dependency; its
+record and handshake buffers sized at build time, the record size advertised with RFC 8449), an
+OpenSSL engine and an mbedTLS engine. `STDNET_TLS_ENGINE` selects `tls::default_engine`, the engine
+of the TAPS layer and the default of `tls::stream<S, Engine>`. The concept is the seam for a future
+standard TLS or a platform library: user code of §9.1 does not change with the engine.
 
 ## 10. Open questions and planned extensions
 
@@ -364,9 +383,9 @@ code that uses `tls::stream` relies on stdnet. Engines model the sans-I/O `tls::
 3. **Listener as a sequence sender** (P3482): needs sequence senders in the standard first.
 4. **TLS and QUIC** behind `security_parameters`; certificate and trust callbacks as senders.
    *Started* (#33): TLS 1.3 server through `listen` and `tls::stream`, client through `initiate`
-   and `tls::stream` with pinned certificates and the trust-verification sender; the remaining
-   RFC 9622 parameters, the identity-challenge callback and other engines are next
-   ([TLS.md](TLS.md)).
+   and `tls::stream` with pinned certificates, the trust-verification sender, and Web PKI with the
+   OpenSSL and mbedTLS engines; the remaining RFC 9622 parameters (groups, suites, session cache,
+   PSK), client certificates and the identity-challenge callback are next ([TLS.md](TLS.md)).
 5. **Framers / message contexts** (TAPS) for message-oriented protocols over streams.
 6. **Completion-based backends** (io_uring, IOCP). The operation model (perform on readiness)
    would gain a "submit" path; nothing in the public API assumes readiness.
@@ -385,8 +404,9 @@ code that uses `tls::stream` relies on stdnet. Engines model the sans-I/O `tls::
 | TCP, UDP sockets and all senders of §8.5 | Done |
 | Resolver (sync and async) | Done |
 | TAPS layer: selection, initiate, listen, connection (TCP, UDP) | Done |
-| TLS 1.3 server: `listen` with `security_parameters`, `tls::stream`, built-in engine (#33) | Done — not audited ([TLS.md](TLS.md)) |
-| TLS 1.3 client: `initiate` with `security_parameters`, `tls::stream`, pinning and trust verification (#33) | Done — not audited; no Web PKI path validation in the built-in engine ([TLS.md](TLS.md)) |
+| TLS 1.3 server: `listen` with `security_parameters`, `tls::stream`, built-in engine (#33) | Done — constant-time review on x86-64 and Cortex-M, no external audit ([TLS.md](TLS.md)) |
+| TLS 1.3 client: `initiate` with `security_parameters`, `tls::stream`, pinning and trust verification (#33) | Done — no Web PKI path validation in the built-in engine ([TLS.md](TLS.md)) |
+| TLS engines: concept, OpenSSL (Web PKI), mbedTLS, RFC 8449 record size limit, Cortex-M footprint (#33) | Done — mbedTLS not yet measured on ESP32 / RP2040 hardware ([TLS.md](TLS.md)) |
 | QUIC, framers, sequence-sender listener | Not started (§10) |
 | `std::execution` backend | stdexec (NVIDIA) today; switches to `<execution>` when `__cpp_lib_senders` is defined |
 | Configuration, feature detection, named module (§12) | Done — module built and tested with Clang; GCC 15 blocked by stdexec in the global module fragment |

@@ -123,6 +123,7 @@ struct client_hello {
     view alpn;           // ProtocolNameList, empty if the extension is absent
     digest invariant{};  // hash of the fields a second ClientHello must repeat (RFC 8446 §4.1.2)
     unsigned share_count = 0;
+    unsigned record_size_limit = 0; // RFC 8449, 0 if the extension is absent
     bool early_data = false;
 };
 
@@ -193,6 +194,11 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
             break;
         case 44: // cookie: never sent by this server
             return errc::illegal_parameter;
+        case 28: // record_size_limit (RFC 8449 §4): at least 64; a larger one than 2^14 + 1 is capped
+            result.record_size_limit = extension.number(2);
+            if (!extension.ok()) return errc::decode_error;
+            if (result.record_size_limit < 64) return errc::illegal_parameter;
+            break;
         case 41: // pre_shared_key: must be last; this server always negotiates a full handshake
             if (!extensions.empty()) return errc::illegal_parameter;
             break;
@@ -208,7 +214,7 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
         default: break;
         }
         if (found < 0) return errc::decode_error;
-        if (kind == 43 || kind == 13 || kind == 10 || kind == 51 || kind == 42 || kind == 45 || kind == 16)
+        if (kind == 43 || kind == 13 || kind == 10 || kind == 51 || kind == 42 || kind == 45 || kind == 16 || kind == 28)
             if (!extension.end()) return errc::decode_error;
         if (kind != 51 && kind != 21 && kind != 41 && kind != 42)
             invariant.update(encoded.first(encoded.size() - extensions.remaining.size()));
@@ -256,7 +262,8 @@ struct record_header_info {
     std::size_t size = 0;
 };
 
-inline errc parse_record_header(view header, bool encrypted, record_header_info& out) noexcept {
+// `max_body`: the largest record body the caller can hold (a smaller one with RFC 8449).
+inline errc parse_record_header(view header, bool encrypted, record_header_info& out, std::size_t max_body = max_ciphertext) noexcept {
     reader input{header};
     out.type = static_cast<byte>(input.number(1));
     const auto version = input.number(2);
@@ -264,7 +271,8 @@ inline errc parse_record_header(view header, bool encrypted, record_header_info&
     if (!input.end()) return errc::decode_error;
     // TLSPlaintext's legacy_record_version is ignored (RFC 8446 §5.1); protected records carry 0x0303.
     if (out.type == application_data && version != 0x0303) return errc::protocol_version;
-    if (out.size > (encrypted && out.type == application_data ? max_ciphertext : max_plaintext)) return errc::record_overflow;
+    const auto limit = encrypted && out.type == application_data ? max_body : std::min(max_plaintext, max_body);
+    if (out.size > limit) return errc::record_overflow;
     if (out.size == 0 || (encrypted && out.type == application_data && out.size < record_overhead)) return errc::decode_error;
     return no_error;
 }
@@ -307,23 +315,38 @@ public:
     }
 
     // Authenticates and decrypts `payload` (the record body) in place. On success, the plaintext
-    // is payload[0, size) and `type` its inner content type.
-    errc open(view header, std::span<byte> payload, byte& type, std::size_t& size) noexcept {
+    // is payload[0, size) and `type` its inner content type. `limit`: the largest content this
+    // side accepts (its record_size_limit minus one, RFC 8449).
+    errc open(view header, std::span<byte> payload, byte& type, std::size_t& size, std::size_t limit = max_plaintext) noexcept {
         if (payload.size() < record_overhead) return errc::decode_error;
         auto iv = iv_;
         if (!record_nonce(iv, sequence_)) return errc::sequence_exhausted;
         const auto length = payload.size() - 16;
+        // RFC 8446 §5.4 and RFC 8449 §4: the TLSInnerPlaintext (content, type and padding).
+        if (length > limit + 1) return errc::record_overflow;
         const auto ciphertext = payload.first(length);
         const auto expected = poly_tag(key_, iv, header, ciphertext);
         if (!equal_secret(expected, view(payload).subspan(length))) return errc::bad_record_mac;
         ++sequence_;
         chacha_xor(key_, iv, ciphertext);
-        size = length;
-        while (size != 0 && payload[size - 1] == 0) --size;
-        if (size == 0) return errc::unexpected_message; // no inner content type
-        type = payload[--size];
-        // RFC 8446 §5.4: padding follows the type, so the content limit applies once it is removed.
-        if (size > max_plaintext) return errc::record_overflow;
+        // The content type is the last non-zero byte. The whole record is scanned, whatever the
+        // padding: the time depends on the record's length only, not on the length of its padding
+        // (RFC 8446 §5.4, implementation note; the padding hides the content's length).
+        std::size_t found = 0, position = 0;
+        byte inner = 0;
+        for (std::size_t i = 0; i != length; ++i) {
+            const std::size_t mask = std::size_t{0} - ((unsigned{payload[i]} + 0xffu) >> 8); // payload[i] != 0
+            position ^= (position ^ i) & mask;
+            inner = static_cast<byte>(inner ^ ((inner ^ payload[i]) & mask));
+            found |= mask;
+        }
+        // The content type and the length of the content are handed to the record layer: public.
+        STDNET_TLS_DECLASSIFY(&found, sizeof(found));
+        STDNET_TLS_DECLASSIFY(&inner, sizeof(inner));
+        STDNET_TLS_DECLASSIFY(&position, sizeof(position));
+        if (found == 0) return errc::unexpected_message; // no inner content type
+        type = inner;
+        size = position;
         return no_error;
     }
 

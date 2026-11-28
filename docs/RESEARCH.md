@@ -72,6 +72,13 @@ is expressed as a sender of `bool` rather than a function pointer, so that a ver
 itself wait for I/O (a revocation query, a policy store) without blocking the handshake, and is
 cancelled by the handshake deadline like any other operation.
 
+The engine behind that surface is an implementation choice, as the TLS stack behind a TAPS
+implementation is (RFC 9621 §4 leaves it to the system). stdnet keeps it behind a sans-I/O
+`tls::engine` concept, with a built-in engine and engines on OpenSSL and mbedTLS: a program picks
+one at build time and its code does not change; a future standard TLS, or a platform library,
+would be one more engine. Web PKI validation, which RFC 9622 leaves to the system's trust store,
+is delegated to the libraries that maintain one rather than written from scratch.
+
 ## What a realistic C++29 header looks like, given the above
 
 1. A **sender-based** core, because it is the only polled direction and it reuses C++26

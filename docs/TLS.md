@@ -3,13 +3,17 @@
 stdnet ships a built-in TLS 1.3 engine, client and server, extracted from WebFront's TLS
 (WebFront #631, ADR-024) and reworked for stdnet (#33): no exception, no allocation on the record
 path, errors as values, and credentials loaded from memory. It is header-only and links no TLS
-library.
+library. The same adaptors also drive an **OpenSSL** engine (hosted systems, Web PKI) and an
+**mbedTLS** engine (the TLS library of ESP-IDF and of most Cortex-M SDKs): see [Engines](#engines).
 
-> **Not audited.** The constant-time behaviour of `x25519` and `p256_base` is checked with
-> Valgrind (below); the rest of the engine has not been audited for timing side channels, and no
-> audit has been made on other architectures (Thumb-2 in particular). Keep exposed listeners
-> behind a rate limiter until that review is done. ECDSA *verification* (client) handles public
-> data only and is not constant time.
+> **Reviewed for timing, not externally audited.** Every operation of the built-in engine on a
+> secret (X25519, P-256 scalar multiplication, ECDSA signing, HKDF, ChaCha20-Poly1305, the MAC
+> and Finished checks, the removal of the record padding, the base64 decoding of a PEM key) is
+> checked for secret-dependent branches and memory addresses with Valgrind on x86-64, and for
+> secret-dependent branches and variable-time instructions in the Thumb code of the Cortex-M0, M3,
+> M4 and M33 under QEMU ([Constant time](#constant-time)). No third party has audited the engine,
+> and power or electromagnetic side channels are out of scope. ECDSA *verification* (client)
+> handles public data only and is not constant time.
 
 ## Two surfaces
 
@@ -48,6 +52,17 @@ auto sp = net::security_parameters{}.trust_verification([&](const net::tls::trus
 });
 ```
 
+With the OpenSSL or mbedTLS engine, a client given neither a pin nor a trust verification
+validates the server with the Web PKI, against the system's trust store (OpenSSL) or the roots it
+is given (`trust_anchors`, a stdnet extension; required with mbedTLS, which has no system store):
+
+```cpp
+net::preconnection pc(net::remote_endpoint().with_hostname("example.com").with_port(443),
+                      net::transport_properties::reliable_stream(),
+                      net::security_parameters{}.alpn({"http/1.1"}));        // Web PKI (OpenSSL)
+auto sp = net::security_parameters{}.trust_anchors({net::tls::certificate::from_pem(my_root_pem)});
+```
+
 This is the forward-compatible surface: the names come from RFC 9622 §6.3, which P3482 builds on.
 Code that only uses it moves to `std::net` with the namespace change if the standard ever gets TLS,
 or keeps working on stdnet if it does not.
@@ -65,13 +80,16 @@ co_await net::tls::async_shutdown(s);
 Its senders have the names and completion signatures of the socket senders, so code written
 against the `byte_stream` concept (`tcp::socket`, `tls::stream`, `connection`) is written once
 (see `serve_http` in `examples/https_hello.cpp`). `tls::stream` is not proposed for
-standardisation, like `asio::ssl`.
+standardisation, like `asio::ssl`. Its second template parameter is the engine
+(`tls::stream<tcp::socket, tls::openssl_engine>`); it defaults to `tls::default_engine`, the engine
+of the TAPS layer.
 
 ## Semantics
 
 * `async_receive` completing with 0 is an **authenticated** end of stream (close_notify). The end
   of the transport without close_notify is `tls::errc::truncated_stream`, an error.
-* `async_send` encrypts and transmits the whole buffer sequence, in records of at most 16 KiB.
+* `async_send` encrypts and transmits the whole buffer sequence, in records of at most 16 KiB (or
+  the peer's `record_size_limit`, RFC 8449).
 * Errors are `std::error_code`s: `tls::errc` has one value per TLS alert (RFC 8446 §6), sent or
   received, plus local conditions (`handshake_timeout`, `truncated_stream`, `invalid_credentials`,
   `no_local_identity`, ...), in `tls_category()`. `| as_expected` works unchanged.
@@ -95,8 +113,9 @@ the limit bounds the work in progress, it is not a defence against denial of ser
 
 Both roles: TLS 1.3 only, `TLS_CHACHA20_POLY1305_SHA256`, x25519, ECDSA P-256 with SHA-256,
 HelloRetryRequest, KeyUpdate, close_notify, the middlebox-compatibility change_cipher_spec, ALPN
-from `security_parameters::alpn()`. Handshake messages may span records, up to 16 KiB each, and a
-record may carry several of them.
+from `security_parameters::alpn()`, record size limit (RFC 8449, see [below](#record-size-limit-and-footprint)).
+Handshake messages may span records, up to 16 KiB each (`STDNET_TLS_MAX_HANDSHAKE`), and a record
+may carry several of them.
 
 **Server.** The server's ALPN order wins; an offer with no common protocol gets
 `no_application_protocol`. SNI is ignored. No resumption, no 0-RTT (offered early data is skipped,
@@ -123,8 +142,8 @@ of its leaf certificate (CertificateVerify, then Finished), and the client accep
   deadline.
 
 With neither, `initiate` and `async_handshake(role::client)` fail with `tls::errc::no_trust_policy`
-before sending anything: secure by default. General-purpose Web PKI clients are meant for the
-OpenSSL / platform / mbedTLS engines (phase 3).
+before sending anything: secure by default. General-purpose Web PKI clients use the OpenSSL or
+mbedTLS engine.
 
 Credentials: an ECDSA P-256 certificate chain, leaf first, and its unencrypted private key, as PEM
 (`CERTIFICATE` blocks, then one `PRIVATE KEY` or `EC PRIVATE KEY` block) or DER. The loader checks
@@ -135,48 +154,203 @@ hosted convenience.
 
 ## Engines
 
-The adaptors drive any type modelling `tls::engine`: a sans-I/O state machine with caller-visible
-buffers (`set_role`, `receive_buffer`/`received`, `send_buffer`/`sent`, `read_buffer`/`consume`,
-`write_buffer`/`commit`, `shutdown`, `trust_pending`/`verified`, and the queries
-`handshake_complete`, `peer_closed`, `failed`, `error`, `alpn`, `role`, `peer_certificates`,
-`wants_input`, `close_sent`): the adaptors use nothing else. When the engine reports
-`trust_pending()`, the handshake adaptor runs the trust-verification sender of the
-`engine_config` and passes its decision to `verified(bool)`. Other engines (mbedTLS on Cortex-M
-and ESP32, OpenSSL on hosted systems, a future standard one) only have to model it. Randomness is
-a customisation point (`engine_config::random`, default `getentropy`/`BCryptGenRandom`).
+The adaptors (`tls::stream`, the TAPS `connection` and listener) drive any type modelling
+`tls::engine`. Three engines model it; `STDNET_TLS_ENGINE` selects the one of the TAPS layer
+(`tls::default_engine`), and the others stay usable with `tls::stream` when their library is linked:
 
-`tls::server_engine` keeps the phase 1 behaviour: a `builtin_engine` whose role is fixed to
-server at construction.
+| Engine | Header | Library | Server authentication (client) | Use |
+|---|---|---|---|---|
+| `tls::builtin_engine` | `<stdnet/tls/engine.hpp>` | none | pin and/or trust-verification sender | every profile, embedded targets, servers with their own identity |
+| `tls::openssl_engine` | `<stdnet/tls/openssl.hpp>` | OpenSSL 3 | pin and/or sender, else Web PKI (system store or `trust_anchors`) | hosted clients of the public Internet |
+| `tls::mbedtls_engine` | `<stdnet/tls/mbedtls.hpp>` | mbedTLS 3.6 | pin and/or sender, else Web PKI (`trust_anchors`) | ESP32 (ESP-TLS), Cortex-M SDKs, hardware acceleration |
 
-The built-in engine (`tls::builtin_engine`, both roles) keeps fixed buffers: about 68 KiB per
-connection (16.6 KiB of input, 16.6 KiB of output, 16 KiB for a handshake message, 16 KiB for the
-server's Certificate kept by a client), allocated once per connection with the stream; the record
-path does not allocate. RFC 8449 (record size limit) would let embedded targets shrink them.
+### The engine concept
+
+An engine is a sans-I/O state machine: it never performs I/O, never blocks, never throws, and
+reports errors as `tls::errc` values. Its configuration is a `std::shared_ptr<const engine_config>`
+(identity, ALPN, server name, pins, trust-verification sender, trust anchors, random source). The
+adaptors use exactly these members:
+
+| Member | Meaning |
+|---|---|
+| `E(std::shared_ptr<const engine_config>)` | construction; nothing happens until the role is set |
+| `static bool can_authenticate_server(const engine_config&)` | a client with this configuration can authenticate a server; `initiate` checks it before connecting (`no_trust_policy`) |
+| `bool set_role(role)` | fixes the role once (a client queues its first flight); `false` for another role later |
+| `span<byte> receive_buffer()`, `received(n)`, `received_eof()` | bytes from the transport, and its end |
+| `span<const byte> send_buffer()`, `sent(n)` | bytes for the transport (handshake flights, records, alerts) |
+| `span<const byte> read_buffer()`, `consume(n)` | decrypted application data |
+| `span<byte> write_buffer()`, `commit(n)` | plaintext of one record, protected by `commit` |
+| `shutdown()` | queues close_notify after the data already committed |
+| `trust_pending()`, `verified(bool)` | the handshake waits for the trust-verification sender, then gets its decision |
+| `handshake_complete()`, `peer_closed()`, `failed()`, `error()` | state; `peer_closed` is the authenticated end of the stream (close_notify) |
+| `alpn()`, `role()`, `peer_certificates()` | the negotiated protocol, the role, the peer's chain (DER, leaf first) |
+| `wants_input()`, `close_sent()` | more bytes from the peer are needed and there is room; close_notify has left `send_buffer` |
+
+`tls::server_engine` keeps the phase 1 behaviour: a `builtin_engine` whose role is fixed to server
+at construction. The adaptors serialise the calls on one engine (one mutex per stream). The other engines only have
+to model this concept: a future `std::net` TLS, a platform library (Schannel, Network.framework),
+or a hardware TLS offload.
+
+### Trust policy, the same on every engine
+
+| Configuration of the client | Built-in | OpenSSL | mbedTLS |
+|---|---|---|---|
+| pinned certificate(s) | the leaf's public key must match | same | same |
+| trust-verification sender | asked once the server's Finished is checked | asked when the server's Certificate arrives (`SSL_set_retry_verify`); the connection is delivered once CertificateVerify and Finished have also succeeded | asked once the server's Finished is checked (the handshake is driven step by step) |
+| neither, with a server name | `no_trust_policy` | Web PKI: system trust store, or `trust_anchors`; name (DNS or IP) and dates checked | Web PKI with `trust_anchors` (`no_trust_policy` without them) |
+| neither, without a name | `no_trust_policy` | `no_trust_policy` | `no_trust_policy` |
+
+A mismatched pin is `unknown_ca`, a rejection by the sender `certificate_unknown` (the alert the
+server receives too, except an mbedTLS server, which reports the plaintext alert it receives after
+its Finished as `bad_record_mac`). A Web PKI failure is `unknown_ca` (no path to a root),
+`certificate_expired`, `certificate_unknown` (another name) or `bad_certificate`.
+
+### OpenSSL engine
+
+`tls::openssl_engine` (OpenSSL 3.0 or later; `STDNET_TLS_ENGINE=openssl` links `OpenSSL::SSL`):
+memory BIOs between OpenSSL and the adaptors, TLS 1.3 only, every suite and group OpenSSL enables
+(AES-GCM, ChaCha20-Poly1305; X25519, P-256, the hybrid post-quantum groups), RSA and ECDSA server
+certificates. Server credentials are the same `tls::credentials` (an ECDSA P-256 chain). No session
+resumption, no tickets. `engine_config::random` is not used (OpenSSL has its own generator). The
+system trust store is loaded once per process; `SSL_CERT_FILE` and `SSL_CERT_DIR` apply. Each
+connection allocates OpenSSL objects and four 16 KiB staging buffers.
+
+### mbedTLS engine (spike for RP2040 and ESP32)
+
+`tls::mbedtls_engine` (mbedTLS 3.6 or later with `MBEDTLS_SSL_PROTO_TLS1_3`;
+`STDNET_TLS_ENGINE=mbedtls` links mbedtls, mbedx509 and mbedcrypto): mbedTLS's I/O callbacks only
+move bytes between its staging buffers and the SSL context. TLS 1.3 only, the suites and groups of
+the mbedTLS configuration, Web PKI against `trust_anchors`. `engine_config::random` feeds mbedTLS's
+generator, so an embedded target plugs its TRNG there (`esp_fill_random`, the RP2040's ROSC);
+`psa_crypto_init()` is called once. To pause before its last flight for the trust-verification
+sender, the engine reads mbedTLS's handshake state (a private member, `MBEDTLS_PRIVATE(state)`).
+
+It is tested on Linux with the distribution's mbedTLS (every engine against every engine, and the
+TAPS layer against OpenSSL). On ESP32 it is the path to ESP-TLS and its hardware AES, SHA and
+ECC; its footprint there, and on an RP2040, still has to be measured with the target SDKs (ESP-IDF,
+pico-sdk): the measurements below are those of the built-in engine.
+
+## Record size limit and footprint
+
+The built-in engine keeps its buffers inside the engine object (no allocation on the record
+path). Their size comes from two build options, written to `<stdnet/config_site.hpp>`:
+
+* `STDNET_TLS_MAX_RECORD` (512 to 16384, default 16384): the largest record plaintext it receives
+  and sends. It is advertised to the peer with the `record_size_limit` extension (RFC 8449), in
+  the ClientHello and in the server's EncryptedExtensions; the peer's limit bounds the records sent
+  to it. A peer that ignores the extension and sends larger records gets `record_overflow`.
+  Unprotected handshake records (a ClientHello, a ServerHello) are not subject to the limit and may
+  take up to 2 KiB. OpenSSL does not implement RFC 8449 (`-max_send_frag` caps its records);
+  mbedTLS does with `MBEDTLS_SSL_RECORD_SIZE_LIMIT`.
+* `STDNET_TLS_MAX_HANDSHAKE` (2048 to 16384, default 16384): the largest handshake message it
+  accepts (a ClientHello on a server, the server's Certificate on a client, kept for
+  `peer_certificates()`).
+
+`tls::basic_builtin_engine<Record, Handshake>` is the engine with other limits; `builtin_engine`
+uses the configured ones. On x86-64 the default engine takes about 68 KiB.
+
+Measured on Cortex-M by `tests/embedded/run.py` (GCC 14, `-Os`, Thumb, newlib-nano, `-fno-exceptions
+-fno-rtti`; the test program completes a TLS 1.3 handshake between two engines, exchanges data and
+closes; code size of the whole program, without the start-up code's few hundred bytes):
+
+| Target | Limits (record / handshake) | Code (.text) | Constants (.rodata) | RAM per engine | Peak stack | Heap |
+|---|---|---|---|---|---|---|
+| Cortex-M0+ (RP2040, built only) | 16384 / 16384 | 34.0 KiB | 6.7 KiB | 67.7 KiB | – | – |
+| Cortex-M0+ (RP2040, built only) | 2048 / 4096 | 33.9 KiB | 6.7 KiB | 15.5 KiB | – | – |
+| Cortex-M3 (QEMU mps2-an385) | 16384 / 16384 | 34.8 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
+| Cortex-M4 (QEMU mps2-an386) | 16384 / 16384 | 35.2 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
+| Cortex-M4 (QEMU mps2-an386) | 2048 / 4096 | 35.2 KiB | 6.2 KiB | 15.5 KiB | 3.4 KiB | 1.7 KiB |
+| Cortex-M33 (QEMU mps2-an505) | 16384 / 16384 | 34.7 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
+| Cortex-M33 (QEMU mps2-an505) | 2048 / 4096 | 34.6 KiB | 6.2 KiB | 15.5 KiB | 3.4 KiB | 1.7 KiB |
+
+The heap holds the configurations and the credentials (loaded once); the handshakes and records
+do not allocate. The peak stack is the deepest one of the whole run (ECDSA signing on the server).
+The CI job `embedded` prints the full report (every target, both limits) in its summary.
+
+The code (X25519, P-256 signing and verification, SHA-256, HMAC, ChaCha20-Poly1305, both roles)
+fits the 2 MiB flash of an RP2040 and the 4 MiB of an ESP32 many times over. With the default
+limits, one connection needs 68 KiB of RAM (an RP2040 has 264 KiB); with 2048 / 4096, 15.5 KiB.
+On the ESP32 (Xtensa) only the mbedTLS path is planned; the built-in engine is portable C++ and
+should compile there unchanged, unmeasured.
+
+## Constant time
+
+The built-in engine is written so that no branch and no memory address depends on a secret: field
+arithmetic with masks (`select`, `nonzero`, a `volatile` mask that keeps Clang from turning a
+selection back into a branch), the Montgomery ladder of X25519, a fixed double-and-add schedule
+for P-256 with masked selection, Fermat inversion with a public exponent, ChaCha20 and SHA-256
+without tables, Poly1305 in 26-bit limbs, constant-time comparison of tags and Finished messages.
+What the engine discloses on purpose (a signature, the outcome of a MAC check, the content type
+and length of a record, a rejected RFC 6979 candidate) is marked with `STDNET_TLS_DECLASSIFY`.
+
+Two checks run in CI:
+
+* **Valgrind, x86-64** (`stdnet_tls_constant_time`, GCC and Clang `-O2`): the secrets are marked
+  undefined (the scalars, the ECDSA key, the traffic secrets, the record plaintext) and Memcheck
+  fails on any conditional jump or memory address that depends on them.
+* **QEMU, Cortex-M** (`tests/embedded/run.py`, job `embedded`): each secret operation runs on two
+  secrets on the Cortex-M0 (ARMv6-M, as the RP2040's M0+), M3, M4 and M33; QEMU logs every
+  translation block executed, and the two runs must execute the same blocks in the same order. The
+  instructions of every function executed are checked for division (`UDIV`/`SDIV`, software
+  division) and, on the Cortex-M3, for the long multiplications whose latency depends on the
+  operands.
+
+The review on Thumb found two problems, fixed in #33 phase 3:
+
+* On ARMv6-M (Cortex-M0, M0+, so the RP2040), the field and Poly1305 multiplications compiled to
+  calls to libgcc's `__aeabi_lmul`, which branches on its operands: X25519, P-256 and ECDSA signing
+  were not constant time there. On the Cortex-M3, `UMULL`/`UMLAL` terminate early on small
+  operands. `multiply_wide` now forms 32 x 32-bit products from four 16 x 16-bit `MUL`, which take a
+  fixed time, on ARMv6-M, ARMv7-M (M3) and ARMv8-M Baseline (M23); the M4, M7 and M33 keep their
+  single-cycle long multiply. A value barrier keeps GCC from turning `x + (x << 2)` back into a
+  multiplication. On the M3 an X25519 now executes about 1.5 million translation blocks, against
+  0.58 million on the M4.
+* Poly1305 divided public loop indices (`UDIV` on the M3/M4, a variable-time library call on the
+  M0): replaced by comparisons and a table computed at compile time, so that the "no division" rule
+  holds without exception.
+
+Also fixed by the review: the removal of the record padding scanned from the end and stopped at
+the content type, so its time revealed the length of the padding (which exists to hide the
+content's length): it now scans the whole record with masks. The PEM base64 decoder looked digits
+up with `string::find`, whose time depends on the character of the private key: replaced by
+arithmetic.
+
+Limits: the QEMU check covers control flow and instruction choice, not memory addresses (Valgrind
+covers those, on x86-64, for the same source; the engine has no secret-indexed table), nor the
+timing of an instruction that QEMU does not model (a conditional instruction in an IT block is
+executed whether its condition holds or not, and takes a fixed time on these cores). Caches and
+flash wait states are not modelled; Cortex-M parts without a data cache do not have cache-timing
+channels, Cortex-M7 parts do. The OpenSSL and mbedTLS engines inherit the side-channel properties
+of their libraries.
 
 ## Configuration and profiles
 
 `STDNET_TLS_ENGINE` (CMake, written to `<stdnet/config_site.hpp>`, #34) selects `builtin`
-(default) or `none`. Feature detection: `STDNET_LIB_TLS` (`202612L`) in `<stdnet/version.hpp>`,
+(default), `openssl`, `mbedtls` or `none`; `STDNET_TLS_MAX_RECORD` and `STDNET_TLS_MAX_HANDSHAKE`
+size the built-in engine. Feature detection: `STDNET_LIB_TLS` (`202612L`) in `<stdnet/version.hpp>`,
 `stdnet::lib_tls` and `stdnet::tls::available` in code, also after `import stdnet;`.
 
 | Profile | TLS |
 |---|---|
-| Hosted (Linux, macOS, Windows) | built-in engine (client and server); OpenSSL engine planned |
-| Cortex-M, ESP32 (#5, #6) | built-in engine or mbedTLS (planned); footprint to measure |
+| Hosted (Linux, macOS, Windows) | built-in engine (client and server), or OpenSSL (Web PKI) |
+| Cortex-M (#5) | built-in engine (measured above, smaller limits with RFC 8449), or mbedTLS |
+| ESP32 (#6) | mbedTLS (ESP-TLS); the built-in engine is portable, unmeasured |
 | 8-bit AVR (#3, #4) | none: 16 KiB records, the transcript and the certificate do not fit in 2–16 KB of RAM |
 
 With `none`, the TLS names stay declared and fail to compile when used, and
 `security_parameters{}` reports `error::not_supported` at run time: never a silent fallback to
 cleartext.
 
-## Not implemented yet (#33 phase 3)
+## Not implemented yet
 
-* Web PKI validation (trust store, path building, name and date checks): through the OpenSSL /
-  platform / mbedTLS engines rather than from scratch. Client certificates.
-* The other `security_parameters` of RFC 9622 §6.3 (groups, cipher suites, signature algorithms,
-  session cache, PSK, identity challenge).
-* OpenSSL and mbedTLS engines, RFC 8449, a footprint report on Cortex-M and ESP32, and the
-  constant-time review of the whole engine.
+* The other `security_parameters` of RFC 9622 §6.3 (allowed protocols, groups, cipher suites,
+  signature algorithms, session cache, PSK) and the identity-challenge callback; client
+  certificates (sending one, and asking for one on a server).
+* Web PKI in the built-in engine (path building, names, dates): by design, it is the job of the
+  OpenSSL and mbedTLS engines (and of the trust-verification sender for custom policies).
+* Measurements of the mbedTLS engine on ESP32 and RP2040 hardware with ESP-IDF and pico-sdk, and
+  of the built-in engine on Xtensa.
+* An external audit; side channels other than timing (power, electromagnetic, faults).
 
 ## Tests
 
@@ -197,9 +371,22 @@ cleartext.
   `tests/tls_client.cpp` against `openssl s_server`: the status page, session tickets, ALPN, a
   1 MiB download, a CertificateRequest, a mismatched pin, a server without the suite
   (`handshake_failure`), a TLS 1.2 server (`protocol_version`), ALPN refused (alert 120).
-* `stdnet_tls_constant_time` (Linux, with Valgrind): marks the private inputs of `x25519` and
-  `p256_base` undefined; Memcheck fails on any branch or address that depends on them.
+* `stdnet_tls_engine_tests`: every engine against every engine (built-in, OpenSSL and mbedTLS when
+  they are found), through the concept only: handshake, ALPN, 40 KB both ways, close_notify,
+  truncation, a wrong pin, no common ALPN, the trust decision accepted and rejected, no trust
+  policy, and Web PKI with trust anchors (good name, IP address, other name, other root) for the
+  OpenSSL and mbedTLS clients. The RFC 8449 tests (a constrained server and a constrained client,
+  an oversized record) are in `stdnet_tls_tests`.
+* The TAPS and `tls::stream` tests and the OpenSSL interoperability tests also run with
+  `STDNET_TLS_ENGINE=openssl` and `mbedtls` in CI (job `tls-engines`; mbedTLS 3.6 built from its
+  release, as Ubuntu 24.04 has 2.28).
+* `stdnet_tls_constant_time` (Linux, with Valgrind): the scalar multiplications, ECDSA signing,
+  record protection with secret keys and plaintext, and the comparisons of secrets (see
+  [Constant time](#constant-time)).
+* `tests/embedded/run.py` (CI job `embedded`, arm-none-eabi-g++ and QEMU): the constant-time
+  traces on Cortex-M0, M3, M4 and M33, a TLS 1.3 handshake between two engines on the emulated M3,
+  M4 and M33 boards, and the footprint report.
 * `tests/fuzz/fuzz_tls.cpp` (`-DSTDNET_BUILD_FUZZ=ON`, Clang): libFuzzer on the parsers, ECDSA
-  verification and the whole engine in both roles (the corpus holds a real server flight for the
+  verification and the whole engine in both roles, with the default and with small record limits (the corpus holds a real server flight for the
   fuzzer's deterministic client, so that the encrypted client states are reached); CI runs it for
   60 seconds under ASan and UBSan.

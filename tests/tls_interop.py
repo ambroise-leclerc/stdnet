@@ -85,7 +85,7 @@ def read_response(stream):
     return head, body
 
 
-def exercise(port, openssl, certificate, mode, diagnostics):
+def exercise(port, openssl, certificate, mode, engine, diagnostics):
     context = ssl.create_default_context(cafile=str(certificate))
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.set_alpn_protocols(["h2", "http/1.1"])
@@ -95,7 +95,8 @@ def exercise(port, openssl, certificate, mode, diagnostics):
 
     # Keep-alive, ALPN, the negotiated suite.
     with connect() as peer:
-        if peer.version() != "TLSv1.3" or peer.cipher()[0] != "TLS_CHACHA20_POLY1305_SHA256":
+        # The built-in engine has one suite; OpenSSL and mbedTLS negotiate the client's choice.
+        if peer.version() != "TLSv1.3" or (engine == "builtin" and peer.cipher()[0] != "TLS_CHACHA20_POLY1305_SHA256"):
             fail(f"unexpected protocol {peer.version()} {peer.cipher()}")
         if peer.selected_alpn_protocol() != "http/1.1":
             fail(f"ALPN: {peer.selected_alpn_protocol()}")
@@ -115,22 +116,26 @@ def exercise(port, openssl, certificate, mode, diagnostics):
         # close_notify from the client: the server answers with its own.
         peer.unwrap()
 
-    # HelloRetryRequest: the client prefers P-256 and must retry with X25519.
+    # HelloRetryRequest: the client prefers P-256 and the built-in engine, which only has X25519,
+    # asks it to retry (OpenSSL and mbedTLS accept P-256 at once).
     retry = subprocess.run(
         [openssl, "s_client", "-connect", f"127.0.0.1:{port}", "-tls1_3", "-groups", "P-256:X25519",
          "-CAfile", str(certificate), "-verify_return_error", "-quiet", "-msg"],
         input=CLOSE, capture_output=True, timeout=10)
-    if retry.stdout.count(b", ServerHello") != 2 or b"HTTP/1.1 200 OK" not in retry.stdout:
+    hellos = 2 if engine == "builtin" else 1
+    if retry.stdout.count(b", ServerHello") != hellos or b"HTTP/1.1 200 OK" not in retry.stdout:
         fail(f"HelloRetryRequest: {retry.stdout[-2000:]!r} {retry.stderr[-2000:]!r}")
 
-    # Repeated compatibility records around the HelloRetryRequest are dropped.
-    relay = relay_with_ccs(port, 3)
-    repeated = subprocess.run(
-        [openssl, "s_client", "-connect", f"127.0.0.1:{relay}", "-tls1_3", "-groups", "P-256:X25519",
-         "-CAfile", str(certificate), "-verify_return_error", "-quiet", "-msg"],
-        input=CLOSE, capture_output=True, timeout=10)
-    if b"HTTP/1.1 200 OK" not in repeated.stdout:
-        fail(f"repeated change_cipher_spec: {repeated.stdout[-2000:]!r} {repeated.stderr[-2000:]!r}")
+    # Repeated compatibility records around the HelloRetryRequest are dropped (a property of the
+    # built-in engine; OpenSSL and mbedTLS accept one).
+    if engine == "builtin":
+        relay = relay_with_ccs(port, 3)
+        repeated = subprocess.run(
+            [openssl, "s_client", "-connect", f"127.0.0.1:{relay}", "-tls1_3", "-groups", "P-256:X25519",
+             "-CAfile", str(certificate), "-verify_return_error", "-quiet", "-msg"],
+            input=CLOSE, capture_output=True, timeout=10)
+        if b"HTTP/1.1 200 OK" not in repeated.stdout:
+            fail(f"repeated change_cipher_spec: {repeated.stdout[-2000:]!r} {repeated.stderr[-2000:]!r}")
 
     # An ALPN offer without a common protocol: fatal no_application_protocol (120).
     refused = subprocess.run(
@@ -185,7 +190,8 @@ def wait_for(diagnostics, needle, what):
 
 
 def main():
-    program, openssl, fixtures, mode = sys.argv[1:]
+    program, openssl, fixtures, mode = sys.argv[1:5]
+    engine = sys.argv[5] if len(sys.argv) > 5 else "builtin"  # STDNET_TLS_ENGINE
     fixtures = Path(fixtures)
     certificate = fixtures / "cert.pem"
     with subprocess.Popen([program, str(certificate), str(fixtures / "key.pem"), mode, "1000", "2"],
@@ -198,14 +204,14 @@ def main():
         threading.Thread(target=collect, daemon=True).start()
         try:
             port = int(server.stdout.readline())
-            exercise(port, openssl, certificate, mode, diagnostics)
+            exercise(port, openssl, certificate, mode, engine, diagnostics)
         finally:
             server.stdin.close()
             code = server.wait(timeout=10)
             if code != 0:
                 time.sleep(0.2)
                 fail(f"the server exited with {code}: {''.join(diagnostics)[-6000:]}")
-    print(f"tls interop ({mode}): ok")
+    print(f"tls interop ({mode}, {engine}): ok")
 
 
 if __name__ == "__main__":

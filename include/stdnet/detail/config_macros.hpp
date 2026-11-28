@@ -48,12 +48,27 @@
 #define STDNET_REACTOR_INTERVAL 256
 #endif
 
-// TLS engine (#33): 1 for the built-in TLS 1.3 engine, 0 for none (security_parameters{} then
-// reports error::not_supported and the TLS types fail to compile when used).
-#if !defined(STDNET_TLS_BUILTIN)
-#define STDNET_TLS_BUILTIN 1
+// TLS engine (#33): the engine of the TAPS layer and the default of tls::stream.
+// 0: none (security_parameters{} then reports error::not_supported and the TLS types fail to
+// compile when used), 1: the built-in TLS 1.3 engine, 2: OpenSSL, 3: mbedTLS. The built-in engine
+// is available whenever TLS is. STDNET_TLS_BUILTIN=0 (the phase 1 macro) still means none.
+#if !defined(STDNET_TLS_ENGINE_ID)
+#if defined(STDNET_TLS_BUILTIN) && !STDNET_TLS_BUILTIN
+#define STDNET_TLS_ENGINE_ID 0
+#else
+#define STDNET_TLS_ENGINE_ID 1
 #endif
-
+#endif
+// Record and handshake-message limits of the built-in engine (RFC 8449): the largest plaintext of
+// a record it receives (advertised with record_size_limit) and sends, and the largest handshake
+// message it accepts. Decimal literals; smaller values shrink each connection's buffers on
+// embedded targets (docs/TLS.md, "Footprint").
+#if !defined(STDNET_TLS_MAX_RECORD)
+#define STDNET_TLS_MAX_RECORD 16384
+#endif
+#if !defined(STDNET_TLS_MAX_HANDSHAKE)
+#define STDNET_TLS_MAX_HANDSHAKE 16384
+#endif
 #if defined(STDNET_ENABLE_STATS)
 #define STDNET_DETAIL_STATS 1
 #else
@@ -70,15 +85,15 @@
 
 // The configuration namespace: every stdnet entity is declared in
 // `namespace stdnet::inline STDNET_CONFIG_NAMESPACE`, whose name encodes the settings that change
-// the layout or the behaviour of inline functions, e.g. stdnet::cfg_epoll_i0_r256_s0_x1_t1. Two
+// the layout or the behaviour of inline functions, e.g. stdnet::cfg_epoll_i0_r256_s0_x1_t1_m16384_h16384. Two
 // translation units built with different settings then mangle stdnet types differently, and
 // passing one between them is a link error instead of a silent ODR violation, as with libc++'s
 // _LIBCPP_ABI_NAMESPACE. User code never names it.
-#define STDNET_DETAIL_CFG_NAME2(b, i, r, s, x, t) cfg_##b##_i##i##_r##r##_s##s##_x##x##_t##t
-#define STDNET_DETAIL_CFG_NAME(b, i, r, s, x, t) STDNET_DETAIL_CFG_NAME2(b, i, r, s, x, t)
+#define STDNET_DETAIL_CFG_NAME2(b, i, r, s, x, t, m, h) cfg_##b##_i##i##_r##r##_s##s##_x##x##_t##t##_m##m##_h##h
+#define STDNET_DETAIL_CFG_NAME(b, i, r, s, x, t, m, h) STDNET_DETAIL_CFG_NAME2(b, i, r, s, x, t, m, h)
 #define STDNET_CONFIG_NAMESPACE                                                                                     \
     STDNET_DETAIL_CFG_NAME(STDNET_DETAIL_BACKEND, STDNET_INLINE_DEPTH, STDNET_REACTOR_INTERVAL, STDNET_DETAIL_STATS, \
-                           STDNET_USE_STDEXEC, STDNET_TLS_BUILTIN)
+                           STDNET_USE_STDEXEC, STDNET_TLS_ENGINE_ID, STDNET_TLS_MAX_RECORD, STDNET_TLS_MAX_HANDSHAKE)
 
 #define STDNET_DETAIL_STR2(x) #x
 #define STDNET_DETAIL_STR(x) STDNET_DETAIL_STR2(x)
