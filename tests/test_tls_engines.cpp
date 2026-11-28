@@ -166,6 +166,45 @@ void handshake_data_close() {
     CHECK(!client.failed());
 }
 
+// Records committed without draining the output in between: the engine offers no more room once
+// its output is full (back pressure), and nothing is lost.
+template <class C, class S>
+void back_pressure() {
+    C client(client_config());
+    S server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    std::string sent;
+    for (int i = 0; i != 64; ++i) {
+        auto room = client.write_buffer();
+        if (room.empty()) break;
+        const auto n = std::min<std::size_t>(room.size(), 16000);
+        std::memset(room.data(), 'a' + i % 26, n);
+        sent.append(n, static_cast<char>('a' + i % 26));
+        client.commit(n);
+        CHECK(!client.failed());
+    }
+    CHECK(!client.failed());
+    std::string received;
+    for (auto wire = drain(client); !wire.empty(); wire = drain(client)) {
+        for (std::span<const std::byte> rest = wire; !rest.empty() || !server.read_buffer().empty();) {
+            received += receive_text(server);
+            if (rest.empty()) break;
+            auto space = server.receive_buffer();
+            REQUIRE(!space.empty());
+            const auto m = std::min(space.size(), rest.size());
+            std::memcpy(space.data(), rest.data(), m);
+            server.received(m);
+            rest = rest.subspan(m);
+        }
+        received += receive_text(server);
+    }
+    CHECK(received == sent);
+    CHECK(!sent.empty());
+}
+
 template <class C, class S>
 void truncation() {
     C client(client_config());
@@ -271,6 +310,7 @@ bool engine_pair(const char* label) {
     };
     add("handshake, ALPN, data both ways and close_notify", &handshake_data_close<C, S>);
     add("the end of the transport without close_notify is a truncation", &truncation<C, S>);
+    add("records committed without draining the output: back pressure, nothing lost", &back_pressure<C, S>);
     add("a pin that does not match is unknown_ca", &wrong_pin<C, S>);
     add("no common ALPN protocol", &no_common_alpn<C, S>);
     add("the trust decision accepts or rejects the server", &trust_decision<C, S>);

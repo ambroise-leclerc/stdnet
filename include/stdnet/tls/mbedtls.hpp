@@ -77,7 +77,9 @@ inline bool mbedtls_psa_ready() noexcept {
 
 class mbedtls_engine {
 public:
-    static constexpr std::size_t record_size = MBEDTLS_SSL_OUT_CONTENT_LEN + 256 + 5;
+    // One record each way: mbedTLS may receive larger records than it sends.
+    static constexpr std::size_t input_record_size = MBEDTLS_SSL_IN_CONTENT_LEN + 256 + 5;
+    static constexpr std::size_t output_record_size = MBEDTLS_SSL_OUT_CONTENT_LEN + 256 + 5;
 
     explicit mbedtls_engine(std::shared_ptr<const engine_config> config) noexcept : config_(std::move(config)) {
         mbedtls_ssl_init(&ssl_);
@@ -149,6 +151,14 @@ public:
         if (blocked_) drive(); // mbedTLS was waiting for room to write
     }
 
+    // Moves the bytes not sent yet to the front of the output staging buffer.
+    void compact_output() noexcept {
+        if (out_begin_ == 0) return;
+        std::memmove(out_->data(), out_->data() + out_begin_, out_end_ - out_begin_);
+        out_end_ -= out_begin_;
+        out_begin_ = 0;
+    }
+
     // ---- engine -> application
     std::span<const std::byte> read_buffer() const noexcept {
         if (!app_) return {};
@@ -162,17 +172,24 @@ public:
         }
     }
 
-    // ---- application -> engine: plaintext of one record, encrypted by commit()
+    // ---- application -> engine: plaintext of one record, encrypted by commit(). The room offered
+    // is what the output staging buffer can still take once protected: mbedTLS never has to wait
+    // for the transport (empty when the output is full, like the built-in engine's).
     std::span<std::byte> write_buffer() noexcept {
         if (state_ != state::established || close_queued_ || blocked_) return {};
         const int payload = mbedtls_ssl_get_max_out_record_payload(&ssl_);
-        if (payload <= 0) return {};
-        return std::span(*plain_).first(std::min(plain_->size(), static_cast<std::size_t>(payload)));
+        const int expansion = mbedtls_ssl_get_record_expansion(&ssl_);
+        if (payload <= 0 || expansion < 0) return {};
+        compact_output();
+        const auto free = out_->size() - out_end_;
+        const auto overhead = static_cast<std::size_t>(expansion) + 256; // and an alert or a KeyUpdate
+        if (free <= overhead) return {};
+        return std::span(*plain_).first(std::min({plain_->size(), static_cast<std::size_t>(payload), free - overhead}));
     }
     void commit(std::size_t n) noexcept {
         if (n == 0 || state_ != state::established) return;
         const int r = mbedtls_ssl_write(&ssl_, reinterpret_cast<const unsigned char*>(plain_->data()), n);
-        if (r < 0) return fail_from(r); // the staging buffer holds two records: never WANT_WRITE here
+        if (r < 0) return fail_from(r); // write_buffer() left room for the record: never WANT_WRITE
     }
     // Queues close_notify after the data already committed (nothing during a handshake).
     void shutdown() noexcept {
@@ -213,8 +230,10 @@ public:
 
 private:
     enum class state : unsigned char { idle, handshake, wait_trust, established, failed };
-    using record_buffer = std::array<std::byte, record_size>;
-    using output_buffer = std::array<std::byte, 2 * record_size>;
+    using input_buffer = std::array<std::byte, input_record_size>;
+    using plaintext_buffer = std::array<std::byte, MBEDTLS_SSL_OUT_CONTENT_LEN>;
+    using application_buffer = std::array<std::byte, MBEDTLS_SSL_IN_CONTENT_LEN>;
+    using output_buffer = std::array<std::byte, 2 * output_record_size>;
 
     void fail(errc e) noexcept {
         if (state_ == state::failed) return;
@@ -236,10 +255,10 @@ private:
 
     int setup() noexcept {
         try {
-            in_ = std::make_unique<record_buffer>();
+            in_ = std::make_unique<input_buffer>();
             out_ = std::make_unique<output_buffer>();
-            plain_ = std::make_unique<record_buffer>();
-            app_ = std::make_unique<record_buffer>();
+            plain_ = std::make_unique<plaintext_buffer>();
+            app_ = std::make_unique<application_buffer>();
         } catch (...) {
             return MBEDTLS_ERR_SSL_ALLOC_FAILED;
         }
@@ -423,6 +442,7 @@ private:
 
     static int send_callback(void* self_pointer, const unsigned char* data, std::size_t size) {
         auto* self = static_cast<mbedtls_engine*>(self_pointer);
+        self->compact_output();
         const auto room = self->out_->size() - self->out_end_;
         if (room == 0) return MBEDTLS_ERR_SSL_WANT_WRITE;
         const auto n = std::min(room, size);
@@ -448,7 +468,9 @@ private:
     mbedtls_pk_context own_key_;
     std::vector<const char*> alpn_list_;
     std::string host_;
-    std::unique_ptr<record_buffer> in_, plain_, app_;
+    std::unique_ptr<input_buffer> in_;
+    std::unique_ptr<plaintext_buffer> plain_;
+    std::unique_ptr<application_buffer> app_;
     std::unique_ptr<output_buffer> out_;
     std::size_t in_begin_ = 0, in_end_ = 0, out_begin_ = 0, out_end_ = 0, app_begin_ = 0, app_end_ = 0;
     state state_ = state::idle;
