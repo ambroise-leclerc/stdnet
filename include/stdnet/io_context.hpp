@@ -21,7 +21,7 @@
 #include <sys/eventfd.h>
 #endif
 
-namespace stdnet {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 class io_context;
 
@@ -234,7 +234,7 @@ private:
 
 } // namespace detail
 
-// Optional instrumentation (define STDNET_ENABLE_STATS): counts reactor activity so that
+// Optional instrumentation (CMake option STDNET_ENABLE_STATS): counts reactor activity so that
 // benchmarks can relate throughput to the work done per operation. When disabled there is no
 // counter, no member in io_context and stats() returns zeros without locking.
 struct io_context_stats {
@@ -260,15 +260,7 @@ struct io_context_stats {
 #define STDNET_DETAIL_STAT(field) ((void)0)
 #endif
 
-// Nested inline completions allowed on one thread. 0 (the default) keeps SPEC D3: every completion
-// is queued. Opt-in because it measured no gain (docs/PERF.md, #15).
-#if !defined(STDNET_INLINE_DEPTH)
-#define STDNET_INLINE_DEPTH 0
-#endif
-
-#if !defined(STDNET_REACTOR_INTERVAL)
-#define STDNET_REACTOR_INTERVAL 256 // see docs/PERF.md ("Reactor starvation")
-#endif
+// STDNET_INLINE_DEPTH and STDNET_REACTOR_INTERVAL: see detail/config_macros.hpp.
 
 // [io_context.io_context]
 class io_context {

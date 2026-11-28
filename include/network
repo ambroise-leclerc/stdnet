@@ -5,6 +5,7 @@
 #pragma once
 
 #include "stdnet/config.hpp"
+#include "stdnet/features.hpp"
 #include "stdnet/error.hpp"
 #include "stdnet/buffer.hpp"
 #include "stdnet/internet.hpp"

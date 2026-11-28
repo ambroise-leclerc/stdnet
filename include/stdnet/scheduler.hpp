@@ -11,7 +11,7 @@
 #include <system_error>
 #include <utility>
 
-namespace stdnet {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 namespace detail {
 

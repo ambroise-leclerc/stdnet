@@ -23,7 +23,7 @@
 #if defined(__cpp_lib_expected)
 #define STDNET_HAS_AS_EXPECTED 1
 
-namespace stdnet {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 namespace detail {
 
@@ -96,4 +96,21 @@ inline constexpr as_expected_t as_expected{};
 
 #else
 #define STDNET_HAS_AS_EXPECTED 0
+
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
+
+// Without <expected> the adaptor stays declared, so that the interface (and the module) is the
+// same in every configuration; using it is a compile-time error (#34). stdnet::lib_as_expected
+// is 0 in this configuration.
+struct as_expected_t {
+    template <class Sndr>
+    friend void operator|(Sndr&&, as_expected_t) {
+        static_assert(sizeof(Sndr*) == 0, "stdnet::as_expected needs std::expected (__cpp_lib_expected)");
+    }
+};
+
+inline constexpr as_expected_t as_expected{};
+
+} // namespace stdnet
+
 #endif

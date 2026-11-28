@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #pragma once
 
+#include "detail/config_macros.hpp" // STDNET_CONFIG_NAMESPACE, before any declaration
+
 #include <algorithm>
 #include <array>
 #include <concepts>
@@ -13,7 +15,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace stdnet {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 // [buffer.mutable] -- a non-owning view of writable bytes.
 class mutable_buffer {

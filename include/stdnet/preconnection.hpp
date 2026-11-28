@@ -26,7 +26,7 @@
 #include <variant>
 #include <vector>
 
-namespace stdnet {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 // [net.taps.props] -- transport preference levels (RFC 9622 §6.2).
 enum class preference { require, prefer, no_preference, avoid, prohibit };

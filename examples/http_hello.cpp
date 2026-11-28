@@ -4,15 +4,21 @@
 //
 // Shows the intended C++29 programming model: I/O senders awaited from std::execution::task,
 // connections spawned into a counting_scope, cancellation through stop tokens.
-#include <network>
-
 #include <charconv>
+#include <coroutine> // std::coroutine_traits must be visible to define a coroutine, also after import stdnet;
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <format>
 #include <string>
 #include <string_view>
+
+// STDNET_EXAMPLE_MODULE: the same program built with the named module (#34).
+#if defined(STDNET_EXAMPLE_MODULE)
+import stdnet;
+#else
+#include <network>
+#endif
 
 namespace net = stdnet;
 namespace ex = stdnet::ex;
