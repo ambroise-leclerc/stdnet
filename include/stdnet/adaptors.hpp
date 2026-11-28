@@ -23,7 +23,7 @@
 #if defined(__cpp_lib_expected)
 #define STDNET_HAS_AS_EXPECTED 1
 
-namespace stdnet {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 namespace detail {
 

@@ -110,6 +110,55 @@ ctest --test-dir build
 (pinned commit). Consume stdnet with `add_subdirectory` / `FetchContent` and link
 `stdnet::stdnet`.
 
+### Configuration
+
+The library is configured once per program, by CMake cache options written to the generated
+header `<stdnet/config_site.hpp>` (like libc++'s `__config_site`), which every header and the
+module include:
+
+| Option | Default | Effect |
+|---|---|---|
+| `STDNET_BACKEND` | `auto` | `auto`: epoll on Linux, poll on other POSIX systems, WSAPoll on Windows; `poll`: poll(2) everywhere on POSIX |
+| `STDNET_INLINE_DEPTH` | `0` | Nested inline completions per thread (0 keeps every completion queued, SPEC D3; #15) |
+| `STDNET_REACTOR_INTERVAL` | `256` | Completions run before the reactor is polled again ([PERF](docs/PERF.md)) |
+| `STDNET_ENABLE_STATS` | `OFF` | Reactor counters in `io_context::stats()` (benchmarks) |
+| `STDNET_USE_STDEXEC` | `OFF` | Use stdexec even when the standard library has senders |
+
+```sh
+cmake -S . -B build -DSTDNET_BACKEND=poll -DSTDNET_INLINE_DEPTH=8
+```
+
+The settings name the namespace that holds every stdnet entity (`stdnet::inline
+cfg_epoll_i0_r256_s0_x1`, never named by user code), so two translation units built with
+different settings cannot exchange stdnet types: the program fails to link instead of silently
+violating the ODR (MSVC also reports `LNK2038` through `#pragma detect_mismatch`). Without CMake
+the header is absent and the defaults apply. Defining the former macros (`-DSTDNET_INLINE_DEPTH=8`,
+`-DSTDNET_FORCE_POLL`, `-DSTDNET_ENABLE_STATS`) still works in header mode for compatibility, but
+it is not the documented mechanism and has no effect on an imported module.
+
+### Feature detection
+
+`<stdnet/version.hpp>` is the analogue of `<version>`: macros only, with SD-6 date values
+(`STDNET_LIB_SOCKETS`, `STDNET_LIB_TAPS`, `STDNET_LIB_AS_EXPECTED`, `STDNET_LIB_TASK`), absent
+when the feature is. The same values are `inline constexpr long stdnet::lib_sockets`, ... (0 when
+absent), which also work after `import stdnet;`. A feature that is absent keeps its declaration
+where possible and fails to compile when used, so the interface does not change between
+configurations.
+
+### Named module
+
+```sh
+cmake -S . -B build -G Ninja -DSTDNET_BUILD_MODULE=ON -DCMAKE_CXX_COMPILER=clang++-18
+```
+
+builds the module `stdnet` (`src/stdnet.cppm`, CMake 3.28+, Ninja or Visual Studio). Link
+`stdnet::module` and write `import stdnet;`; the examples are also built that way
+(`*_module`). Named modules export no macro (P2465R3): include `<stdnet/version.hpp>` next to the
+import for the feature macros, and include `<coroutine>` (or `import std;`) before defining a
+coroutine. The module has the configuration of the build that produced it; compile definitions of
+a consumer do not reach it. Tested with Clang 18 and 21 (libstdc++). GCC 15 refuses the module:
+stdexec, included in the global module fragment, exposes TU-local entities.
+
 ## Status
 
 Version 0.2. Tested on Linux with GCC 13 and Clang 18, with the epoll and poll backends, under

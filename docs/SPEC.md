@@ -98,6 +98,9 @@ namespace std::net {
 
   // §3.2 adaptor
   inline constexpr /* unspecified */ as_expected;
+
+  // §12 feature detection (STDNET_LIB_* macros in <stdnet/version.hpp>)
+  inline constexpr long lib_sockets, lib_taps, lib_as_expected, lib_task;
 }
 ```
 
@@ -327,3 +330,34 @@ stream (0 at end of stream) or one datagram.
 | TAPS layer: selection, initiate, listen, connection (TCP, UDP) | Done |
 | TLS, QUIC, framers, sequence-sender listener | Not started (§10) |
 | `std::execution` backend | stdexec (NVIDIA) today; switches to `<execution>` when `__cpp_lib_senders` is defined |
+| Configuration, feature detection, named module (§12) | Done — module built and tested with Clang; GCC 15 blocked by stdexec in the global module fragment |
+
+## 12. Configuration, feature detection and the named module
+
+Named modules never export macros (P2465R3; P3686, which proposed allowing it, was rejected by
+EWG in June 2025), and an imported module keeps the configuration it was built with. stdnet
+therefore configures and detects features the way the standard library does with `import std;`.
+
+* **One configuration per program.** The implementation-defined settings (reactor backend,
+  inline completion depth, reactor interval, instrumentation, `std::execution` implementation)
+  are build settings, as the hardening mode of P3471 and the contract evaluation semantic of
+  P2900, not per-translation-unit macros. CMake writes them to `<stdnet/config_site.hpp>`, which
+  every header and the module unit include.
+* **Mismatches are diagnosed.** Every entity is declared in `namespace std::net::inline
+  /* configuration */`, whose name encodes the settings (as `_LIBCPP_ABI_NAMESPACE` and
+  `__cxx11` do): passing a stdnet type between translation units built differently fails to
+  link; importing the module and including the headers with another configuration in one
+  translation unit makes every name ambiguous. MSVC also records the configuration with
+  `#pragma detect_mismatch`.
+* **Feature-test macros** live in a macro-only header, `<stdnet/version.hpp>` (the analogue of
+  `<version>`, importable as a header unit, P2654R1 §4.1.1), with SD-6 date values. In the
+  standard they would be `__cpp_lib_net_*` macros of `<version>`.
+* **Constants** `lib_sockets`, `lib_taps`, `lib_as_expected`, `lib_task` mirror the macros (0 when
+  the feature is absent) and are exported by the module, so detection is the same after
+  `#include` and after `import`.
+* **Absent features stay declared** where possible and fail to compile when used, like C++26
+  *freestanding-deleted* items: the module interface is the same in every configuration and
+  misuse is never silent (e.g. `task` without a context-aware `std::execution::task`).
+* **The module** `stdnet` exports the names of `<network>` with using-declarations over the
+  headers included in its global module fragment, as the `std` module of libc++ and MSVC.
+

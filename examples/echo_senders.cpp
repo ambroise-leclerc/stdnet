@@ -1,12 +1,17 @@
 // Echo server and client written with sender algorithms only (no coroutines):
 // the same operations compose with let_value / then / when_all like any other sender.
-#include <network>
-
 #include <cstdio>
 #include <optional>
 #include <thread>
 #include <string>
 #include <string_view>
+
+// STDNET_EXAMPLE_MODULE: the same program built with the named module (#34).
+#if defined(STDNET_EXAMPLE_MODULE)
+import stdnet;
+#else
+#include <network>
+#endif
 
 namespace net = stdnet;
 namespace ex = stdnet::ex;

@@ -13,7 +13,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace stdnet {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 // [buffer.mutable] -- a non-owning view of writable bytes.
 class mutable_buffer {

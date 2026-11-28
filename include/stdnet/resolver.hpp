@@ -24,7 +24,7 @@
 #include <thread>
 #include <vector>
 
-namespace stdnet {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 namespace ip {
 

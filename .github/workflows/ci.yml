@@ -13,8 +13,8 @@ jobs:
           - { os: ubuntu-24.04, cxx: g++-13, name: linux-gcc13 }
           - { os: ubuntu-24.04, cxx: g++-14, name: linux-gcc14 }
           - { os: ubuntu-24.04, cxx: clang++-18, name: linux-clang18 }
-          - { os: ubuntu-24.04, cxx: g++-14, name: linux-gcc14-poll, flags: "-DSTDNET_FORCE_POLL" }
-          - { os: ubuntu-24.04, cxx: g++-14, name: linux-gcc14-inline, flags: "-DSTDNET_INLINE_DEPTH=8" }
+          - { os: ubuntu-24.04, cxx: g++-14, name: linux-gcc14-poll, options: "-DSTDNET_BACKEND=poll" }
+          - { os: ubuntu-24.04, cxx: g++-14, name: linux-gcc14-inline, options: "-DSTDNET_INLINE_DEPTH=8" }
           - { os: macos-15, cxx: clang++, name: macos-clang }
           - { os: windows-2025, cxx: cl, name: windows-msvc }
     name: ${{ matrix.name }}
@@ -27,7 +27,7 @@ jobs:
           if [ "${{ matrix.cxx }}" = "cl" ]; then
             cmake -S . -B build
           else
-            cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} ${{ matrix.options }}
           fi
       - name: Build
         run: cmake --build build --config Debug -j 4
@@ -53,8 +53,18 @@ jobs:
         sanitizer: [address, thread]
     steps:
       - uses: actions/checkout@v7
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CXX_FLAGS="-fsanitize=${{ matrix.sanitizer }} -DSTDNET_INLINE_DEPTH=8"
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CXX_FLAGS="-fsanitize=${{ matrix.sanitizer }}" -DSTDNET_INLINE_DEPTH=8
       - run: cmake --build build -j 4
+      - run: ctest --test-dir build --output-on-failure
+
+  module:
+    # The named module (#34): the tests and examples built with `import stdnet;`.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get install -y ninja-build
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++-18 -DSTDNET_BUILD_MODULE=ON
+      - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure
 
   bench-smoke:

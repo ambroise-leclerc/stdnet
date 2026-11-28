@@ -2,12 +2,18 @@
 // (a reliable stream to host:port, cleartext) and lets the library resolve and pick the transport.
 //
 //   taps_get localhost 8080 /
-#include <network>
-
+#include <coroutine> // std::coroutine_traits must be visible to define a coroutine, also after import stdnet;
 #include <cstdio>
 #include <format>
 #include <string>
 #include <thread>
+
+// STDNET_EXAMPLE_MODULE: the same program built with the named module (#34).
+#if defined(STDNET_EXAMPLE_MODULE)
+import stdnet;
+#else
+#include <network>
+#endif
 
 namespace net = stdnet;
 namespace ex = stdnet::ex;

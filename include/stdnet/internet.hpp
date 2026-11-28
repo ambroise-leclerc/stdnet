@@ -18,7 +18,7 @@
 #include <system_error>
 #include <typeinfo>
 
-namespace stdnet::ip {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE::ip {
 
 using port_type = std::uint_least16_t;
 using scope_id_type = std::uint_least32_t;
