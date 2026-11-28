@@ -86,7 +86,8 @@ hosted convenience.
 
 The adaptors drive any type modelling `tls::engine`: a sans-I/O state machine with caller-visible
 buffers (`receive_buffer`/`received`, `send_buffer`/`sent`, `read_buffer`/`consume`,
-`write_buffer`/`commit`, `shutdown`, state queries). Other engines (mbedTLS on Cortex-M and ESP32,
+`write_buffer`/`commit`, `shutdown`, and the queries `handshake_complete`, `peer_closed`,
+`failed`, `error`, `alpn`, `role`, `wants_input`, `close_sent`): the adaptors use nothing else. Other engines (mbedTLS on Cortex-M and ESP32,
 OpenSSL on hosted systems, a future standard one) only have to model it. Randomness is a
 customisation point (`engine_config::random`, default `getentropy`/`BCryptGenRandom`).
 

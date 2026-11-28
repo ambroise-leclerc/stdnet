@@ -92,6 +92,11 @@ concept engine = requires(E& e, const E& ce, std::size_t n) {
     { ce.failed() } noexcept -> std::same_as<bool>;
     { ce.error() } noexcept -> std::same_as<std::error_code>;
     { ce.alpn() } noexcept -> std::same_as<std::string_view>;
+    { ce.role() } noexcept -> std::same_as<role>;
+    // more bytes from the peer are needed to make progress, and there is room for them
+    { ce.wants_input() } noexcept -> std::same_as<bool>;
+    // close_notify has been handed to the transport (send_buffer drained)
+    { ce.close_sent() } noexcept -> std::same_as<bool>;
 };
 
 // [net.tls.server_engine]

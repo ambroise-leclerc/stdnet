@@ -486,3 +486,29 @@ TEST("tls listener: a secure listener needs a local identity") {
     stdnet::listener l(ctx, stdnet::preconnection(stdnet::local_endpoint().with_address(stdnet::ip::address_v4::loopback())), ec);
     CHECK(ec == tls::errc::no_local_identity);
 }
+
+namespace {
+// The concept requires every operation the adaptors use: a type missing one does not model it.
+struct incomplete_engine {
+    std::span<std::byte> receive_buffer() noexcept;
+    void received(std::size_t) noexcept;
+    void received_eof() noexcept;
+    std::span<const std::byte> send_buffer() noexcept;
+    void sent(std::size_t) noexcept;
+    std::span<const std::byte> read_buffer() noexcept;
+    void consume(std::size_t) noexcept;
+    std::span<std::byte> write_buffer() noexcept;
+    void commit(std::size_t) noexcept;
+    void shutdown() noexcept;
+    bool handshake_complete() const noexcept;
+    bool peer_closed() const noexcept;
+    bool failed() const noexcept;
+    std::error_code error() const noexcept;
+    std::string_view alpn() const noexcept;
+    tls::role role() const noexcept;
+    bool wants_input() const noexcept;
+    // close_sent() missing
+};
+static_assert(!tls::engine<incomplete_engine>);
+static_assert(tls::engine<tls::server_engine>);
+} // namespace
