@@ -190,11 +190,16 @@ public:
                                      {transport_protocol::udp, false, false, true, false}};
         std::optional<transport_protocol> best;
         int best_score = -1;
+        bool insecure_only = false; // a stack meets the requirements, but has no secure variant
         for (const auto& s : stacks) {
             const auto& t = transport_;
             if (!ok(t.reliability, s.reliable) || !ok(t.preserve_order, s.ordered) ||
                 !ok(t.preserve_msg_boundaries, s.boundaries) || !ok(t.congestion_control, s.congestion))
                 continue;
+            if (secure && s.proto != transport_protocol::tcp) { // DTLS / QUIC not implemented
+                insecure_only = true;
+                continue;
+            }
             int sc = score(t.reliability, s.reliable) + score(t.preserve_order, s.ordered) +
                      score(t.preserve_msg_boundaries, s.boundaries) + score(t.congestion_control, s.congestion);
             if (sc > best_score) {
@@ -202,14 +207,8 @@ public:
                 best_score = sc;
             }
         }
-        if (!best) {
-            ec = make_error_code(error::no_candidate);
-        } else if (secure && *best != transport_protocol::tcp) {
-            ec = make_error_code(error::not_supported); // DTLS / QUIC not implemented
-            best.reset();
-        } else {
-            ec.clear();
-        }
+        if (best) ec.clear();
+        else ec = make_error_code(insecure_only ? error::not_supported : error::no_candidate);
         return best;
     }
 
@@ -710,6 +709,9 @@ struct listener_state {
     }
 
     void on_accept(ip::tcp::socket s, std::error_code ec) noexcept {
+        // A strong reference for the whole callback: the handshake started below may complete on
+        // another thread, and drop the last reference, before this function returns.
+        const auto keep = weak_self.lock();
         std::shared_ptr<listener_state> drop;
         slot* sl = nullptr;
         {

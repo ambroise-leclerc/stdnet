@@ -400,6 +400,16 @@ TEST("preconnection: candidate selection") {
     // No secure datagram transport (DTLS, QUIC).
     CHECK(!preconnection(remote, net::transport_properties::unreliable_datagram()).select(ec));
     CHECK(ec == net::error::not_supported);
+    if (net::tls::available) {
+        // A soft preference for datagrams does not exclude TLS over TCP.
+        auto soft = net::transport_properties::reliable_stream();
+        soft.reliability = net::preference::no_preference;
+        soft.preserve_order = net::preference::no_preference;
+        soft.preserve_msg_boundaries = net::preference::prefer;
+        soft.congestion_control = net::preference::no_preference;
+        auto chosen = preconnection(remote, soft).select(ec);
+        CHECK(!ec && chosen == net::transport_protocol::tcp);
+    }
 
     auto clear = net::security_parameters::disabled();
     auto p = preconnection(remote, net::transport_properties::reliable_stream(), clear).select(ec);
