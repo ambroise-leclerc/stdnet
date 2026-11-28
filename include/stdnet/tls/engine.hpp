@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-// [net.tls.engine] -- the TLS engine concept and the built-in TLS 1.3 server engine.
+// [net.tls.engine] -- the TLS engine concept and the built-in TLS 1.3 engine (client and server).
 //
 // An engine is a sans-I/O state machine: the caller moves bytes between it and the transport
 // (receive_buffer/received, send_buffer/sent) and between it and the application
@@ -8,14 +8,18 @@
 // connection drive any type modelling the concept with async_receive/async_send; another engine
 // (mbedTLS, OpenSSL, a future std::net one) only has to model it.
 //
-// Built-in engine profile (extracted from WebFront, see docs/TLS.md): TLS 1.3 only, server only,
+// Built-in engine profile (extracted from WebFront, see docs/TLS.md): TLS 1.3 only,
 // TLS_CHACHA20_POLY1305_SHA256, x25519, ecdsa_secp256r1_sha256, HelloRetryRequest, KeyUpdate,
-// close_notify, middlebox-compatibility change_cipher_spec, ALPN from the configuration, SNI
-// ignored, no resumption, no 0-RTT (offered early data is skipped), no client certificates.
-// Buffers are fixed and part of the engine: the record path does not allocate.
+// close_notify, middlebox-compatibility change_cipher_spec, ALPN from the configuration. Server:
+// SNI ignored, no resumption, no 0-RTT (offered early data is skipped), no client certificates.
+// Client: SNI from the configuration, the server authenticated by a pinned public key and/or the
+// trust-verification sender (no Web PKI path validation), session tickets ignored, an empty
+// Certificate when the server asks for one. Buffers are fixed and part of the engine: the record
+// path does not allocate.
 #pragma once
 
 #include "credentials.hpp"
+#include "trust.hpp"
 
 #include <concepts>
 #include <cstddef>
@@ -64,14 +68,19 @@ inline bool system_random(std::span<std::byte> out) noexcept {
 
 // What an engine needs to know about one side of a connection.
 struct engine_config {
-    credentials identity;           // required for a server
-    std::vector<std::string> alpn;  // server preference order; empty: ALPN not negotiated
+    credentials identity;                         // server: required
+    std::vector<std::string> alpn;                // server: preference order; client: protocols offered
+    std::string server_name;                      // client: SNI, and trust_request::server_name
+    std::vector<certificate> pinned_certificates; // client: the server's key must be one of theirs
+    trust_verifier verify_trust;                  // client: the trust-verification sender
     random_source random = &system_random;
 };
 
 // [net.tls.engine.concept]
 template <class E>
-concept engine = requires(E& e, const E& ce, std::size_t n) {
+concept engine = requires(E& e, const E& ce, std::size_t n, role r, bool b) {
+    // role, fixed before the handshake: false if the engine does not support it
+    { e.set_role(r) } noexcept -> std::same_as<bool>;
     // transport -> engine
     { e.receive_buffer() } noexcept -> std::same_as<std::span<std::byte>>;
     { e.received(n) } noexcept;
@@ -86,6 +95,9 @@ concept engine = requires(E& e, const E& ce, std::size_t n) {
     { e.write_buffer() } noexcept -> std::same_as<std::span<std::byte>>;
     { e.commit(n) } noexcept;
     { e.shutdown() } noexcept;
+    // trust: the handshake waits for the decision of the trust-verification sender
+    { ce.trust_pending() } noexcept -> std::same_as<bool>;
+    { e.verified(b) } noexcept;
     // state
     { ce.handshake_complete() } noexcept -> std::same_as<bool>;
     { ce.peer_closed() } noexcept -> std::same_as<bool>;
@@ -93,29 +105,47 @@ concept engine = requires(E& e, const E& ce, std::size_t n) {
     { ce.error() } noexcept -> std::same_as<std::error_code>;
     { ce.alpn() } noexcept -> std::same_as<std::string_view>;
     { ce.role() } noexcept -> std::same_as<role>;
+    // the peer's certificates (DER, leaf first), empty if it presented none
+    { ce.peer_certificates() } noexcept -> std::same_as<std::span<const std::span<const std::byte>>>;
     // more bytes from the peer are needed to make progress, and there is room for them
     { ce.wants_input() } noexcept -> std::same_as<bool>;
     // close_notify has been handed to the transport (send_buffer drained)
     { ce.close_sent() } noexcept -> std::same_as<bool>;
 };
 
-// [net.tls.server_engine]
-class server_engine {
+// [net.tls.builtin_engine]
+class builtin_engine {
 public:
     static constexpr std::size_t input_capacity = detail::record_header + detail::max_ciphertext;
     static constexpr std::size_t output_capacity = detail::record_header + detail::max_plaintext + 256;
-    static constexpr std::size_t max_handshake_message = 16384; // ClientHello included
+    static constexpr std::size_t max_handshake_message = 16384; // ClientHello, server Certificate
     static constexpr std::size_t max_early_data = 64 * 1024;   // offered 0-RTT data skipped
+    static constexpr std::size_t max_chain = 16;               // certificates accepted from a server
 
-    explicit server_engine(std::shared_ptr<const engine_config> config) noexcept : config_(std::move(config)) {
-        if (!config_ || !config_->identity) fail(errc::no_local_identity, false);
+    explicit builtin_engine(std::shared_ptr<const engine_config> config) noexcept : config_(std::move(config)) {}
+    builtin_engine(const builtin_engine&) = delete;
+    builtin_engine& operator=(const builtin_engine&) = delete;
+
+    // Fixes the role; a client queues its ClientHello. Repeating the same role is accepted.
+    bool set_role(tls::role r) noexcept {
+        if (role_chosen_) return r == role_;
+        role_chosen_ = true;
+        role_ = r;
+        if (r == tls::role::server) {
+            state_ = state::wait_hello;
+            if (!config_ || !config_->identity) fail(errc::no_local_identity, false);
+        } else if (!config_ || (config_->pinned_certificates.empty() && !config_->verify_trust)) {
+            // Secure by default: with no way to authenticate the server, no handshake.
+            fail(errc::no_trust_policy, false);
+        } else {
+            send_client_hello();
+        }
+        return true;
     }
-    server_engine(const server_engine&) = delete;
-    server_engine& operator=(const server_engine&) = delete;
 
     // ---- transport -> engine
     std::span<std::byte> receive_buffer() noexcept {
-        if (state_ == state::failed || eof_) return {};
+        if (state_ == state::idle || state_ == state::failed || eof_) return {};
         return std::as_writable_bytes(std::span(in_).subspan(in_end_));
     }
     void received(std::size_t n) noexcept {
@@ -156,7 +186,7 @@ public:
         if (update_requested_) {
             // Answer the peer's KeyUpdate(update_requested) before the next application record.
             constexpr std::array<detail::byte, 5> key_update{24, 0, 0, 1, 0};
-            if (!seal_record(detail::handshake_record, key_update)) return {};
+            if (!seal_record(detail::handshake_record, key_update, true)) return {};
             write_secret_ = {detail::expand_label(write_secret_, "traffic upd")};
             write_.install(write_secret_);
             update_requested_ = false;
@@ -182,6 +212,15 @@ public:
         flight_count_ = flight_index_ = flight_offset_ = 0; // nothing more of an unfinished handshake
     }
 
+    // ---- trust (client): the server is authenticated, the trust-verification sender decides
+    bool trust_pending() const noexcept { return state_ == state::wait_trust; }
+    void verified(bool accepted) noexcept {
+        if (state_ != state::wait_trust) return;
+        if (!accepted) return fail(errc::certificate_unknown);
+        finish_client_handshake();
+        process(); // records the server sent after its Finished
+    }
+
     // ---- state
     bool handshake_complete() const noexcept { return state_ == state::established; }
     // close_notify received and every byte before it consumed: read side at its authenticated end.
@@ -192,16 +231,35 @@ public:
     std::string_view alpn() const noexcept {
         return selected_alpn_ < 0 ? std::string_view{} : std::string_view(config_->alpn[static_cast<std::size_t>(selected_alpn_)]);
     }
+    tls::role role() const noexcept { return role_; }
+    std::span<const std::span<const std::byte>> peer_certificates() const noexcept { return {chain_.data(), chain_count_}; }
     // The engine needs bytes from the peer to make progress (and has room for them).
     bool wants_input() const noexcept {
-        return state_ != state::failed && !eof_ && app_begin_ == app_end_ && !peer_closed_ && in_end_ != input_capacity;
+        return state_ != state::idle && state_ != state::failed && state_ != state::wait_trust && !eof_ &&
+               app_begin_ == app_end_ && !peer_closed_ && in_end_ != input_capacity;
     }
-    tls::role role() const noexcept { return tls::role::server; }
 
 private:
     using byte = detail::byte;
     using view = detail::view;
-    enum class state : unsigned char { wait_hello, wait_second_hello, wait_finished, established, failed };
+    enum class state : unsigned char {
+        idle, // no role yet
+        // server
+        wait_hello,
+        wait_second_hello,
+        wait_finished,
+        // client
+        wait_server_hello,
+        wait_extensions,
+        wait_certificate_or_request,
+        wait_certificate,
+        wait_verify,
+        wait_server_finished,
+        wait_trust,
+        // both
+        established,
+        failed
+    };
 
     // A handshake message to send, possibly over several records.
     struct segment {
@@ -209,7 +267,7 @@ private:
         std::size_t size;
         byte type;
         bool encrypted;
-        bool install_application_keys; // after its last record: the server's application keys
+        bool install_application_keys; // after its last record: this side's application keys
     };
 
     void fail(errc e, bool send_alert = true) noexcept {
@@ -226,11 +284,11 @@ private:
     // ---- input
 
     void process() noexcept {
-        while (state_ != state::failed && app_begin_ == app_end_) {
+        while (state_ != state::failed && state_ != state::wait_trust && app_begin_ == app_end_) {
             const auto available = in_end_ - in_begin_;
             if (available < detail::record_header) break;
             const view header(in_.data() + in_begin_, detail::record_header);
-            const bool encrypted = state_ == state::wait_finished || state_ == state::established || early_skip_ != 0;
+            const bool encrypted = read_encrypted_ || early_skip_ != 0;
             detail::record_header_info info;
             if (auto e = detail::parse_record_header(header, encrypted, info); e != detail::no_error) return fail(e);
             if (available < detail::record_header + info.size) break;
@@ -250,21 +308,21 @@ private:
     }
 
     void on_record(byte type, view header, std::span<byte> payload) noexcept {
-        // RFC 8446 appendix D.4: a client may send this compatibility record at any time after its
+        // RFC 8446 appendix D.4: a peer may send this compatibility record at any time after the
         // first ClientHello and before its Finished; each one is dropped.
         if (type == detail::change_cipher_spec) {
             if (state_ != state::wait_hello && state_ != state::established && payload.size() == 1 && payload[0] == 1) return;
             return fail(errc::unexpected_message);
         }
-        if (state_ == state::wait_hello || state_ == state::wait_second_hello) {
+        if (!read_encrypted_) {
             if (type == detail::application_data && early_skip_ != 0) return skip_early(payload.size());
             early_skip_ = 0; // rejected early data can only precede a ClientHello
             if (type == detail::alert) return on_alert(payload);
             if (type != detail::handshake_record) return fail(errc::unexpected_message);
             return on_handshake_fragment(payload);
         }
-        // Protected states.
-        if (type == detail::alert && state_ == state::wait_finished) return on_alert(payload); // client failed on our hello
+        // Protected states. A plaintext alert: the peer failed on our flight.
+        if (type == detail::alert && state_ != state::established) return on_alert(payload);
         if (type != detail::application_data) return fail(errc::unexpected_message);
         byte inner = 0;
         std::size_t size = 0;
@@ -274,7 +332,7 @@ private:
         }
         early_skip_ = 0;
         const auto plaintext = payload.first(size);
-        if (state_ == state::wait_finished) {
+        if (state_ != state::established) {
             if (inner == detail::handshake_record) return on_handshake_fragment(plaintext);
             if (inner == detail::alert) return on_alert(plaintext);
             return fail(errc::unexpected_message);
@@ -292,7 +350,7 @@ private:
         if (body.size() != 2) return fail(errc::decode_error);
         if (body[1] == static_cast<byte>(errc::user_canceled)) return note_skipped();
         if (body[1] == 0 && state_ == state::established) {
-            if (update_size_ != 0) return fail(errc::unexpected_message);
+            if (hs_size_ != 0) return fail(errc::unexpected_message);
             peer_closed_ = true;
             return;
         }
@@ -301,55 +359,107 @@ private:
     }
 
     void note_skipped() noexcept {
-        // Bounds the work an attacker can cause with empty records, warnings and key updates.
+        // Bounds the work an attacker can cause with empty records, warnings, tickets and key updates.
         if (++skipped_ > 32) fail(errc::unexpected_message);
     }
 
     void on_established_record(byte inner, std::span<byte> plaintext) noexcept {
         if (peer_closed_) return fail(errc::unexpected_message); // nothing may follow close_notify
         if (inner == detail::alert) {
-            if (update_size_ != 0) return fail(errc::unexpected_message);
+            if (hs_size_ != 0) return fail(errc::unexpected_message);
             return on_alert(plaintext);
         }
-        if (inner == detail::handshake_record) return on_key_update(plaintext);
-        if (inner != detail::application_data || update_size_ != 0) return fail(errc::unexpected_message);
+        if (inner == detail::handshake_record) {
+            note_skipped();
+            return on_handshake_fragment(plaintext); // KeyUpdate, NewSessionTicket
+        }
+        if (inner != detail::application_data || hs_size_ != 0) return fail(errc::unexpected_message);
         if (plaintext.empty()) return note_skipped();
         skipped_ = 0;
         app_begin_ = static_cast<std::size_t>(plaintext.data() - in_.data());
         app_end_ = app_begin_ + plaintext.size();
     }
 
-    void on_key_update(view input) noexcept {
-        constexpr std::array<byte, 4> header{24, 0, 0, 1};
-        if (input.empty() || input.size() > update_.size() - update_size_) return fail(errc::unexpected_message);
-        std::ranges::copy(input, update_.begin() + static_cast<std::ptrdiff_t>(update_size_));
-        update_size_ += input.size();
-        const auto n = std::min(update_size_, header.size());
-        if (!std::ranges::equal(view(update_).first(n), view(header).first(n))) return fail(errc::unexpected_message);
-        if (update_size_ == update_.size()) {
-            if (update_.back() > 1) return fail(errc::illegal_parameter);
-            read_secret_ = {detail::expand_label(read_secret_, "traffic upd")};
-            read_.install(read_secret_);
-            update_requested_ |= update_.back() == 1;
-            update_size_ = 0;
+    // Handshake messages may span records, and a record may carry several of them; none may span a
+    // key change (RFC 8446 §5.1).
+    void on_handshake_fragment(view input) noexcept {
+        if (input.empty()) return fail(errc::decode_error);
+        const auto take = [&](std::size_t wanted) {
+            const auto n = std::min(wanted, input.size());
+            std::copy_n(input.data(), n, hs_.data() + hs_size_);
+            hs_size_ += n;
+            input = input.subspan(n);
+        };
+        while (!input.empty() && state_ != state::failed) {
+            if (hs_size_ < 4) {
+                take(4 - hs_size_);
+                if (hs_size_ < 4) return;
+            }
+            const auto expected = 4 + (std::size_t{hs_[1]} << 16 | std::size_t{hs_[2]} << 8 | hs_[3]);
+            if (expected > hs_.size()) return fail(errc::decode_error);
+            take(expected - hs_size_);
+            if (hs_size_ < expected) return;
+            hs_size_ = 0;
+            const bool key_change = on_handshake_message(view(hs_.data(), expected));
+            if (key_change && !input.empty() && state_ != state::failed) return fail(errc::unexpected_message);
         }
-        note_skipped();
     }
 
-    // Handshake messages may span records, one message at a time.
-    void on_handshake_fragment(view input) noexcept {
-        if (input.empty() || input.size() > hs_.size() - hs_size_) return fail(errc::decode_error);
-        std::ranges::copy(input, hs_.begin() + static_cast<std::ptrdiff_t>(hs_size_));
-        hs_size_ += input.size();
-        if (hs_size_ < 4) return;
-        const auto expected = 4 + (std::size_t{hs_[1]} << 16 | std::size_t{hs_[2]} << 8 | hs_[3]);
-        if (expected > hs_.size() || hs_size_ > expected) return fail(errc::decode_error);
-        if (hs_size_ < expected) return;
-        const view message(hs_.data(), hs_size_);
-        hs_size_ = 0;
-        if (state_ == state::wait_finished) return on_finished(message);
-        on_client_hello(message);
+    // Returns true when the message ends a key epoch (nothing may follow it in the same record).
+    bool on_handshake_message(view message) noexcept {
+        switch (state_) {
+        case state::wait_hello:
+        case state::wait_second_hello: on_client_hello(message); return true;
+        case state::wait_finished: on_finished(message); return true;
+        case state::established: return on_post_handshake(message);
+        case state::wait_server_hello: on_server_hello(message); return true;
+        case state::wait_extensions: on_encrypted_extensions(message); return false;
+        case state::wait_certificate_or_request:
+            if (message[0] == 13) on_certificate_request(message);
+            else on_certificate(message);
+            return false;
+        case state::wait_certificate: on_certificate(message); return false;
+        case state::wait_verify: on_certificate_verify(message); return false;
+        case state::wait_server_finished: on_server_finished(message); return true;
+        default: fail(errc::unexpected_message); return true;
+        }
     }
+
+    // The body of a handshake message of the given type, or a failed reader.
+    detail::reader body_of(view message, byte type) noexcept {
+        detail::reader header{message};
+        if (header.number(1) != type) {
+            fail(errc::unexpected_message);
+            return {{}, true};
+        }
+        detail::reader body{header.vector(3)};
+        if (!header.end()) {
+            fail(errc::decode_error);
+            return {{}, true};
+        }
+        return body;
+    }
+
+    bool on_post_handshake(view message) noexcept {
+        if (message[0] == 4 && role_ == tls::role::client) return false; // NewSessionTicket: no resumption
+        auto body = body_of(message, 24);                                  // KeyUpdate
+        if (failed()) return true;
+        const auto request = body.number(1);
+        if (!body.end()) {
+            fail(errc::decode_error);
+            return true;
+        }
+        if (request > 1) {
+            fail(errc::illegal_parameter);
+            return true;
+        }
+        read_secret_ = {detail::expand_label(read_secret_, "traffic upd")};
+        read_.install(read_secret_);
+        update_requested_ |= request == 1;
+        return true;
+    }
+
+    // ---- server handshake
 
     void on_client_hello(view message) noexcept {
         const bool retry = state_ == state::wait_second_hello;
@@ -367,17 +477,22 @@ private:
 
     void send_retry(view message, const detail::client_hello& hello) noexcept {
         first_invariant_ = hello.invariant;
-        // The transcript restarts with message_hash(ClientHello1) (RFC 8446 §4.4.1).
-        const auto first = detail::hash(message);
-        std::array<byte, 4 + 32> message_hash{254, 0, 0, 32};
-        std::ranges::copy(first, message_hash.begin() + 4);
-        transcript_.update(message_hash);
+        restart_transcript(message);
         scratch_.clear();
         if (!server_hello(hello.session, detail::retry_random, {})) return fail(errc::internal_error);
         transcript_.update(scratch_.span());
         queue({scratch_.data(), scratch_.size(), detail::handshake_record, false, false});
         if (!hello.session.empty()) queue({compatibility_ccs.data(), 1, detail::change_cipher_spec, false, false});
         state_ = state::wait_second_hello;
+    }
+
+    // The transcript restarts with message_hash(ClientHello1) (RFC 8446 §4.4.1).
+    void restart_transcript(view first_hello) noexcept {
+        const auto first = detail::hash(first_hello);
+        std::array<byte, 4 + 32> message_hash{254, 0, 0, 32};
+        std::ranges::copy(first, message_hash.begin() + 4);
+        transcript_ = {};
+        transcript_.update(message_hash);
     }
 
     void respond(view message, const detail::client_hello& hello, bool retry) noexcept {
@@ -402,15 +517,12 @@ private:
         const auto hello_size = scratch_.size() - hello_at;
         transcript_.update(view(scratch_.data() + hello_at, hello_size));
 
-        // Key schedule (RFC 8446 §7.1).
-        const auto empty = detail::hash();
-        const detail::secret<> early{detail::hmac(detail::zeros, {detail::zeros})};
-        const detail::secret<> derived{detail::expand_label(early, "derived", empty)};
-        const detail::secret<> handshake_secret{detail::hmac(derived, {shared})};
+        const auto handshake_secret = derive_handshake_secret(shared);
         const auto after_hello = transcript_.result();
         const detail::secret<> client_handshake{detail::expand_label(handshake_secret, "c hs traffic", after_hello)};
         const detail::secret<> server_handshake{detail::expand_label(handshake_secret, "s hs traffic", after_hello)};
         read_.install(client_handshake);
+        read_encrypted_ = true;
         write_.install(server_handshake);
 
         // EncryptedExtensions
@@ -435,14 +547,7 @@ private:
         // CertificateVerify (RFC 8446 §4.4.3)
         const auto verify_at = scratch_.size();
         {
-            detail::sha256 content;
-            std::array<byte, 64> spaces;
-            spaces.fill(0x20);
-            content.update(spaces);
-            content.update(detail::bytes("TLS 1.3, server CertificateVerify"));
-            content.update(std::array<byte, 1>{0});
-            content.update(transcript_.result());
-            const auto signature = detail::sign(id.key, content.result());
+            const auto signature = detail::sign(id.key, verify_content(server_context, transcript_.result()));
             scratch_.put(15, 1);
             scratch_.put(4 + signature.size, 3);
             scratch_.put(detail::signature_scheme, 2);
@@ -462,8 +567,7 @@ private:
         transcript_.update(view(scratch_.data() + finished_at, 4 + 32));
         if (!scratch_.ok()) return fail(errc::internal_error);
 
-        const detail::secret<> master_salt{detail::expand_label(handshake_secret, "derived", empty)};
-        const detail::secret<> master{detail::hmac(master_salt, {detail::zeros})};
+        const auto master = derive_master_secret(handshake_secret);
         const auto after_finished = transcript_.result();
         read_secret_ = {detail::expand_label(master, "c ap traffic", after_finished)};
         write_secret_ = {detail::expand_label(master, "s ap traffic", after_finished)};
@@ -503,12 +607,367 @@ private:
     }
 
     void on_finished(view message) noexcept {
-        detail::reader r{message};
-        if (r.number(1) != 20) return fail(errc::unexpected_message);
-        const auto verification = r.vector(3);
-        if (!r.end()) return fail(errc::decode_error);
+        auto body = body_of(message, 20);
+        if (failed()) return;
+        const auto verification = body.take(32);
+        if (!body.end()) return fail(errc::decode_error);
         if (!detail::equal_secret(expected_finished_, verification)) return fail(errc::decrypt_error);
         read_.install(read_secret_);
+        state_ = state::established;
+    }
+
+    // ---- shared key schedule (RFC 8446 §7.1)
+
+    static detail::secret<> derive_handshake_secret(view shared) noexcept {
+        const detail::secret<> early{detail::hmac(detail::zeros, {detail::zeros})};
+        const detail::secret<> derived{detail::expand_label(early, "derived", detail::hash())};
+        return {detail::hmac(derived, {shared})};
+    }
+    static detail::secret<> derive_master_secret(view handshake_secret) noexcept {
+        const detail::secret<> salt{detail::expand_label(handshake_secret, "derived", detail::hash())};
+        return {detail::hmac(salt, {detail::zeros})};
+    }
+
+    static constexpr std::string_view server_context = "TLS 1.3, server CertificateVerify";
+
+    // The digest a CertificateVerify signs (RFC 8446 §4.4.3).
+    static detail::digest verify_content(std::string_view context, const detail::digest& transcript) noexcept {
+        detail::sha256 content;
+        std::array<byte, 64> spaces;
+        spaces.fill(0x20);
+        content.update(spaces);
+        content.update(detail::bytes(context));
+        content.update(std::array<byte, 1>{0});
+        content.update(transcript);
+        return content.result();
+    }
+
+    // ---- client handshake
+
+    // SNI carries a DNS name: not an IP literal (RFC 6066 §3), without the trailing dot.
+    static std::string_view sni_name(std::string_view name) noexcept {
+        if (!name.empty() && name.back() == '.') name.remove_suffix(1);
+        if (name.empty() || name.size() > 255 || name.find(':') != name.npos ||
+            name.find_first_not_of("0123456789.") == name.npos)
+            return {};
+        return name;
+    }
+
+    void send_client_hello() noexcept {
+        if (!config_->random(std::as_writable_bytes(std::span(client_random_))) ||
+            !config_->random(std::as_writable_bytes(std::span(session_))) ||
+            !config_->random(std::as_writable_bytes(std::span(scalar_))))
+            return fail(errc::entropy_unavailable, false);
+        key_share_ = detail::x25519(scalar_, detail::digest{9});
+        scratch_.clear();
+        if (!client_hello({})) return fail(errc::internal_error, false);
+        transcript_.update(scratch_.span());
+        queue({scratch_.data(), scratch_.size(), detail::handshake_record, false, false});
+        state_ = state::wait_server_hello;
+    }
+
+    // Writes a ClientHello into scratch_ (with the HelloRetryRequest's cookie, if any).
+    bool client_hello(view cookie) noexcept {
+        const auto name = sni_name(config_->server_name);
+        std::size_t alpn_list = 0;
+        for (const auto& p : config_->alpn) {
+            if (p.empty() || p.size() > 255) return false;
+            alpn_list += 1 + p.size();
+        }
+        std::size_t extensions = 8 + 8 + 7 + 42; // supported_groups, signature_algorithms, supported_versions, key_share
+        if (!name.empty()) extensions += 4 + 2 + 1 + 2 + name.size();
+        if (alpn_list != 0) extensions += 4 + 2 + alpn_list;
+        if (!cookie.empty()) extensions += 4 + 2 + cookie.size();
+        if (extensions > 0xffff) return false;
+        scratch_.put(1, 1);
+        scratch_.put(2 + 32 + 1 + session_.size() + 2 + 2 + 1 + 1 + 2 + extensions, 3);
+        scratch_.put(0x0303, 2);
+        scratch_.append(client_random_);
+        scratch_.vector(session_, 1); // middlebox compatibility mode (RFC 8446 appendix D.4)
+        scratch_.put(2, 2);
+        scratch_.put(detail::suite, 2);
+        scratch_.put(1, 1);
+        scratch_.put(0, 1);
+        scratch_.put(extensions, 2);
+        if (!name.empty()) { // server_name
+            scratch_.put(0, 2);
+            scratch_.put(2 + 1 + 2 + name.size(), 2);
+            scratch_.put(1 + 2 + name.size(), 2);
+            scratch_.put(0, 1); // host_name
+            scratch_.vector(detail::bytes(name), 2);
+        }
+        scratch_.put(10, 2); // supported_groups
+        scratch_.put(4, 2);
+        scratch_.put(2, 2);
+        scratch_.put(detail::group, 2);
+        scratch_.put(13, 2); // signature_algorithms
+        scratch_.put(4, 2);
+        scratch_.put(2, 2);
+        scratch_.put(detail::signature_scheme, 2);
+        scratch_.put(43, 2); // supported_versions
+        scratch_.put(3, 2);
+        scratch_.put(2, 1);
+        scratch_.put(0x0304, 2);
+        scratch_.put(51, 2); // key_share
+        scratch_.put(2 + 2 + 2 + key_share_.size(), 2);
+        scratch_.put(2 + 2 + key_share_.size(), 2);
+        scratch_.put(detail::group, 2);
+        scratch_.vector(key_share_, 2);
+        if (alpn_list != 0) { // application_layer_protocol_negotiation
+            scratch_.put(16, 2);
+            scratch_.put(2 + alpn_list, 2);
+            scratch_.put(alpn_list, 2);
+            for (const auto& p : config_->alpn) scratch_.vector(detail::bytes(p), 1);
+        }
+        if (!cookie.empty()) {
+            scratch_.put(44, 2);
+            scratch_.put(2 + cookie.size(), 2);
+            scratch_.vector(cookie, 2);
+        }
+        sent_sni_ = !name.empty();
+        return scratch_.ok();
+    }
+
+    // The previous flight points into scratch_: it must be on its way before scratch_ is reused.
+    // A peer that answers a flight it cannot have received yet is out of order.
+    bool flight_drained() noexcept {
+        if (flight_index_ == flight_count_ && out_begin_ == out_end_) return true;
+        fail(errc::unexpected_message);
+        return false;
+    }
+
+    void on_server_hello(view message) noexcept {
+        auto hello = body_of(message, 2);
+        if (failed()) return;
+        const auto legacy_version = hello.number(2);
+        const auto random = hello.take(32);
+        const auto session = hello.vector(1);
+        const auto suite = hello.number(2);
+        const auto compression = hello.number(1);
+        detail::reader extensions{hello.vector(2)};
+        if (!hello.end()) return fail(errc::decode_error);
+        const bool retry = std::ranges::equal(random, detail::retry_random);
+
+        bool version = false, unknown = false;
+        unsigned seen = 0; // bit 0: supported_versions, 1: key_share, 2: cookie
+        unsigned selected_group = 0;
+        view share, cookie;
+        while (!extensions.empty()) {
+            const auto kind = extensions.number(2);
+            detail::reader data{extensions.vector(2)};
+            if (!extensions.ok()) return fail(errc::decode_error);
+            const unsigned bit = kind == 43 ? 1u : kind == 51 ? 2u : kind == 44 && retry ? 4u : 0u;
+            if (bit == 0) {
+                unknown = true;
+                continue;
+            }
+            if (seen & bit) return fail(errc::illegal_parameter);
+            seen |= bit;
+            if (kind == 43) {
+                version = data.number(2) == 0x0304;
+            } else if (kind == 51) {
+                selected_group = data.number(2);
+                if (!retry) share = data.vector(2);
+            } else {
+                cookie = data.vector(2);
+                if (cookie.empty()) return fail(errc::decode_error);
+            }
+            if (!data.end()) return fail(errc::decode_error);
+        }
+        // A TLS 1.2 (or older) server answers without supported_versions.
+        if (!version || legacy_version != 0x0303) return fail(errc::protocol_version);
+        if (unknown) return fail(errc::unsupported_extension);
+        if (!std::ranges::equal(session, session_) || suite != detail::suite || compression != 0)
+            return fail(errc::illegal_parameter);
+
+        if (retry) {
+            // Only x25519 is offered, with its share: the only change a HelloRetryRequest can ask
+            // for is a cookie (RFC 8446 §4.1.4).
+            if (retried_ || (seen & 2) || cookie.empty()) return fail(errc::illegal_parameter);
+            if (!flight_drained()) return;
+            retried_ = true;
+            const auto first = transcript_.result();
+            std::array<byte, 4 + 32> message_hash{254, 0, 0, 32};
+            std::ranges::copy(first, message_hash.begin() + 4);
+            transcript_ = {};
+            transcript_.update(message_hash);
+            transcript_.update(message);
+            scratch_.clear();
+            if (!client_hello(cookie)) return fail(errc::internal_error);
+            transcript_.update(scratch_.span());
+            queue({compatibility_ccs.data(), 1, detail::change_cipher_spec, false, false});
+            ccs_sent_ = true;
+            queue({scratch_.data(), scratch_.size(), detail::handshake_record, false, false});
+            return;
+        }
+        if (!(seen & 2)) return fail(errc::missing_extension);
+        if (selected_group != detail::group || share.size() != 32) return fail(errc::illegal_parameter);
+        detail::secret<> shared{};
+        shared = {detail::x25519(scalar_, share.first<32>())};
+        detail::wipe(scalar_.data(), scalar_.size());
+        if (detail::equal_secret(shared, detail::zeros)) return fail(errc::illegal_parameter);
+        transcript_.update(message);
+
+        handshake_secret_ = derive_handshake_secret(shared);
+        const auto after_hello = transcript_.result();
+        client_handshake_ = {detail::expand_label(handshake_secret_, "c hs traffic", after_hello)};
+        const detail::secret<> server_handshake{detail::expand_label(handshake_secret_, "s hs traffic", after_hello)};
+        server_finished_key_ = {detail::expand_label(server_handshake, "finished")};
+        read_.install(server_handshake);
+        read_encrypted_ = true;
+        write_.install(client_handshake_);
+        alerts_encrypted_ = true; // the server now reads with the client's handshake keys
+        state_ = state::wait_extensions;
+    }
+
+    void on_encrypted_extensions(view message) noexcept {
+        auto body = body_of(message, 8);
+        if (failed()) return;
+        detail::reader extensions{body.vector(2)};
+        if (!body.end()) return fail(errc::decode_error);
+        unsigned seen = 0; // bit 0: server_name, 1: supported_groups, 2: ALPN
+        while (!extensions.empty()) {
+            const auto kind = extensions.number(2);
+            detail::reader data{extensions.vector(2)};
+            if (!extensions.ok()) return fail(errc::decode_error);
+            // A server answers only the extensions the client offered (RFC 8446 §4.2).
+            const unsigned bit = kind == 0 && sent_sni_ ? 1u : kind == 10 ? 2u : kind == 16 && !config_->alpn.empty() ? 4u : 0u;
+            if (bit == 0) return fail(errc::unsupported_extension);
+            if (seen & bit) return fail(errc::illegal_parameter);
+            seen |= bit;
+            if (kind == 10) {
+                if (data.vector(2).empty()) return fail(errc::decode_error);
+            } else if (kind == 16) {
+                detail::reader list{data.vector(2)};
+                const auto protocol = list.vector(1);
+                if (!list.end() || protocol.empty()) return fail(errc::decode_error);
+                const auto& offered = config_->alpn;
+                const auto found = std::ranges::find_if(offered, [&](const std::string& p) {
+                    return std::ranges::equal(detail::bytes(p), protocol);
+                });
+                if (found == offered.end()) return fail(errc::illegal_parameter);
+                selected_alpn_ = static_cast<int>(found - offered.begin());
+            }
+            if (!data.end()) return fail(errc::decode_error);
+        }
+        transcript_.update(message);
+        state_ = state::wait_certificate_or_request;
+    }
+
+    void on_certificate_request(view message) noexcept {
+        auto body = body_of(message, 13);
+        if (failed()) return;
+        const auto context = body.vector(1);
+        const auto extensions = body.vector(2);
+        if (!body.end() || extensions.empty()) return fail(errc::decode_error);
+        std::ranges::copy(context, request_context_.begin());
+        request_context_size_ = context.size();
+        certificate_requested_ = true;
+        transcript_.update(message);
+        state_ = state::wait_certificate;
+    }
+
+    void on_certificate(view message) noexcept {
+        // Kept for peer_certificates() and the trust-verification sender: copied out of hs_.
+        std::ranges::copy(message, certificate_.begin());
+        const view stored(certificate_.data(), message.size());
+        auto body = body_of(stored, 11);
+        if (failed()) return;
+        const auto context = body.vector(1);
+        detail::reader list{body.vector(3)};
+        if (!body.end()) return fail(errc::decode_error);
+        if (!context.empty()) return fail(errc::illegal_parameter);
+        if (list.empty()) return fail(errc::decode_error); // a server must present a certificate
+        while (!list.empty()) {
+            const auto der = list.vector(3);
+            list.vector(2); // CertificateEntry extensions (OCSP, SCT): not used
+            if (!list.ok() || der.empty()) return fail(errc::decode_error);
+            if (chain_count_ == chain_.size()) return fail(errc::bad_certificate);
+            chain_[chain_count_++] = std::as_bytes(std::span(der));
+        }
+        const auto leaf = detail::certificate_public_key(leaf_certificate());
+        if (leaf.empty()) return fail(errc::bad_certificate);
+        const auto point = detail::p256_public_key(leaf);
+        if (point.empty()) return fail(errc::unsupported_certificate);
+        std::ranges::copy(point, peer_key_.begin());
+        transcript_.update(message);
+        state_ = state::wait_verify;
+    }
+
+    view leaf_certificate() const noexcept {
+        return {reinterpret_cast<const byte*>(chain_[0].data()), chain_[0].size()};
+    }
+
+    void on_certificate_verify(view message) noexcept {
+        auto body = body_of(message, 15);
+        if (failed()) return;
+        const auto scheme = body.number(2);
+        const auto signature = body.vector(2);
+        if (!body.end()) return fail(errc::decode_error);
+        if (scheme != detail::signature_scheme) return fail(errc::illegal_parameter);
+        if (!detail::verify_signature(peer_key_, verify_content(server_context, transcript_.result()), signature))
+            return fail(errc::decrypt_error);
+        transcript_.update(message);
+        state_ = state::wait_server_finished;
+    }
+
+    void on_server_finished(view message) noexcept {
+        auto body = body_of(message, 20);
+        if (failed()) return;
+        const auto verification = body.take(32);
+        if (!body.end()) return fail(errc::decode_error);
+        const detail::secret<> expected{detail::hmac(server_finished_key_, {transcript_.result()})};
+        if (!detail::equal_secret(expected, verification)) return fail(errc::decrypt_error);
+        transcript_.update(message);
+
+        const auto master = derive_master_secret(handshake_secret_);
+        const auto after_finished = transcript_.result();
+        read_secret_ = {detail::expand_label(master, "s ap traffic", after_finished)};
+        write_secret_ = {detail::expand_label(master, "c ap traffic", after_finished)};
+        read_.install(read_secret_);
+
+        // Pinning: the server proved it holds the key of its leaf certificate (CertificateVerify).
+        if (const auto& pins = config_->pinned_certificates; !pins.empty()) {
+            const auto key = std::as_bytes(detail::certificate_public_key(leaf_certificate()));
+            const bool pinned = std::ranges::any_of(pins, [&](const certificate& c) {
+                return std::ranges::equal(c.public_key_info(), key);
+            });
+            if (!pinned) return fail(errc::unknown_ca);
+        }
+        if (config_->verify_trust) {
+            state_ = state::wait_trust;
+            return;
+        }
+        finish_client_handshake();
+    }
+
+    // The client's second flight: change_cipher_spec (once), an empty Certificate if the server
+    // asked for one (no client certificates), and Finished.
+    void finish_client_handshake() noexcept {
+        if (!flight_drained()) return;
+        scratch_.clear();
+        const auto context = view(request_context_).first(request_context_size_);
+        const auto certificate_at = scratch_.size();
+        if (certificate_requested_) {
+            scratch_.put(11, 1);
+            scratch_.put(1 + context.size() + 3, 3);
+            scratch_.vector(context, 1);
+            scratch_.put(0, 3);
+            transcript_.update(scratch_.span().subspan(certificate_at));
+        }
+        const auto certificate_size = scratch_.size() - certificate_at;
+        const auto finished_at = scratch_.size();
+        {
+            const detail::secret<> finished_key{detail::expand_label(client_handshake_, "finished")};
+            scratch_.put(20, 1);
+            scratch_.put(32, 3);
+            scratch_.append(detail::hmac(finished_key, {transcript_.result()}));
+        }
+        if (!scratch_.ok()) return fail(errc::internal_error);
+        if (!ccs_sent_) queue({compatibility_ccs.data(), 1, detail::change_cipher_spec, false, false});
+        ccs_sent_ = true;
+        if (certificate_requested_) queue({scratch_.data() + certificate_at, certificate_size, detail::handshake_record, true, false});
+        queue({scratch_.data() + finished_at, 4 + 32, detail::handshake_record, true, true});
         state_ = state::established;
     }
 
@@ -517,12 +976,12 @@ private:
     void queue(segment s) noexcept { flight_[flight_count_++] = s; }
 
     // Writes one record with `body` at the end of the output; false if there is no room.
-    bool seal_record(byte type, view body) noexcept {
-        const auto need = detail::record_header + body.size() + (write_encrypted_ ? detail::record_overhead : 0);
+    bool seal_record(byte type, view body, bool encrypted) noexcept {
+        const auto need = detail::record_header + body.size() + (encrypted ? detail::record_overhead : 0);
         if (output_capacity - out_end_ < need) return false;
         auto record = std::span(out_).subspan(out_end_);
         std::ranges::copy(body, record.begin() + detail::record_header);
-        if (write_encrypted_) {
+        if (encrypted) {
             std::size_t size = 0;
             if (auto e = write_.seal(type, record, body.size(), size); e != detail::no_error) {
                 fail(e, false);
@@ -543,8 +1002,8 @@ private:
         while (flight_index_ != flight_count_ && state_ != state::failed) {
             const auto& s = flight_[flight_index_];
             const auto chunk = std::min(s.size - flight_offset_, detail::max_plaintext);
-            write_encrypted_ = s.encrypted;
-            if (!seal_record(s.type, view(s.data + flight_offset_, chunk))) break;
+            if (!seal_record(s.type, view(s.data + flight_offset_, chunk), s.encrypted)) break;
+            alerts_encrypted_ |= s.encrypted;
             flight_offset_ += chunk;
             if (flight_offset_ != s.size) continue;
             if (s.install_application_keys) write_.install(write_secret_);
@@ -554,42 +1013,57 @@ private:
         if (flight_index_ == flight_count_) flight_count_ = flight_index_ = 0;
         if (pending_alert_) {
             const std::array<byte, 2> body{static_cast<byte>(*pending_alert_ == 0 ? 1 : 2), *pending_alert_};
-            if (seal_record(detail::alert, body)) {
+            if (seal_record(detail::alert, body, alerts_encrypted_)) {
                 pending_alert_.reset();
                 close_written_ = true;
             }
         } else if (close_queued_ && !close_written_ && state_ != state::failed && flight_count_ == 0) {
-            if (seal_record(detail::alert, std::array<byte, 2>{1, 0})) close_written_ = true;
+            if (seal_record(detail::alert, std::array<byte, 2>{1, 0}, alerts_encrypted_)) close_written_ = true;
         }
     }
 
     static constexpr std::array<byte, 1> compatibility_ccs{1};
 
     std::shared_ptr<const engine_config> config_;
-    state state_ = state::wait_hello;
+    state state_ = state::idle;
+    tls::role role_ = tls::role::server;
+    bool role_chosen_ = false;
     errc error_ = detail::no_error;
     bool eof_ = false;
     bool peer_closed_ = false;
     bool close_queued_ = false;
     bool close_written_ = false;
     bool update_requested_ = false;
-    bool write_encrypted_ = false;
+    bool read_encrypted_ = false;   // the peer's records are protected
+    bool alerts_encrypted_ = false; // our alerts are protected
     int selected_alpn_ = -1;
     std::optional<byte> pending_alert_;
     unsigned skipped_ = 0;
     std::size_t early_skip_ = 0;
 
     detail::sha256 transcript_;
-    detail::digest first_invariant_{};
     detail::traffic read_, write_;
-    detail::secret<> read_secret_{}, write_secret_{}, expected_finished_{};
+    detail::secret<> read_secret_{}, write_secret_{};
+
+    // server
+    detail::digest first_invariant_{};
+    detail::secret<> expected_finished_{};
+
+    // client
+    detail::digest client_random_{}, session_{}, key_share_{};
+    detail::secret<> scalar_{}, handshake_secret_{}, client_handshake_{}, server_finished_key_{};
+    std::array<byte, 64> peer_key_{};
+    bool sent_sni_ = false, retried_ = false, ccs_sent_ = false, certificate_requested_ = false;
+    std::array<byte, 255> request_context_{};
+    std::size_t request_context_size_ = 0;
+    std::array<std::span<const std::byte>, max_chain> chain_{};
+    std::size_t chain_count_ = 0;
+    std::array<byte, max_handshake_message> certificate_{};
 
     std::array<segment, 6> flight_{};
     std::size_t flight_count_ = 0, flight_index_ = 0, flight_offset_ = 0;
-    detail::bounded_buffer<1024> scratch_;
+    detail::bounded_buffer<2048> scratch_;
 
-    std::array<byte, 5> update_{};
-    std::size_t update_size_ = 0;
     std::array<byte, max_handshake_message> hs_{};
     std::size_t hs_size_ = 0;
 
@@ -597,6 +1071,18 @@ private:
     std::size_t in_begin_ = 0, in_end_ = 0, app_begin_ = 0, app_end_ = 0;
     std::array<byte, output_capacity> out_{};
     std::size_t out_begin_ = 0, out_end_ = 0;
+};
+
+static_assert(engine<builtin_engine>);
+
+// The built-in engine as it was in #33 phase 1: server-only, its role fixed at construction (an
+// engine without identity has failed with no_local_identity; a client handshake on it completes
+// with error::not_supported).
+class server_engine : public builtin_engine {
+public:
+    explicit server_engine(std::shared_ptr<const engine_config> config) noexcept : builtin_engine(std::move(config)) {
+        set_role(tls::role::server);
+    }
 };
 
 static_assert(engine<server_engine>);

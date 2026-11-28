@@ -102,9 +102,18 @@ net::listener l = net::listen(ctx, net::preconnection(net::local_endpoint().with
 net::connection c = co_await net::async_accept(l);              // TLS 1.3 handshake done
 ```
 
+A TLS client states how it authenticates the server (here, by pinning its certificate's key):
+
+```cpp
+net::preconnection pc(net::remote_endpoint().with_hostname("device.local").with_port(8443),
+                      net::transport_properties::reliable_stream(),
+                      net::security_parameters{}.pinned_server_certificate({server_cert}));
+net::connection conn = co_await net::initiate(sch, std::move(pc)); // server authenticated
+```
+
 Complete programs: [examples/http_hello.cpp](examples/http_hello.cpp) (HTTP/1.1 server, one
 coroutine per connection), [examples/https_hello.cpp](examples/https_hello.cpp) (the same over
-TLS, with the TAPS layer and with `tls::stream`), [examples/taps_get.cpp](examples/taps_get.cpp) (HTTP client over
+TLS, with the TAPS layer and with `tls::stream`), [examples/taps_get.cpp](examples/taps_get.cpp) (HTTPS or HTTP client over
 the TAPS API), [examples/echo_senders.cpp](examples/echo_senders.cpp) (sender algorithms only).
 
 ## Building
@@ -135,7 +144,7 @@ module include:
 | `STDNET_REACTOR_INTERVAL` | `256` | Completions run before the reactor is polled again ([PERF](docs/PERF.md)) |
 | `STDNET_ENABLE_STATS` | `OFF` | Reactor counters in `io_context::stats()` (benchmarks) |
 | `STDNET_USE_STDEXEC` | `OFF` | Use stdexec even when the standard library has senders |
-| `STDNET_TLS_ENGINE` | `builtin` | `builtin`: TLS 1.3 server engine ([TLS](docs/TLS.md)); `none`: no TLS (`security_parameters{}` reports `not_supported`) |
+| `STDNET_TLS_ENGINE` | `builtin` | `builtin`: TLS 1.3 client and server engine ([TLS](docs/TLS.md)); `none`: no TLS (`security_parameters{}` reports `not_supported`) |
 
 ```sh
 cmake -S . -B build -DSTDNET_BACKEND=poll -DSTDNET_INLINE_DEPTH=8
@@ -178,8 +187,9 @@ stdexec, included in the global module fragment, exposes TU-local entities.
 Version 0.2. Tested on Linux with GCC 13 and Clang 18, with the epoll and poll backends, under
 AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer. The macOS (poll) and Windows
 (WSAPoll) code paths are written and in the CI matrix but not yet verified. TLS 1.3 is available
-as a server (not audited, see [docs/TLS.md](docs/TLS.md)); the TLS client, QUIC and the other
-extensions listed in SPEC §10 are not implemented.
+as a server and as a client authenticating servers by pinning or a trust-verification sender (not
+audited, no Web PKI validation, see [docs/TLS.md](docs/TLS.md)); QUIC and the other extensions
+listed in SPEC §10 are not implemented.
 
 ## Development and releases
 

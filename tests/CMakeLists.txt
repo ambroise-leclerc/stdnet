@@ -20,9 +20,11 @@ if(STDNET_TLS_ENGINE STREQUAL "builtin")
     endif()
     add_test(NAME stdnet_tls_tests COMMAND stdnet_tls_tests)
 
-    # Interoperability with OpenSSL clients, through the TAPS listener and through tls::stream.
+    # Interoperability with OpenSSL, through the TAPS layer and through tls::stream.
     add_executable(stdnet_tls_server tls_server.cpp)
     target_link_libraries(stdnet_tls_server PRIVATE stdnet::stdnet)
+    add_executable(stdnet_tls_client tls_client.cpp)
+    target_link_libraries(stdnet_tls_client PRIVATE stdnet::stdnet)
     find_program(STDNET_OPENSSL openssl)
     find_package(Python3 COMPONENTS Interpreter)
     # Linux only: other systems ship other s_client implementations (LibreSSL on macOS).
@@ -32,6 +34,11 @@ if(STDNET_TLS_ENGINE STREQUAL "builtin")
                      COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tls_interop.py $<TARGET_FILE:stdnet_tls_server>
                              ${STDNET_OPENSSL} ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls ${mode})
             set_tests_properties(stdnet_tls_interop_${mode} PROPERTIES TIMEOUT 120)
+            # The client (#33 phase 2) against `openssl s_server`.
+            add_test(NAME stdnet_tls_client_interop_${mode}
+                     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tls_client_interop.py
+                             $<TARGET_FILE:stdnet_tls_client> ${STDNET_OPENSSL} ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls ${mode})
+            set_tests_properties(stdnet_tls_client_interop_${mode} PROPERTIES TIMEOUT 180)
         endforeach()
     endif()
 

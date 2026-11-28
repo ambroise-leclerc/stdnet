@@ -52,6 +52,7 @@ enum class errc {
     sequence_exhausted,       // 2^64 - 1 records were protected with one key
     too_many_handshakes,      // the listener's limit of concurrent handshakes is reached
     not_established,          // data operation before the handshake completed, or after a failure
+    no_trust_policy,          // a client needs pinned certificates or a trust verification sender
 };
 
 class tls_category_impl final : public std::error_category {
@@ -94,6 +95,7 @@ public:
         case errc::sequence_exhausted: return "TLS record sequence number exhausted";
         case errc::too_many_handshakes: return "too many concurrent TLS handshakes";
         case errc::not_established: return "TLS connection not established";
+        case errc::no_trust_policy: return "a TLS client needs a pinned server certificate or a trust verification sender";
         }
         return "unknown TLS error";
     }

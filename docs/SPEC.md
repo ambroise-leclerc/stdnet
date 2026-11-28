@@ -102,6 +102,9 @@ namespace std::net {
     enum class errc { /* one value per TLS alert (RFC 8446 §6), then local conditions */ };
     const error_category& tls_category() noexcept;
     class credentials;               // from_pem, from_der: certificate chain and private key
+    class certificate;               // from_pem, from_der: one certificate, e.g. a pinned server certificate
+    struct trust_request;            // server name and certificate chain given to trust verification
+    class trust_verifier;            // trust_request -> sender of bool (RFC 9622 trust verification)
     inline constexpr bool available;
   }
 
@@ -284,12 +287,23 @@ reliable, ordered, congestion-controlled stream). `reliable_stream()` and
 `security_parameters{}` means *a secure transport is required*;
 `security_parameters::disabled()` explicitly requests cleartext. Its members take their names and
 meaning from RFC 9622 §6.3 (the TAPS security parameters P3482 builds on): `local_identity(tls::credentials)`
-(the certificate chain and key a server presents) and `alpn(...)` (identifiers in preference
-order). `handshake_timeout(...)` and `max_concurrent_handshakes(...)` are listener policy
-(implementation extensions). With security, the selected stack is TLS 1.3 over TCP; a secure
-datagram transport, or security without a TLS engine, is `error::not_supported`, never cleartext.
+(the certificate chain and key a server presents), `alpn(...)` (identifiers in preference
+order), `pinned_server_certificate(std::vector<tls::certificate>)` (a client accepts a server
+whose leaf certificate carries the public key of one of them) and `trust_verification(tls::trust_verifier)`
+(the trust-verification callback, as a sender of `bool`: see below). `handshake_timeout(...)`
+(listener and client) and `max_concurrent_handshakes(...)` (listener) are implementation
+extensions. With security, the selected stack is TLS 1.3 over TCP; a secure datagram transport,
+or security without a TLS engine, is `error::not_supported`, never cleartext.
+
+The trust-verification callback is a callable `trust_request -> sender`, where the sender
+completes with `set_value(bool)`: it runs once the server has proved possession of its leaf key
+(CertificateVerify) and after the pin check, with a stop token (the handshake deadline) and the
+`io_context`'s scheduler in its environment. `false`, or `set_error`, rejects the server
+(`tls::errc::certificate_unknown`). A client with neither a pinned certificate nor a trust
+verification cannot authenticate the server: `initiate` fails with `tls::errc::no_trust_policy`
+before connecting (secure by default; the built-in engine does no Web PKI path validation).
 The remaining RFC 9622 parameters (groups, cipher suites, signature algorithms, session cache,
-PSK) and the trust-verification and identity-challenge callbacks, as senders, are planned (§10).
+PSK) and the identity-challenge callback are planned (§10).
 Details, profile and limits: [TLS.md](TLS.md).
 
 ### 9.2 Endpoints and preconnection
@@ -300,18 +314,20 @@ properties and security parameters. `preconnection::select(error_code&)` perform
 selection: every candidate protocol stack violating a `require` or `prohibit` is discarded,
 the remaining ones are ranked by satisfied `prefer`/`avoid` preferences.
 `error::no_candidate` reports contradictory properties; `error::not_supported` reports
-properties the implementation cannot satisfy (including any secure transport today).
+properties the implementation cannot satisfy (a secure datagram transport, or security without a
+TLS engine).
 
 ### 9.3 Establishment
 
 * `initiate(sch, preconnection)` → `set_value(connection)`. Resolves the remote endpoint if
   it names a host, then attempts the candidate addresses in order until one succeeds; on
-  failure completes with the last error.
+  failure completes with the last error. With security, the TLS handshake follows the TCP
+  connection (SNI from `with_hostname`, unless it is an IP literal) and the connection is
+  delivered once the server is authenticated; a handshake failure is the operation's error.
 * `listen(ctx, preconnection)` returns a `listener` (dual-stack when no local address is
   given). `async_accept(listener&)` → `set_value(connection)`. On a secure listener the
   connection's handshake is complete: handshakes run concurrently inside the listener, and a
   failed handshake drops only that connection.
-* `initiate` with security (a TLS client) is not implemented yet: `error::not_supported`.
 
 ### 9.4 `connection`
 
@@ -324,7 +340,8 @@ stream (0 at end of stream) or one datagram.
 On a secure connection, `async_receive` completing with 0 is an *authenticated* end of stream
 (close_notify); the end of the transport without close_notify is `tls::errc::truncated_stream`, an
 error (a truncation attack is not an end of stream). `close()` sends close_notify, `abort()` does
-not. `secure()`, `alpn()` (negotiated protocol) and `peer_certificate()` (DER bytes) query the
+not. `secure()`, `alpn()` (negotiated protocol) and `peer_certificate()` (DER bytes of the
+server's leaf certificate on a connection from `initiate`; empty on an accepted one) query the
 security state.
 
 ### 9.5 Byte streams and `tls::stream` (extension)
@@ -346,8 +363,10 @@ code that uses `tls::stream` relies on stdnet. Engines model the sans-I/O `tls::
 2. **Pipeable adaptors** (P2762 form): `just(buf) | async_send(sock)`.
 3. **Listener as a sequence sender** (P3482): needs sequence senders in the standard first.
 4. **TLS and QUIC** behind `security_parameters`; certificate and trust callbacks as senders.
-   *Started* (#33): TLS 1.3 server through `listen` and `tls::stream`; client, the remaining
-   RFC 9622 parameters, callbacks and other engines are next ([TLS.md](TLS.md)).
+   *Started* (#33): TLS 1.3 server through `listen` and `tls::stream`, client through `initiate`
+   and `tls::stream` with pinned certificates and the trust-verification sender; the remaining
+   RFC 9622 parameters, the identity-challenge callback and other engines are next
+   ([TLS.md](TLS.md)).
 5. **Framers / message contexts** (TAPS) for message-oriented protocols over streams.
 6. **Completion-based backends** (io_uring, IOCP). The operation model (perform on readiness)
    would gain a "submit" path; nothing in the public API assumes readiness.
@@ -367,7 +386,8 @@ code that uses `tls::stream` relies on stdnet. Engines model the sans-I/O `tls::
 | Resolver (sync and async) | Done |
 | TAPS layer: selection, initiate, listen, connection (TCP, UDP) | Done |
 | TLS 1.3 server: `listen` with `security_parameters`, `tls::stream`, built-in engine (#33) | Done — not audited ([TLS.md](TLS.md)) |
-| TLS client, QUIC, framers, sequence-sender listener | Not started (§10) |
+| TLS 1.3 client: `initiate` with `security_parameters`, `tls::stream`, pinning and trust verification (#33) | Done — not audited; no Web PKI path validation in the built-in engine ([TLS.md](TLS.md)) |
+| QUIC, framers, sequence-sender listener | Not started (§10) |
 | `std::execution` backend | stdexec (NVIDIA) today; switches to `<execution>` when `__cpp_lib_senders` is defined |
 | Configuration, feature detection, named module (§12) | Done — module built and tested with Clang; GCC 15 blocked by stdexec in the global module fragment |
 

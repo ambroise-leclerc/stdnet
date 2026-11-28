@@ -84,6 +84,30 @@ private:
     }
 };
 
+// One INTEGER of a DER ECDSA-Sig-Value: positive, minimally encoded, at most 32 bytes of value.
+inline bool der_scalar(view encoded, integer& out) noexcept {
+    if (encoded.empty() || encoded.front() >= 128) return false;
+    if (encoded.size() > 1 && encoded.front() == 0) {
+        if (encoded[1] < 128) return false; // non-minimal
+        encoded = encoded.subspan(1);
+    }
+    if (encoded.size() > 32) return false;
+    digest padded{};
+    std::ranges::copy(encoded, padded.begin() + static_cast<std::ptrdiff_t>(32 - encoded.size()));
+    out = decode(padded);
+    return true;
+}
+
+// Verifies a DER-encoded (strict) ECDSA P-256 signature of a SHA-256 digest.
+inline bool verify_signature(std::span<const byte, 64> public_key, const digest& message_hash, view signature) noexcept {
+    reader input{signature};
+    reader sequence{input.der(0x30)};
+    const auto r_der = sequence.der(2), s_der = sequence.der(2);
+    if (!input.end() || !sequence.end()) return false;
+    integer r, s;
+    return der_scalar(r_der, r) && der_scalar(s_der, s) && verify(public_key, message_hash, r, s);
+}
+
 // Returns 1 if `value` is in the list, 0 if not, -1 if the list is malformed.
 inline int contains(view list, unsigned width, unsigned value) noexcept {
     if (list.empty() || list.size() % width != 0) return -1;

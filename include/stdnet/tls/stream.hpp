@@ -2,7 +2,7 @@
 // [net.tls.stream] -- a TLS stream adaptor for the socket layer, and its senders.
 //
 //   tls::stream<ip::tcp::socket> s(std::move(socket), config);
-//   co_await tls::async_handshake(s, tls::role::server);
+//   co_await tls::async_handshake(s, tls::role::server);           // or role::client
 //   std::size_t n = co_await tls::async_receive(s, buffer(buf));   // 0: close_notify received
 //   co_await tls::async_send(s, buffer(reply));
 //   co_await tls::async_shutdown(s);                               // sends close_notify
@@ -67,7 +67,8 @@ std::size_t copy_to(const Seq& seq, std::span<const std::byte> src) noexcept {
 // State shared by the operations of one stream: the engine and the right to transmit its output.
 template <class Engine>
 struct stream_state {
-    explicit stream_state(std::shared_ptr<const engine_config> config) : engine(std::move(config)) {}
+    explicit stream_state(std::shared_ptr<const engine_config> c) : config(c), engine(std::move(c)) {}
+    std::shared_ptr<const engine_config> config; // the trust-verification sender
     std::mutex mutex;
     Engine engine;
     bool transmitting = false; // an operation owns the transmission of engine.send_buffer()
@@ -77,7 +78,7 @@ struct stream_state {
 } // namespace detail
 
 // [net.tls.stream.class]
-template <class Stream, engine Engine = server_engine>
+template <class Stream, engine Engine = builtin_engine>
 class stream {
 public:
     using next_layer_type = Stream;
@@ -104,8 +105,13 @@ public:
         std::lock_guard lk(state_->mutex);
         return state_->engine.handshake_complete();
     }
-    // DER certificate of the peer (empty: the built-in server engine does not ask for one).
-    std::span<const std::byte> peer_certificate() const noexcept { return {}; }
+    // DER certificate of the peer (empty if none: a server does not ask the client for one).
+    // Valid until the stream is destroyed.
+    std::span<const std::byte> peer_certificate() const noexcept {
+        std::lock_guard lk(state_->mutex);
+        const auto chain = state_->engine.peer_certificates();
+        return chain.empty() ? std::span<const std::byte>{} : chain.front();
+    }
 
     Engine& native_engine() noexcept { return state_->engine; }
     detail::stream_state<Engine>& state() noexcept { return *state_; }
@@ -160,7 +166,7 @@ using stdnet::detail::emplacer;
 // Drives an engine with the next layer's async_receive/async_send. One child I/O operation at a
 // time; for a handshake with a deadline, a timer runs alongside and stops the I/O when it fires.
 template <op_kind Kind, class Stream, class Engine, class Seq, class Rcvr>
-struct tls_op {
+struct tls_op final : trust_target {
     using state_type = stream_state<Engine>;
     using receive_sender = decltype(async_receive(std::declval<Stream&>(), std::declval<mutable_buffer>()));
     using send_sender = decltype(async_send(std::declval<Stream&>(), std::declval<const_buffer>()));
@@ -242,6 +248,9 @@ struct tls_op {
     std::size_t total_ = 0;
     bool owns_transmission_ = false;
     bool owns_sending_ = false;
+    bool needs_trust_ = false;                    // the engine waits for the trust decision
+    trust_request trust_request_;                 // what the verification sender is given
+    std::unique_ptr<trust_operation> trust_op_;   // the trust-verification sender, once started
 
     tls_op(stream<Stream, Engine>& s, Seq bufs, std::chrono::steady_clock::duration timeout, Rcvr r, bool client = false)
         : stream_(&s), state_(&s.state()), bufs_(std::move(bufs)), rcvr_(std::move(r)), timeout_(timeout), client_(client) {
@@ -256,8 +265,9 @@ struct tls_op {
             outer_cb_.emplace(token, forward_stop{this});
         }
         if constexpr (Kind == op_kind::handshake) {
-            if (client_ != (stream_->native_engine().role() == role::client)) {
-                outcome_ = outcome::error; // e.g. role::client with the server-only built-in engine
+            std::lock_guard lk(state_->mutex);
+            if (!state_->engine.set_role(client_ ? role::client : role::server)) {
+                outcome_ = outcome::error; // a role the engine does not support, or not the one it has
                 ec_ = stdnet::make_error_code(stdnet::error::not_supported);
             }
         }
@@ -303,6 +313,9 @@ struct tls_op {
             else finish();
             return;
         }
+        if constexpr (Kind == op_kind::handshake) {
+            if (needs_trust_) return start_trust();
+        }
         child_is_send_ = !to_send.empty();
         if (child_is_send_) {
             sending_.reset();
@@ -344,6 +357,11 @@ struct tls_op {
         if (e.failed()) return complete_error(e.error());
         if constexpr (Kind == op_kind::handshake) {
             if (e.handshake_complete()) return complete_value();
+            if (e.trust_pending()) {
+                needs_trust_ = !trust_op_; // started once; its completion advances the operation
+                if (!needs_trust_) return complete_error(make_error_code(errc::internal_error));
+                return false;
+            }
         } else if constexpr (Kind == op_kind::receive) {
             if (stdnet::buffer_size(bufs_) == 0) return complete_value();
             if (auto data = e.read_buffer(); !data.empty()) {
@@ -370,6 +388,33 @@ struct tls_op {
         to_receive = e.receive_buffer();
         return false;
     }
+
+    // ---- trust verification (client handshake)
+
+    // Outside of the engine's lock. The request lives in this operation and its views in the engine
+    // and the configuration, which do not change while the engine waits for the decision: all stay
+    // valid until the sender completes.
+    void start_trust() noexcept {
+        needs_trust_ = false;
+        {
+            std::lock_guard lk(state_->mutex);
+            trust_request_ = {state_->config ? std::string_view(state_->config->server_name) : std::string_view{},
+                              state_->engine.peer_certificates()};
+        }
+        if (state_->config) trust_op_ = state_->config->verify_trust.connect(trust_request_, *this);
+        if (!trust_op_) return trust_value(false); // no verifier, or it threw: a rejection
+        trust_op_->start();                        // may complete (and destroy *this) at once
+    }
+    void trust_value(bool accepted) noexcept override {
+        {
+            std::lock_guard lk(state_->mutex);
+            state_->engine.verified(accepted);
+        }
+        advance();
+    }
+    void trust_stopped() noexcept override { on_io_stopped(); }
+    ex::inplace_stop_token trust_stop_token() const noexcept override { return io_stop_.get_token(); }
+    io_context& trust_context() const noexcept override { return stream_->context(); }
 
     bool complete_value() noexcept {
         outcome_ = outcome::value;
@@ -462,9 +507,11 @@ struct tls_sender {
 
 } // namespace detail
 
-// Performs the handshake. The built-in engine is server-only: role::client completes with
-// error::not_supported. A deadline (0: none) closes a handshake that does not complete in time
-// with errc::handshake_timeout.
+// Performs the handshake in the given role (fixed by the first handshake: another role, or one
+// the engine does not support, completes with error::not_supported). A client authenticates the
+// server with the pinned certificates and the trust-verification sender of the engine_config. A
+// deadline (0: none) closes a handshake that does not complete in time with
+// errc::handshake_timeout; it also stops a trust verification in progress.
 template <class Stream, class Engine>
 auto async_handshake(stream<Stream, Engine>& s, role r, std::chrono::steady_clock::duration deadline = {}) {
     return detail::tls_sender<detail::op_kind::handshake, Stream, Engine, detail::no_buffers>{&s, {}, deadline,

@@ -67,7 +67,10 @@ documents agree on where it would go:
 stdnet therefore puts its TLS binding (#33) behind `security_parameters` with the RFC 9622 names:
 code written against it stays valid whether `std::net` never gets TLS or gets it through TAPS.
 The stream adaptor of the socket layer (`tls::stream`) is useful today but documented as an
-extension, because no paper on the standard track proposes one.
+extension, because no paper on the standard track proposes one. The TAPS trust-verification callback
+is expressed as a sender of `bool` rather than a function pointer, so that a verification can
+itself wait for I/O (a revocation query, a policy store) without blocking the handshake, and is
+cancelled by the handshake deadline like any other operation.
 
 ## What a realistic C++29 header looks like, given the above
 
