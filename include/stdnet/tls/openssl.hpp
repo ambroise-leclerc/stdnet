@@ -11,9 +11,11 @@
 //    P-256, the hybrid post-quantum groups...), RSA and ECDSA certificates from servers.
 //
 // Like the built-in engine it speaks TLS 1.3 only, does not resume sessions, and supports the
-// same trust policy: public-key pinning and the trust-verification sender, which here runs when
-// the server's Certificate arrives (SSL_set_retry_verify), before its CertificateVerify; the
-// connection is delivered only once both have succeeded. engine_config::random is not used
+// same trust policy: public-key pinning (checked when the server's Certificate arrives) and the
+// trust-verification sender, asked once the server has proved possession of its key and its
+// Finished is checked: the client's last flight is held back until the decision, and a rejection
+// sends certificate_unknown instead (in plaintext: OpenSSL has no hook between the server's
+// Finished and the client's). engine_config::random is not used
 // (OpenSSL has its own generator). The engine allocates (OpenSSL objects and 32 KiB of staging
 // buffers per connection); the record path does not throw.
 //
@@ -132,7 +134,7 @@ public:
 
     // ---- engine -> transport
     std::span<const std::byte> send_buffer() noexcept {
-        if (!ssl_) return {};
+        if (!ssl_ || state_ == state::wait_trust) return {}; // the client's Finished waits for the decision
         if (out_begin_ == out_end_) {
             out_begin_ = out_end_ = 0;
             if (BIO_ctrl_pending(wbio_) != 0) {
@@ -185,9 +187,18 @@ public:
     bool trust_pending() const noexcept { return state_ == state::wait_trust; }
     void verified(bool accepted) noexcept {
         if (state_ != state::wait_trust) return;
-        decision_ = accepted ? decision::accepted : decision::rejected;
-        state_ = state::handshake;
-        drive(); // retries the verification step, which reads decision_
+        if (!accepted) {
+            // The held flight is dropped; certificate_unknown goes in its place.
+            (void)BIO_reset(wbio_);
+            constexpr std::array<std::byte, 7> alert{std::byte{21}, std::byte{3}, std::byte{3}, std::byte{0},
+                                                     std::byte{2}, std::byte{2}, std::byte{46}};
+            std::ranges::copy(alert, out_->begin());
+            out_begin_ = 0;
+            out_end_ = alert.size();
+            return fail(errc::certificate_unknown);
+        }
+        state_ = state::established;
+        drive(); // the records the server sent after its Finished
     }
 
     // ---- state
@@ -207,7 +218,6 @@ public:
 
 private:
     enum class state : unsigned char { idle, handshake, wait_trust, established, failed };
-    enum class decision : unsigned char { none, accepted, rejected };
     using buffer = std::array<std::byte, staging_size>;
 
     void fail(errc e, bool = true) noexcept {
@@ -358,16 +368,16 @@ private:
             if (r != 1) {
                 const int code = SSL_get_error(ssl_, r);
                 if (code == SSL_ERROR_WANT_READ) return;
-                if (code == SSL_ERROR_WANT_RETRY_VERIFY) {
-                    state_ = state::wait_trust;
-                    return;
-                }
                 return fail_from(r);
             }
             const unsigned char* protocol = nullptr;
             unsigned size = 0;
             SSL_get0_alpn_selected(ssl_, &protocol, &size);
             alpn_.assign(reinterpret_cast<const char*>(protocol), size);
+            if (role_ == tls::role::client && config_->verify_trust) {
+                state_ = state::wait_trust; // the server proved its key and sent its Finished
+                return;
+            }
             state_ = state::established;
         }
         while (app_begin_ == app_end_ && !peer_closed_ && state_ == state::established) {
@@ -423,14 +433,6 @@ private:
     static int verify_certificate(X509_STORE_CTX* store, void*) {
         auto* ssl = static_cast<SSL*>(X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx()));
         auto* self = static_cast<openssl_engine*>(SSL_get_app_data(ssl));
-        if (self->decision_ == decision::accepted) return 1;
-        if (self->decision_ == decision::rejected) {
-            // OpenSSL sends certificate_unknown for the verification errors it does not map to
-            // another alert (CERT_REJECTED would be bad_certificate): the alert of the built-in engine.
-            self->reason_ = errc::certificate_unknown;
-            X509_STORE_CTX_set_error(store, X509_V_ERR_SUBJECT_ISSUER_MISMATCH);
-            return 0;
-        }
         if (!self->keep_chain(store)) {
             self->reason_ = errc::internal_error;
             X509_STORE_CTX_set_error(store, X509_V_ERR_OUT_OF_MEM);
@@ -453,8 +455,7 @@ private:
                 return 0;
             }
         }
-        if (self->config_->verify_trust) return SSL_set_retry_verify(ssl) ? 1 : 0; // trust_pending()
-        return 1;
+        return 1; // the trust-verification sender, if any, decides once the handshake is verified
     }
 
     // The chain as the server sent it (DER, leaf first), for peer_certificates().
@@ -491,7 +492,6 @@ private:
     tls::role role_ = tls::role::server;
     bool role_chosen_ = false, eof_ = false, peer_closed_ = false, close_queued_ = false, close_written_ = false;
     bool web_pki_ = false;
-    decision decision_ = decision::none;
     errc error_ = detail::no_error;
     errc reason_ = detail::no_error;
     int received_alert_ = -1, sent_alert_ = -1;

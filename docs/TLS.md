@@ -196,13 +196,13 @@ or a hardware TLS offload.
 | Configuration of the client | Built-in | OpenSSL | mbedTLS |
 |---|---|---|---|
 | pinned certificate(s) | the leaf's public key must match | same | same |
-| trust-verification sender | asked once the server's Finished is checked | asked when the server's Certificate arrives (`SSL_set_retry_verify`); the connection is delivered once CertificateVerify and Finished have also succeeded | asked once the server's Finished is checked (the handshake is driven step by step) |
+| trust-verification sender | asked once the server's Finished is checked | asked once the server's Finished is checked (the client's flight is held back until the decision) | asked once the server's Finished is checked (the handshake is driven step by step) |
 | neither, with a server name | `no_trust_policy` | Web PKI: system trust store, or `trust_anchors`; name (DNS or IP) and dates checked | Web PKI with `trust_anchors` (`no_trust_policy` without them) |
 | neither, without a name | `no_trust_policy` | `no_trust_policy` | `no_trust_policy` |
 
 A mismatched pin is `unknown_ca`, a rejection by the sender `certificate_unknown` (the alert the
-server receives too, except an mbedTLS server, which reports the plaintext alert it receives after
-its Finished as `bad_record_mac`). A Web PKI failure is `unknown_ca` (no path to a root),
+server receives too; the OpenSSL and mbedTLS clients send it in plaintext, which an mbedTLS
+server reports as `bad_record_mac`). A Web PKI failure is `unknown_ca` (no path to a root),
 `certificate_expired`, `certificate_unknown` (another name) or `bad_certificate`.
 
 ### OpenSSL engine
