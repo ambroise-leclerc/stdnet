@@ -57,7 +57,7 @@ bytes_t record(d::byte type, view payload) {
     return r;
 }
 
-void feed(tls::server_engine& e, view data) {
+void feed(tls::builtin_engine& e, view data) {
     while (!data.empty()) {
         auto room = e.receive_buffer();
         if (room.empty()) return;
@@ -68,7 +68,7 @@ void feed(tls::server_engine& e, view data) {
     }
 }
 
-bytes_t drain(tls::server_engine& e) {
+bytes_t drain(tls::builtin_engine& e) {
     bytes_t out;
     for (auto b = e.send_buffer(); !b.empty(); b = e.send_buffer()) {
         auto* p = reinterpret_cast<const d::byte*>(b.data());
@@ -317,7 +317,8 @@ TEST("tls: error codes carry the alert values") {
 }
 
 TEST("tls engine: answers the RFC 8448 ClientHello with a ServerHello and an encrypted flight") {
-    tls::server_engine e(config({"http/1.1"}));
+    tls::builtin_engine e(config({"http/1.1"}));
+    e.set_role(tls::role::server);
     CHECK(e.write_buffer().empty()); // no data before the handshake
     feed(e, record(d::handshake_record, trace_hello()));
     CHECK(!e.failed());
@@ -339,24 +340,28 @@ TEST("tls engine: answers the RFC 8448 ClientHello with a ServerHello and an enc
 
 TEST("tls engine: refusals produce a plaintext alert") {
     {
-        tls::server_engine e(config({"spdy/3"})); // the trace offers no ALPN: accepted
+        tls::builtin_engine e(config({"spdy/3"})); // the trace offers no ALPN: accepted
+        e.set_role(tls::role::server);
         feed(e, record(d::handshake_record, trace_hello()));
         CHECK(!e.failed());
     }
     {
-        tls::server_engine e(config());
+        tls::builtin_engine e(config());
+        e.set_role(tls::role::server);
         feed(e, record(d::application_data, bytes_t(20, 1))); // before any ClientHello
         CHECK(e.failed() && e.error() == tls::errc::unexpected_message);
         CHECK(eq(drain(e), hex("1503030002020a")));
     }
     {
-        tls::server_engine e(config());
+        tls::builtin_engine e(config());
+        e.set_role(tls::role::server);
         feed(e, record(d::change_cipher_spec, hex("01"))); // not before the first ClientHello
         CHECK(e.failed() && e.error() == tls::errc::unexpected_message);
         CHECK(eq(drain(e), hex("1503030002020a")));
     }
     {
-        tls::server_engine e(config());
+        tls::builtin_engine e(config());
+        e.set_role(tls::role::server);
         auto h = trace_hello();
         h[5] = 2;
         feed(e, record(d::handshake_record, h));
@@ -364,25 +369,29 @@ TEST("tls engine: refusals produce a plaintext alert") {
         CHECK(eq(drain(e), hex("15030300020246")));
     }
     {
-        tls::server_engine e(config());
+        tls::builtin_engine e(config());
+        e.set_role(tls::role::server);
         feed(e, hex("1603034101")); // oversized plaintext record
         CHECK(e.error() == tls::errc::record_overflow);
     }
     {
-        tls::server_engine e(config());
+        tls::builtin_engine e(config());
+        e.set_role(tls::role::server);
         feed(e, view(record(d::handshake_record, trace_hello())).first(50));
         e.received_eof();
         CHECK(e.error() == tls::errc::truncated_stream);
         CHECK(drain(e).empty()); // the transport is gone: no alert
     }
     {
-        tls::server_engine e(nullptr);
+        tls::builtin_engine e(nullptr);
+        e.set_role(tls::role::server);
         CHECK(e.error() == tls::errc::no_local_identity);
     }
 }
 
 TEST("tls engine: a ClientHello fragmented over records, one byte each") {
-    tls::server_engine e(config());
+    tls::builtin_engine e(config());
+    e.set_role(tls::role::server);
     const auto hello = trace_hello();
     for (auto b : hello) feed(e, record(d::handshake_record, view(&b, 1)));
     CHECK(!e.failed());
@@ -402,13 +411,302 @@ TEST("tls engine: a ClientHello without an x25519 share gets a HelloRetryRequest
     h[3] = static_cast<d::byte>(h.size() - 4);
     h[49] = static_cast<d::byte>((h.size() - 51) >> 8);
     h[50] = static_cast<d::byte>(h.size() - 51);
-    tls::server_engine e(config());
+    tls::builtin_engine e(config());
+    e.set_role(tls::role::server);
     feed(e, record(d::handshake_record, h));
     REQUIRE(!e.failed());
     const auto out = drain(e);
     REQUIRE(out.size() > 5 + 6 + 32);
     CHECK(out[5] == 2 && eq(view(out).subspan(5 + 6, 32), d::retry_random));
     CHECK(!e.handshake_complete());
+}
+
+
+TEST("tls: ECDSA P-256 verification accepts the RFC 6979 A.2.5 signatures and nothing else") {
+    std::array<d::byte, 64> key;
+    const auto x = hex("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6");
+    const auto y = hex("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299");
+    std::ranges::copy(x, key.begin());
+    std::ranges::copy(y, key.begin() + 32);
+    const auto sample = hex("3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"
+                            "022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
+    const auto test = hex("3045022100f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367"
+                          "0220019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083");
+    CHECK(d::verify_signature(key, d::hash(d::bytes("sample")), sample));
+    CHECK(d::verify_signature(key, d::hash(d::bytes("test")), test));
+    CHECK(!d::verify_signature(key, d::hash(d::bytes("test")), sample));   // another message
+    auto bad = sample;
+    bad[10] ^= 1;
+    CHECK(!d::verify_signature(key, d::hash(d::bytes("sample")), bad));    // another r
+    auto other_key = key;
+    other_key[63] ^= 1;                                                    // off the curve
+    CHECK(!d::verify_signature(other_key, d::hash(d::bytes("sample")), sample));
+    // Signing then verifying with the fixture key.
+    const auto scalar = hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+    const auto own = d::sign(view(scalar).first<32>(), d::hash(d::bytes("stdnet")));
+    CHECK(d::verify_signature(key, d::hash(d::bytes("stdnet")), own.span()));
+    // r = 0, a non-minimal INTEGER, trailing bytes, a negative INTEGER.
+    CHECK(!d::verify_signature(key, d::hash(d::bytes("sample")), hex("3006020100020101")));
+    auto padded = hex("3047022200");
+    padded.insert(padded.end(), sample.begin() + 5, sample.end());
+    CHECK(!d::verify_signature(key, d::hash(d::bytes("sample")), padded));
+    auto trailing = sample;
+    trailing.push_back(0);
+    CHECK(!d::verify_signature(key, d::hash(d::bytes("sample")), trailing));
+    CHECK(!d::verify_signature(key, d::hash(d::bytes("sample")), hex("3006020180020101"))); // r < 0
+}
+
+TEST("tls: a certificate loads from PEM and DER and exposes its public key") {
+    std::error_code ec;
+    auto c = tls::certificate::from_pem(read_file(fixtures + "/cert.pem"), ec);
+    REQUIRE(!ec && c);
+    const auto id = test_identity();
+    CHECK(std::ranges::equal(c.der(), id.leaf_certificate()));
+    CHECK(!c.public_key_info().empty());
+    auto again = tls::certificate::from_der(c.der(), ec);
+    CHECK(!ec && std::ranges::equal(again.public_key_info(), c.public_key_info()));
+    auto other = tls::certificate::from_pem(read_file(fixtures + "/other-cert.pem"));
+    CHECK(!std::ranges::equal(other.public_key_info(), c.public_key_info()));
+    tls::certificate::from_pem(read_file(fixtures + "/cert.pem") + read_file(fixtures + "/other-cert.pem"), ec);
+    CHECK(ec == tls::errc::invalid_credentials); // exactly one certificate
+    tls::certificate::from_pem("", ec);
+    CHECK(ec == tls::errc::invalid_credentials);
+    const std::array<std::byte, 3> junk{std::byte{0x30}, std::byte{1}, std::byte{0}};
+    tls::certificate::from_der(junk, ec);
+    CHECK(ec == tls::errc::invalid_credentials);
+    CHECK(!tls::certificate{});
+}
+
+namespace {
+
+std::shared_ptr<tls::engine_config> client_config(std::vector<std::string> alpn = {}, const char* pin = "/cert.pem") {
+    auto c = std::make_shared<tls::engine_config>();
+    if (pin) c->pinned_certificates.push_back(tls::certificate::from_pem(read_file(fixtures + pin)));
+    c->alpn = std::move(alpn);
+    c->server_name = "localhost";
+    return c;
+}
+
+// Moves bytes between two engines until neither has anything to send. `tamper` may change the
+// bytes going from the server to the client.
+template <class Tamper>
+void pump(tls::builtin_engine& client, tls::builtin_engine& server, Tamper tamper) {
+    for (bool moved = true; moved;) {
+        moved = false;
+        if (auto out = drain(client); !out.empty()) {
+            feed(server, out);
+            moved = true;
+        }
+        if (auto out = drain(server); !out.empty()) {
+            tamper(out);
+            feed(client, out);
+            moved = true;
+        }
+    }
+}
+void pump(tls::builtin_engine& client, tls::builtin_engine& server) {
+    pump(client, server, [](bytes_t&) {});
+}
+
+void write(tls::builtin_engine& e, std::string_view text) {
+    auto room = e.write_buffer();
+    REQUIRE(room.size() >= text.size());
+    std::memcpy(room.data(), text.data(), text.size());
+    e.commit(text.size());
+}
+std::string read(tls::builtin_engine& e) {
+    auto data = e.read_buffer();
+    std::string text(reinterpret_cast<const char*>(data.data()), data.size());
+    e.consume(data.size());
+    return text;
+}
+
+} // namespace
+
+TEST("tls engine: a client and a server complete a handshake with a pinned certificate") {
+    tls::builtin_engine client(client_config({"h2", "http/1.1"}));
+    tls::builtin_engine server(config({"http/1.1", "h2"}));
+    CHECK(client.set_role(tls::role::client) && server.set_role(tls::role::server));
+    CHECK(!client.set_role(tls::role::server) && client.set_role(tls::role::client)); // fixed once
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(client.alpn() == "http/1.1" && server.alpn() == "http/1.1"); // the server's order wins
+    REQUIRE(client.peer_certificates().size() == 1);
+    CHECK(std::ranges::equal(client.peer_certificates()[0], test_identity().leaf_certificate()));
+    CHECK(server.peer_certificates().empty());
+
+    write(client, "ping");
+    pump(client, server);
+    CHECK(read(server) == "ping");
+    write(server, "pong");
+    pump(client, server);
+    CHECK(read(client) == "pong");
+
+    client.shutdown();
+    pump(client, server);
+    CHECK(server.peer_closed() && client.close_sent());
+    server.shutdown();
+    pump(client, server);
+    CHECK(client.peer_closed());
+}
+
+TEST("tls engine: the client sends SNI for a DNS name only") {
+    for (const char* name : {"localhost", "127.0.0.1", "::1", "example.com."}) {
+        auto c = client_config();
+        c->server_name = name;
+        tls::builtin_engine client(c);
+        client.set_role(tls::role::client);
+        const auto hello = drain(client);
+        const std::string text(hello.begin(), hello.end());
+        const bool dns = name[0] != '1' && name[0] != ':';
+        std::string expected = name;
+        if (expected.back() == '.') expected.pop_back();
+        CHECK((text.find(expected) != std::string::npos) == dns);
+        CHECK(text.find("example.com.") == std::string::npos);
+    }
+}
+
+TEST("tls engine: a pin that does not match the server fails with unknown_ca") {
+    tls::builtin_engine client(client_config({}, "/other-cert.pem"));
+    tls::builtin_engine server(config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(client.failed() && client.error() == tls::errc::unknown_ca);
+    CHECK(server.failed() && server.error() == tls::errc::unknown_ca); // the alert reached it
+}
+
+TEST("tls engine: without a pin or a trust verification a client does not start") {
+    auto c = client_config({}, nullptr);
+    tls::builtin_engine client(c);
+    CHECK(client.set_role(tls::role::client));
+    CHECK(client.failed() && client.error() == tls::errc::no_trust_policy);
+    CHECK(drain(client).empty());
+}
+
+TEST("tls engine: the trust decision is asked once the server is authenticated") {
+    for (bool accept : {true, false}) {
+        auto c = client_config({}, nullptr);
+        c->verify_trust = [](const tls::trust_request&) { return stdnet::ex::just(true); };
+        tls::builtin_engine client(c);
+        tls::builtin_engine server(config());
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.trust_pending());
+        CHECK(!client.handshake_complete() && !client.wants_input());
+        CHECK(client.peer_certificates().size() == 1);
+        client.verified(accept);
+        pump(client, server);
+        if (accept) {
+            CHECK(client.handshake_complete() && server.handshake_complete());
+        } else {
+            CHECK(client.error() == tls::errc::certificate_unknown);
+            CHECK(server.error() == tls::errc::certificate_unknown);
+        }
+    }
+}
+
+TEST("tls engine: a client refuses a tampered server flight") {
+    // Any change to the server's protected flight fails its authentication.
+    for (std::size_t offset : {std::size_t{200}, std::size_t{300}, std::size_t{400}}) {
+        tls::builtin_engine client(client_config());
+        tls::builtin_engine server(config());
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        bool done = false;
+        pump(client, server, [&](bytes_t& out) {
+            if (!done && out.size() > offset) {
+                out[offset] ^= 1;
+                done = true;
+            }
+        });
+        CHECK(client.failed() && !client.handshake_complete());
+        CHECK(!server.handshake_complete());
+    }
+}
+
+TEST("tls engine: a client answers a HelloRetryRequest with a cookie, once") {
+    // HelloRetryRequest echoing the client's session ID, with the given extensions after
+    // supported_versions.
+    const auto retry = [](const bytes_t& client_hello, const bytes_t& extensions) {
+        const view session = view(client_hello).subspan(5 + 4 + 2 + 32 + 1, 32);
+        bytes_t all = hex("002b00020304"); // supported_versions
+        all.insert(all.end(), extensions.begin(), extensions.end());
+        bytes_t hello{2, 0, 0, 0, 3, 3};
+        hello.insert(hello.end(), d::retry_random.begin(), d::retry_random.end());
+        hello.push_back(32);
+        hello.insert(hello.end(), session.begin(), session.end());
+        const auto tail = hex("130300");
+        hello.insert(hello.end(), tail.begin(), tail.end());
+        hello.push_back(static_cast<d::byte>(all.size() >> 8));
+        hello.push_back(static_cast<d::byte>(all.size()));
+        hello.insert(hello.end(), all.begin(), all.end());
+        hello[3] = static_cast<d::byte>(hello.size() - 4);
+        return record(d::handshake_record, hello);
+    };
+    const auto cookie = hex("002c000a0008c0dec0dec0dec0de");
+    {
+        tls::builtin_engine client(client_config());
+        client.set_role(tls::role::client);
+        const auto first = drain(client);
+        feed(client, retry(first, cookie));
+        REQUIRE(!client.failed());
+        const auto second = drain(client);
+        // change_cipher_spec (compatibility mode), then the second ClientHello.
+        REQUIRE(second.size() > 6 + first.size());
+        CHECK(eq(view(second).first(6), hex("140303000101")));
+        const view hello2 = view(second).subspan(6);
+        CHECK(eq(hello2.subspan(5 + 4, 2 + 32 + 1 + 32), view(first).subspan(5 + 4, 2 + 32 + 1 + 32))); // same random, session
+        CHECK(std::ranges::search(hello2, hex("c0dec0dec0dec0de")).size() == 8);
+        CHECK(hello2.size() == first.size() + 4 + 2 + 8);
+        feed(client, retry(first, cookie)); // a second HelloRetryRequest
+        CHECK(client.error() == tls::errc::illegal_parameter);
+    }
+    auto with_share = hex("00330002001d");
+    with_share.insert(with_share.end(), cookie.begin(), cookie.end());
+    for (const auto& extensions : {hex(""), with_share}) {
+        // No cookie: nothing would change; a key share: x25519 was already offered with one.
+        tls::builtin_engine client(client_config());
+        client.set_role(tls::role::client);
+        const auto first = drain(client);
+        feed(client, retry(first, extensions));
+        CHECK(client.error() == tls::errc::illegal_parameter);
+    }
+}
+
+TEST("tls engine: a client refuses a TLS 1.2 ServerHello and a wrong session echo") {
+    // ServerHello: version, a zero random, an empty session ID, the suite, no compression, then
+    // the given extensions.
+    const auto server_hello = [](const bytes_t& extensions) {
+        bytes_t hello{2, 0, 0, 0, 3, 3};
+        hello.resize(hello.size() + 32);
+        const auto tail = hex("00130300");
+        hello.insert(hello.end(), tail.begin(), tail.end());
+        hello.push_back(static_cast<d::byte>(extensions.size() >> 8));
+        hello.push_back(static_cast<d::byte>(extensions.size()));
+        hello.insert(hello.end(), extensions.begin(), extensions.end());
+        hello[3] = static_cast<d::byte>(hello.size() - 4);
+        return hello;
+    };
+    // No supported_versions: a TLS 1.2 server.
+    {
+        tls::builtin_engine client(client_config());
+        client.set_role(tls::role::client);
+        drain(client);
+        feed(client, record(d::handshake_record, server_hello(hex("ff01000100"))));
+        CHECK(client.error() == tls::errc::protocol_version);
+    }
+    // TLS 1.3, but the client's (non-empty) session ID is not echoed.
+    {
+        tls::builtin_engine client(client_config());
+        client.set_role(tls::role::client);
+        drain(client);
+        auto extensions = hex("002b0002030400330024001d0020"); // supported_versions, key_share
+        extensions.resize(extensions.size() + 32, 0x09);
+        feed(client, record(d::handshake_record, server_hello(extensions)));
+        CHECK(client.error() == tls::errc::illegal_parameter);
+    }
 }
 
 int main(int argc, char** argv) { return check::run_all(argc, argv); }
@@ -442,13 +740,16 @@ TEST("tls stream: an immediate completion is not delayed by the handshake deadli
         CHECK(std::chrono::steady_clock::now() - start < 5s);
     }
     {
-        // The built-in engine is server-only: a client handshake is not supported.
+        // A client with no way to authenticate the server fails at once.
         auto [server, client] = socket_pair(ctx);
-        tls::stream<stdnet::ip::tcp::socket> s(std::move(client), config());
+        tls::stream<stdnet::ip::tcp::socket> s(std::move(client), client_config({}, nullptr));
         const auto start = std::chrono::steady_clock::now();
         auto r = test::run(ctx, tls::async_handshake(s, tls::role::client, 30s));
-        CHECK(r.error && *r.error == stdnet::error::not_supported);
+        CHECK(r.error && *r.error == tls::errc::no_trust_policy);
         CHECK(std::chrono::steady_clock::now() - start < 5s);
+        // The role is fixed by the first handshake.
+        auto again = test::run(ctx, tls::async_handshake(s, tls::role::server, 30s));
+        CHECK(again.error && *again.error == stdnet::error::not_supported);
     }
 }
 
@@ -507,8 +808,168 @@ struct incomplete_engine {
     std::string_view alpn() const noexcept;
     tls::role role() const noexcept;
     bool wants_input() const noexcept;
+    bool set_role(tls::role) noexcept;
+    bool trust_pending() const noexcept;
+    void verified(bool) noexcept;
+    std::span<const std::span<const std::byte>> peer_certificates() const noexcept;
     // close_sent() missing
 };
 static_assert(!tls::engine<incomplete_engine>);
-static_assert(tls::engine<tls::server_engine>);
+static_assert(tls::engine<tls::builtin_engine>);
 } // namespace
+
+namespace {
+
+// A client and a server tls::stream over a loopback pair, both driven by `ctx`.
+struct stream_pair {
+    using stream_type = tls::stream<stdnet::ip::tcp::socket>;
+    std::optional<stream_type> server, client;
+    stream_pair(stdnet::io_context& ctx, std::shared_ptr<const tls::engine_config> client_cfg) {
+        auto [s, c] = socket_pair(ctx);
+        server.emplace(std::move(s), config({"http/1.1"}));
+        client.emplace(std::move(c), std::move(client_cfg));
+    }
+};
+
+} // namespace
+
+TEST("tls stream: a client handshake with a pinned certificate, data both ways, close_notify") {
+    stdnet::io_context ctx;
+    using namespace std::chrono_literals;
+    stream_pair p(ctx, client_config({"http/1.1"}));
+    test::running server_hs(tls::async_handshake(*p.server, tls::role::server, 10s));
+    test::running client_hs(tls::async_handshake(*p.client, tls::role::client, 10s));
+    REQUIRE(test::drive_until(ctx, [&] { return server_hs.out.done && client_hs.out.done; }));
+    REQUIRE(server_hs.out.value && client_hs.out.value);
+    CHECK(p.client->alpn() == "http/1.1");
+    CHECK(std::ranges::equal(p.client->peer_certificate(), test_identity().leaf_certificate()));
+
+    std::string request = "GET / HTTP/1.1\r\n\r\n";
+    char buf[64] = {};
+    test::running receive(stdnet::async_receive(*p.server, stdnet::buffer(buf)));
+    auto sent = test::run(ctx, stdnet::async_send(*p.client, stdnet::buffer(std::string_view(request))));
+    CHECK(sent.value && std::get<0>(*sent.value) == request.size());
+    REQUIRE(test::drive_until(ctx, [&] { return receive.out.done; }));
+    REQUIRE(receive.out.value);
+    CHECK(std::string_view(buf, std::get<0>(*receive.out.value)) == request);
+
+    test::running eof(stdnet::async_receive(*p.server, stdnet::buffer(buf)));
+    auto closed = test::run(ctx, tls::async_shutdown(*p.client));
+    CHECK(closed.value.has_value());
+    REQUIRE(test::drive_until(ctx, [&] { return eof.out.done; }));
+    CHECK(eof.out.value && std::get<0>(*eof.out.value) == 0); // close_notify: authenticated end
+}
+
+TEST("tls stream: the trust-verification sender accepts, rejects, or is stopped by the deadline") {
+    using namespace std::chrono_literals;
+    {
+        stdnet::io_context ctx;
+        auto c = client_config({}, nullptr);
+        std::string seen_name;
+        std::size_t seen_chain = 0;
+        c->verify_trust = [&](const tls::trust_request& r) {
+            seen_name = r.server_name;
+            seen_chain = r.certificates.size();
+            // Decided later, on the io_context.
+            return stdnet::async_resume_after(ctx.get_scheduler(), std::chrono::milliseconds(1)) |
+                   stdnet::ex::then([] { return true; });
+        };
+        stream_pair p(ctx, c);
+        test::running server_hs(tls::async_handshake(*p.server, tls::role::server, 10s));
+        test::running client_hs(tls::async_handshake(*p.client, tls::role::client, 10s));
+        REQUIRE(test::drive_until(ctx, [&] { return server_hs.out.done && client_hs.out.done; }));
+        CHECK(client_hs.out.value && server_hs.out.value);
+        CHECK(seen_name == "localhost" && seen_chain == 1);
+    }
+    {
+        stdnet::io_context ctx;
+        auto c = client_config({}, nullptr);
+        c->verify_trust = [](const tls::trust_request&) { return stdnet::ex::just(false); };
+        stream_pair p(ctx, c);
+        test::running server_hs(tls::async_handshake(*p.server, tls::role::server, 10s));
+        test::running client_hs(tls::async_handshake(*p.client, tls::role::client, 10s));
+        REQUIRE(test::drive_until(ctx, [&] { return server_hs.out.done && client_hs.out.done; }));
+        CHECK(client_hs.out.error && *client_hs.out.error == tls::errc::certificate_unknown);
+        CHECK(server_hs.out.error && *server_hs.out.error == tls::errc::certificate_unknown);
+    }
+    {
+        // A verification that only ends when stopped: the client's deadline stops it.
+        stdnet::io_context ctx;
+        auto c = client_config({}, nullptr);
+        c->verify_trust = [&ctx](const tls::trust_request&) {
+            return stdnet::async_resume_after(ctx.get_scheduler(), std::chrono::hours(1)) |
+                   stdnet::ex::then([] { return true; });
+        };
+        stream_pair p(ctx, c);
+        test::running server_hs(tls::async_handshake(*p.server, tls::role::server, 10s));
+        const auto start = std::chrono::steady_clock::now();
+        test::running client_hs(tls::async_handshake(*p.client, tls::role::client, 300ms));
+        REQUIRE(test::drive_until(ctx, [&] { return client_hs.out.done; }));
+        CHECK(client_hs.out.error && *client_hs.out.error == tls::errc::handshake_timeout);
+        CHECK(std::chrono::steady_clock::now() - start < 5s);
+        p.client.reset(); // the server sees the end of the transport
+        REQUIRE(test::drive_until(ctx, [&] { return server_hs.out.done; }));
+        CHECK(server_hs.out.error.has_value());
+    }
+}
+
+TEST("taps: initiate with security connects to a secure listener and authenticates it") {
+    stdnet::io_context ctx;
+    using namespace std::chrono_literals;
+    auto listening = stdnet::security_parameters{}.local_identity(test_identity()).alpn({"h2", "http/1.1"});
+    stdnet::listener l(ctx, stdnet::preconnection(stdnet::local_endpoint().with_address(stdnet::ip::address_v4::loopback()),
+                                                  stdnet::transport_properties::reliable_stream(), listening));
+    const auto port = l.local_port();
+    const auto pin = tls::certificate::from_pem(read_file(fixtures + "/cert.pem"));
+    const auto remote = stdnet::remote_endpoint().with_hostname("localhost").with_port(port);
+
+    {
+        test::running accepted(stdnet::async_accept(l));
+        auto sp = stdnet::security_parameters{}.pinned_server_certificate({pin}).alpn({"http/1.1"});
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(),
+                                                 stdnet::preconnection(remote, stdnet::transport_properties::reliable_stream(), sp)));
+        REQUIRE(r.value);
+        auto& c = std::get<0>(*r.value);
+        CHECK(c.secure() && c.alpn() == "http/1.1");
+        CHECK(std::ranges::equal(c.peer_certificate(), pin.der()));
+        REQUIRE(test::drive_until(ctx, [&] { return accepted.out.done; }));
+        REQUIRE(accepted.out.value);
+        auto& s = std::get<0>(*accepted.out.value);
+        CHECK(s.secure() && s.alpn() == "http/1.1");
+
+        char buf[16] = {};
+        test::running receive(stdnet::async_receive(s, stdnet::buffer(buf)));
+        auto sent = test::run(ctx, stdnet::async_send(c, stdnet::buffer(std::string_view("hello"))));
+        CHECK(sent.value.has_value());
+        REQUIRE(test::drive_until(ctx, [&] { return receive.out.done; }));
+        CHECK(receive.out.value && std::string_view(buf, std::get<0>(*receive.out.value)) == "hello");
+        c.close();
+        test::running eof(stdnet::async_receive(s, stdnet::buffer(buf)));
+        REQUIRE(test::drive_until(ctx, [&] { return eof.out.done; }));
+        CHECK(eof.out.value && std::get<0>(*eof.out.value) == 0);
+    }
+    {
+        // Secure by default: no pin and no trust verification, nothing is sent.
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(), stdnet::preconnection(remote)));
+        CHECK(r.error && *r.error == tls::errc::no_trust_policy);
+    }
+    {
+        // A pin of another key: the server is not trusted.
+        auto other = tls::certificate::from_pem(read_file(fixtures + "/other-cert.pem"));
+        auto sp = stdnet::security_parameters{}.pinned_server_certificate({other}).handshake_timeout(5s);
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(), stdnet::preconnection(remote, {}, sp)));
+        CHECK(r.error && *r.error == tls::errc::unknown_ca);
+    }
+    {
+        // The trust-verification sender, through the TAPS security parameters.
+        int asked = 0;
+        auto sp = stdnet::security_parameters{}.trust_verification([&](const tls::trust_request& req) {
+            ++asked;
+            return stdnet::ex::just(req.server_name == "localhost");
+        });
+        test::running accepted(stdnet::async_accept(l));
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(), stdnet::preconnection(remote, {}, sp)));
+        CHECK(r.value.has_value() && asked == 1);
+        REQUIRE(test::drive_until(ctx, [&] { return accepted.out.done; }));
+    }
+}

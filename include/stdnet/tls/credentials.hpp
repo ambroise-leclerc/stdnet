@@ -293,4 +293,62 @@ private:
     std::shared_ptr<const detail::identity> identity_;
 };
 
+// [net.tls.certificate] -- one X.509 certificate (DER), for instance a server certificate a client
+// pins (security_parameters::pinned_server_certificate). The loader checks the DER structure only.
+// An immutable, cheap-to-copy value.
+class certificate {
+public:
+    // From PEM text holding exactly one CERTIFICATE block.
+    static certificate from_pem(std::string_view pem, std::error_code& ec) {
+        ec = make_error_code(errc::invalid_credentials);
+        if (pem.size() > detail::max_credential_bytes) return {};
+        std::vector<detail::byte> der, extra;
+        bool found = false;
+        if (!detail::pem_block(pem, "CERTIFICATE", der, found) || !found) return {};
+        if (!detail::pem_block(pem, "CERTIFICATE", extra, found) || found) return {}; // more than one
+        return make(std::move(der), ec);
+    }
+    static certificate from_pem(std::string_view pem) {
+        std::error_code ec;
+        auto c = from_pem(pem, ec);
+        if (ec) throw std::system_error(ec, "tls::certificate::from_pem");
+        return c;
+    }
+    static certificate from_der(std::span<const std::byte> der, std::error_code& ec) {
+        const auto* p = reinterpret_cast<const detail::byte*>(der.data());
+        return make(std::vector<detail::byte>(p, p + der.size()), ec);
+    }
+    static certificate from_der(std::span<const std::byte> der) {
+        std::error_code ec;
+        auto c = from_der(der, ec);
+        if (ec) throw std::system_error(ec, "tls::certificate::from_der");
+        return c;
+    }
+
+    certificate() = default; // empty
+    explicit operator bool() const noexcept { return der_ != nullptr; }
+
+    // The certificate (DER), and its SubjectPublicKeyInfo inside it; empty for an empty object.
+    std::span<const std::byte> der() const noexcept {
+        if (!der_) return {};
+        return std::as_bytes(std::span(*der_));
+    }
+    std::span<const std::byte> public_key_info() const noexcept {
+        if (!der_) return {};
+        return std::as_bytes(detail::certificate_public_key(*der_));
+    }
+
+private:
+    static certificate make(std::vector<detail::byte> der, std::error_code& ec) {
+        ec = make_error_code(errc::invalid_credentials);
+        if (der.empty() || der.size() > 0xffff || detail::certificate_public_key(der).empty()) return {};
+        certificate c;
+        c.der_ = std::make_shared<const std::vector<detail::byte>>(std::move(der));
+        ec.clear();
+        return c;
+    }
+
+    std::shared_ptr<const std::vector<detail::byte>> der_;
+};
+
 } // namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls

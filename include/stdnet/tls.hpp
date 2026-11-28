@@ -11,6 +11,7 @@
 #include "version.hpp"
 
 #include "tls/errc.hpp"
+#include "tls/trust.hpp"
 
 #if defined(STDNET_LIB_TLS)
 #include "tls/credentials.hpp"
@@ -40,6 +41,16 @@ public:
     static credentials from_der(Args&&...) = delete;
     template <class... Args>
     static credentials from_pem_files(Args&&...) = delete;
+};
+
+class certificate {
+public:
+    certificate() = default;
+    explicit operator bool() const noexcept { return false; }
+    template <class... Args>
+    static certificate from_pem(Args&&...) = delete;
+    template <class... Args>
+    static certificate from_der(Args&&...) = delete;
 };
 
 namespace detail {

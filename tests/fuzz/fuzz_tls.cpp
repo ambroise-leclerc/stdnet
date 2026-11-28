@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-// libFuzzer target of the TLS parsers and of the server engine (#33): the ClientHello parser,
-// record headers and protection, and the whole engine fed with arbitrary bytes, in arbitrary
-// fragments. Nothing may read out of bounds, leak, or crash.
+// libFuzzer target of the TLS parsers and of the engine (#33): the ClientHello parser, record
+// headers and protection, ECDSA verification, and the whole engine, as a server and as a client,
+// fed with arbitrary bytes in arbitrary fragments. Nothing may read out of bounds, leak, or crash.
 //
 //   clang++ -fsanitize=fuzzer,address,undefined ...; ./fuzz_tls corpus/ -max_total_time=60
 #include <network>
@@ -33,6 +33,18 @@ std::shared_ptr<const tls::engine_config> make_config() {
     };
     return c;
 }
+// A client that pins the fixture certificate and also asks a trust verification.
+std::shared_ptr<const tls::engine_config> make_client_config() {
+    std::ifstream f(STDNET_FUZZ_FIXTURES "/cert.pem", std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    auto c = std::make_shared<tls::engine_config>(*make_config());
+    c->identity = {};
+    c->server_name = "localhost";
+    c->pinned_certificates = {tls::certificate::from_pem(ss.str())};
+    c->verify_trust = [](const tls::trust_request&) { return stdnet::ex::just(true); };
+    return c;
+}
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
@@ -56,19 +68,30 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     std::error_code ec;
     (void)d::make_identity(chain, input, false, ec);
 
-    // The engine, fed in fragments whose sizes come from the first byte.
-    auto engine = std::make_unique<tls::server_engine>(config);
-    const std::size_t step = size ? 1 + data[0] % 64 : 1;
-    for (std::size_t at = 0; at < size && !engine->failed();) {
-        auto room = engine->receive_buffer();
-        if (room.empty()) break;
-        const auto n = std::min({room.size(), step, size - at});
-        std::memcpy(room.data(), data + at, n);
-        engine->received(n);
-        at += n;
-        while (!engine->send_buffer().empty()) engine->sent(engine->send_buffer().size());
-        if (auto r = engine->read_buffer(); !r.empty()) engine->consume(r.size());
+    std::array<std::uint8_t, 64> key{};
+    std::copy_n(data, std::min(size, key.size()), key.begin());
+    (void)d::verify_signature(key, d::hash(input), input);
+
+    // The engine in both roles, fed in fragments whose sizes come from the first byte; a pending
+    // trust decision is taken from the input.
+    static const auto client = make_client_config();
+    for (const auto role : {tls::role::server, tls::role::client}) {
+        auto engine = std::make_unique<tls::builtin_engine>(role == tls::role::server ? config : client);
+        engine->set_role(role);
+        const std::size_t step = size ? 1 + data[0] % 64 : 1;
+        for (std::size_t at = 0; at < size && !engine->failed();) {
+            while (!engine->send_buffer().empty()) engine->sent(engine->send_buffer().size());
+            if (engine->trust_pending()) engine->verified(data[at] & 1);
+            auto room = engine->receive_buffer();
+            if (room.empty()) break;
+            const auto n = std::min({room.size(), step, size - at});
+            std::memcpy(room.data(), data + at, n);
+            engine->received(n);
+            at += n;
+            if (auto r = engine->read_buffer(); !r.empty()) engine->consume(r.size());
+        }
+        engine->received_eof();
+        (void)engine->peer_certificates();
     }
-    engine->received_eof();
     return 0;
 }

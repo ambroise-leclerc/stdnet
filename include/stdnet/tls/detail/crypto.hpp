@@ -364,4 +364,93 @@ inline der_signature sign(std::span<const byte, 32> key, const digest& message_h
     }
 }
 
+// ---- ECDSA P-256 verification (FIPS 186-5 §6.4.2)
+//
+// Every input is public (the peer's key, the transcript hash, the signature): this code is not
+// constant time and does not need to be.
+
+namespace p256_verify_detail {
+
+using F = p256_field;
+
+inline bool equal(const integer& a, const integer& b) noexcept { return a == b; }
+
+inline p256_point twice(const p256_point& p) noexcept {
+    if (!nonzero(p.z)) return p;
+    const auto y2 = F::square(p.y), z2 = F::square(p.z);
+    const auto xy2 = F::multiply(p.x, y2);
+    auto s = F::add(xy2, xy2);
+    s = F::add(s, s);
+    const auto slope = F::multiply(F::sub(p.x, z2), F::add(p.x, z2));
+    const auto m = F::add(F::add(slope, slope), slope); // a = -3
+    const auto x = F::sub(F::square(m), F::add(s, s));
+    auto y4 = F::square(y2);
+    for (unsigned i = 0; i != 3; ++i) y4 = F::add(y4, y4);
+    const auto yz = F::multiply(p.y, p.z);
+    return {x, F::sub(F::multiply(m, F::sub(s, x)), y4), F::add(yz, yz)};
+}
+
+inline p256_point add(const p256_point& p, const p256_point& q) noexcept {
+    if (!nonzero(p.z)) return q;
+    if (!nonzero(q.z)) return p;
+    const auto pz2 = F::square(p.z), qz2 = F::square(q.z);
+    const auto u1 = F::multiply(p.x, qz2), u2 = F::multiply(q.x, pz2);
+    const auto s1 = F::multiply(p.y, F::multiply(qz2, q.z)), s2 = F::multiply(q.y, F::multiply(pz2, p.z));
+    if (equal(u1, u2)) return equal(s1, s2) ? twice(p) : p256_point{};
+    const auto h = F::sub(u2, u1), r = F::sub(s2, s1);
+    const auto h2 = F::square(h), h3 = F::multiply(h2, h);
+    const auto v = F::multiply(u1, h2);
+    const auto x = F::sub(F::sub(F::square(r), h3), F::add(v, v));
+    return {x, F::sub(F::multiply(r, F::sub(v, x)), F::multiply(s1, h3)), F::multiply(F::multiply(p.z, q.z), h)};
+}
+
+inline constexpr integer curve_b{0x27d2604b, 0x3bce3c3e, 0xcc53b0f6, 0x651d06b0,
+                                 0x769886bc, 0xb3ebbd55, 0xaa3a93e7, 0x5ac635d8};
+inline constexpr integer base_x{0xd898c296, 0xf4a13945, 0x2deb33a0, 0x77037d81,
+                                0x63a440f2, 0xf8bce6e5, 0xe12c4247, 0x6b17d1f2};
+inline constexpr integer base_y{0x37bf51f5, 0xcbb64068, 0x6b315ece, 0x2bce3357,
+                                0x7c0f9e16, 0x8ee7eb4a, 0xfe1a7f9b, 0x4fe342e2};
+inline constexpr integer field_modulus{0xffffffff, 0xffffffff, 0xffffffff, 0, 0, 0, 1, 0xffffffff};
+
+} // namespace p256_verify_detail
+
+// Verifies the ECDSA P-256 signature (r, s) of a SHA-256 digest with the uncompressed public key
+// x || y (64 bytes). Refuses points off the curve and r or s outside [1, n - 1]. The DER form is
+// parsed by verify_signature (wire.hpp).
+inline bool verify(std::span<const byte, 64> public_key, const digest& message_hash, const integer& r,
+                   const integer& s) noexcept {
+    namespace v = p256_verify_detail;
+    using F = p256_field;
+    using N = p256_order;
+    if (!N::valid_scalar(r) || !N::valid_scalar(s)) return false;
+
+    const auto qx = decode(public_key.first<32>()), qy = decode(public_key.last<32>());
+    integer ignored;
+    if (!F::subtract(ignored, qx, v::field_modulus) || !F::subtract(ignored, qy, v::field_modulus)) return false;
+    const p256_point q{F::enter(qx), F::enter(qy), F::enter({1})};
+    // y^2 = x^3 - 3x + b
+    const auto x3 = F::multiply(F::square(q.x), q.x);
+    const auto three_x = F::add(F::add(q.x, q.x), q.x);
+    if (!v::equal(F::square(q.y), F::add(F::sub(x3, three_x), F::enter(v::curve_b)))) return false;
+
+    const auto e = N::enter(N::reduce(decode(message_hash)));
+    const auto w = N::invert(N::enter(s));
+    const auto u1 = N::leave(N::multiply(e, w)), u2 = N::leave(N::multiply(N::enter(r), w));
+
+    const p256_point g{F::enter(v::base_x), F::enter(v::base_y), F::enter({1})};
+    const auto gq = v::add(g, q);
+    p256_point acc;
+    for (unsigned i = 256; i-- != 0;) {
+        acc = v::twice(acc);
+        const auto b1 = bit(u1, i), b2 = bit(u2, i);
+        if (b1 && b2) acc = v::add(acc, gq);
+        else if (b1) acc = v::add(acc, g);
+        else if (b2) acc = v::add(acc, q);
+    }
+    if (!nonzero(acc.z)) return false;
+    const auto inverse = F::invert(acc.z);
+    const auto x = F::leave(F::multiply(acc.x, F::square(inverse)));
+    return v::equal(N::reduce(x), r);
+}
+
 } // namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls::detail

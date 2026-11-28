@@ -116,19 +116,22 @@ export namespace stdnet::tls {
 using stdnet::tls::async_handshake;
 using stdnet::tls::async_shutdown;
 using stdnet::tls::available;
+using stdnet::tls::certificate;
 using stdnet::tls::credentials;
 using stdnet::tls::errc;
 using stdnet::tls::make_error_code;
 using stdnet::tls::role;
 using stdnet::tls::stream;
 using stdnet::tls::tls_category;
+using stdnet::tls::trust_request;
+using stdnet::tls::trust_verifier;
 #if defined(STDNET_LIB_TLS)
 using stdnet::tls::async_receive;
 using stdnet::tls::async_send;
+using stdnet::tls::builtin_engine;
 using stdnet::tls::engine;
 using stdnet::tls::engine_config;
 using stdnet::tls::random_source;
-using stdnet::tls::server_engine;
 using stdnet::tls::system_random;
 #endif
 } // namespace stdnet::tls
