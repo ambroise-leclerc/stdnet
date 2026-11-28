@@ -10,7 +10,8 @@ C++ networking library could use that model. Its public API has four main featur
   `initiate`, `listen`, `connection`);
 * **no data lost in the error channel** — byte counts are values, end of stream is
   `set_value(0)`, and `| as_expected` turns `error_code`s into `std::expected` values;
-* **secure by default** — the TAPS layer requires an explicit opt-out for cleartext.
+* **secure by default** — the TAPS layer requires an explicit opt-out for cleartext, and
+  `security_parameters{}` gives TLS 1.3 with the built-in engine ([docs/TLS.md](docs/TLS.md)).
 
 The specification is in [docs/SPEC.md](docs/SPEC.md); the survey of the papers it is based on
 is in [docs/RESEARCH.md](docs/RESEARCH.md); measurements against raw sockets and Asio are in
@@ -91,8 +92,19 @@ net::connection conn = co_await net::initiate(sch, std::move(pc));
 co_await net::async_send(conn, net::buffer(request));
 ```
 
+A TLS server states the identity it presents; the listener performs the handshakes:
+
+```cpp
+auto id = net::tls::credentials::from_pem(chain_pem, key_pem);
+net::listener l = net::listen(ctx, net::preconnection(net::local_endpoint().with_port(8443),
+    net::transport_properties::reliable_stream(),
+    net::security_parameters{}.local_identity(id).alpn({"http/1.1"})));
+net::connection c = co_await net::async_accept(l);              // TLS 1.3 handshake done
+```
+
 Complete programs: [examples/http_hello.cpp](examples/http_hello.cpp) (HTTP/1.1 server, one
-coroutine per connection), [examples/taps_get.cpp](examples/taps_get.cpp) (HTTP client over
+coroutine per connection), [examples/https_hello.cpp](examples/https_hello.cpp) (the same over
+TLS, with the TAPS layer and with `tls::stream`), [examples/taps_get.cpp](examples/taps_get.cpp) (HTTP client over
 the TAPS API), [examples/echo_senders.cpp](examples/echo_senders.cpp) (sender algorithms only).
 
 ## Building
@@ -123,13 +135,14 @@ module include:
 | `STDNET_REACTOR_INTERVAL` | `256` | Completions run before the reactor is polled again ([PERF](docs/PERF.md)) |
 | `STDNET_ENABLE_STATS` | `OFF` | Reactor counters in `io_context::stats()` (benchmarks) |
 | `STDNET_USE_STDEXEC` | `OFF` | Use stdexec even when the standard library has senders |
+| `STDNET_TLS_ENGINE` | `builtin` | `builtin`: TLS 1.3 server engine ([TLS](docs/TLS.md)); `none`: no TLS (`security_parameters{}` reports `not_supported`) |
 
 ```sh
 cmake -S . -B build -DSTDNET_BACKEND=poll -DSTDNET_INLINE_DEPTH=8
 ```
 
 The settings name the namespace that holds every stdnet entity (`stdnet::inline
-cfg_epoll_i0_r256_s0_x1`, never named by user code), so two translation units built with
+cfg_epoll_i0_r256_s0_x1_t1`, never named by user code), so two translation units built with
 different settings cannot exchange stdnet types: the program fails to link instead of silently
 violating the ODR (MSVC also reports `LNK2038` through `#pragma detect_mismatch`). Without CMake
 the header is absent and the defaults apply. Defining the former macros (`-DSTDNET_INLINE_DEPTH=8`,
@@ -139,7 +152,8 @@ it is not the documented mechanism and has no effect on an imported module.
 ### Feature detection
 
 `<stdnet/version.hpp>` is the analogue of `<version>`: macros only, with SD-6 date values
-(`STDNET_LIB_SOCKETS`, `STDNET_LIB_TAPS`, `STDNET_LIB_AS_EXPECTED`, `STDNET_LIB_TASK`), absent
+(`STDNET_LIB_SOCKETS`, `STDNET_LIB_TAPS`, `STDNET_LIB_AS_EXPECTED`, `STDNET_LIB_TASK`,
+`STDNET_LIB_TLS`), absent
 when the feature is. The same values are `inline constexpr long stdnet::lib_sockets`, ... (0 when
 absent), which also work after `import stdnet;`. A feature that is absent keeps its declaration
 where possible and fails to compile when used, so the interface does not change between
@@ -163,8 +177,9 @@ stdexec, included in the global module fragment, exposes TU-local entities.
 
 Version 0.2. Tested on Linux with GCC 13 and Clang 18, with the epoll and poll backends, under
 AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer. The macOS (poll) and Windows
-(WSAPoll) code paths are written and in the CI matrix but not yet verified. TLS, QUIC and the
-other extensions listed in SPEC §10 are not implemented.
+(WSAPoll) code paths are written and in the CI matrix but not yet verified. TLS 1.3 is available
+as a server (not audited, see [docs/TLS.md](docs/TLS.md)); the TLS client, QUIC and the other
+extensions listed in SPEC §10 are not implemented.
 
 ## Development and releases
 

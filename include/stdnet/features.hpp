@@ -41,4 +41,10 @@ inline constexpr long lib_task = STDNET_LIB_TASK;
 inline constexpr long lib_task = 0;
 #endif
 
+#if defined(STDNET_LIB_TLS)
+inline constexpr long lib_tls = STDNET_LIB_TLS;
+#else
+inline constexpr long lib_tls = 0;
+#endif
+
 } // namespace stdnet::inline STDNET_CONFIG_NAMESPACE

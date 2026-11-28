@@ -67,6 +67,20 @@ jobs:
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure
 
+  tls:
+    # TLS (#33): constant-time regression under Valgrind, and the libFuzzer target for 60 seconds.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get install -y valgrind ninja-build
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++-18 -DSTDNET_BUILD_FUZZ=ON -DSTDNET_BUILD_EXAMPLES=OFF
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure -R tls
+      - name: Fuzz the TLS parsers and engine
+        run: |
+          mkdir -p corpus && cp tests/fuzz/corpus/* corpus/
+          build/tests/stdnet_fuzz_tls corpus -max_total_time=60
+
   bench-smoke:
     # Functional check of the benchmark suite; CI runners are too noisy for absolute numbers.
     runs-on: ubuntu-24.04

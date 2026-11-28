@@ -8,8 +8,9 @@
 //
 // Implementation status (see docs/SPEC.md): selection covers TCP and UDP; security is
 // "secure by default" (P1860), so a preconnection must either carry security parameters the
-// implementation supports or explicitly opt out with security_parameters::disabled(). TLS is not
-// implemented yet: initiate()/listen() report error::not_supported unless security is disabled.
+// implementation supports or explicitly opt out with security_parameters::disabled(). TLS 1.3
+// (#33) is available for listen() with a local identity; initiate() with security (a TLS client)
+// is not implemented yet and reports error::not_supported, as do secure datagram transports.
 #pragma once
 
 #include "config.hpp"
@@ -20,7 +21,12 @@
 #include "scheduler.hpp"
 #include "senders.hpp"
 #include "socket.hpp"
+#include "tls.hpp"
 
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <variant>
@@ -53,7 +59,8 @@ struct transport_properties {
     }
 };
 
-// [net.taps.security]
+// [net.taps.security] -- RFC 9622 §6.3. The members take their names from the TAPS security
+// parameters, which P3482 builds on.
 class security_parameters {
 public:
     // Default: a secure transport is required (P1860 "C++ networking must be secure by default").
@@ -66,17 +73,40 @@ public:
         return s;
     }
 
+    // RFC 9622 §6.3 "Local identity and private keys": the certificate chain and key a server
+    // presents. Required by listen() with security.
+    security_parameters& local_identity(tls::credentials c) {
+        identity_ = std::move(c);
+        return *this;
+    }
+    // RFC 9622 §6.3 "Application-Layer Protocol Negotiation": identifiers in preference order.
     security_parameters& alpn(std::vector<std::string> protocols) {
         alpn_ = std::move(protocols);
         return *this;
     }
+    // stdnet extension (listener policy): time allowed from accept to the client's Finished, and
+    // number of handshakes a listener runs at once (more TCP connections wait in the backlog).
+    security_parameters& handshake_timeout(std::chrono::milliseconds t) noexcept {
+        handshake_timeout_ = t;
+        return *this;
+    }
+    security_parameters& max_concurrent_handshakes(std::size_t n) noexcept {
+        max_handshakes_ = n == 0 ? 1 : n;
+        return *this;
+    }
 
     bool is_disabled() const noexcept { return disabled_; }
+    const tls::credentials& local_identity() const noexcept { return identity_; }
     const std::vector<std::string>& alpn() const noexcept { return alpn_; }
+    std::chrono::milliseconds handshake_timeout() const noexcept { return handshake_timeout_; }
+    std::size_t max_concurrent_handshakes() const noexcept { return max_handshakes_; }
 
 private:
     bool disabled_ = false;
+    tls::credentials identity_;
     std::vector<std::string> alpn_;
+    std::chrono::milliseconds handshake_timeout_{10000};
+    std::size_t max_handshakes_ = 16;
 };
 
 // [net.taps.endpoint] -- endpoint specifiers; any subset of the fields may be set.
@@ -138,10 +168,12 @@ public:
 
     // Candidate selection (RFC 9623 §4). Returns the selected protocol or an error:
     // error::no_candidate when the properties are contradictory for the supported stacks,
-    // error::not_supported when they require an unimplemented feature (e.g. security).
+    // error::not_supported when they require an unimplemented feature (security without a TLS
+    // engine, or over a datagram transport). With security, TCP means TLS over TCP.
     std::optional<transport_protocol> select(std::error_code& ec) const noexcept {
-        if (!security_.is_disabled()) {
-            ec = make_error_code(error::not_supported); // TLS/QUIC not implemented yet
+        const bool secure = !security_.is_disabled();
+        if (secure && !tls::available) {
+            ec = make_error_code(error::not_supported); // profile without a TLS engine
             return std::nullopt;
         }
         auto ok = [](preference p, bool has) {
@@ -170,8 +202,14 @@ public:
                 best_score = sc;
             }
         }
-        if (!best) ec = make_error_code(error::no_candidate);
-        else ec.clear();
+        if (!best) {
+            ec = make_error_code(error::no_candidate);
+        } else if (secure && *best != transport_protocol::tcp) {
+            ec = make_error_code(error::not_supported); // DTLS / QUIC not implemented
+            best.reset();
+        } else {
+            ec.clear();
+        }
         return best;
     }
 
@@ -182,89 +220,190 @@ private:
     security_parameters security_;
 };
 
+#if defined(STDNET_LIB_TLS)
+using tls_connection_stream = tls::stream<ip::tcp::socket>;
+#endif
+
 // [net.taps.connection] -- an established connection, whatever the selected protocol.
 // For TCP, messages are bytes of a stream; for UDP, each send is one datagram and each
-// receive returns one datagram.
+// receive returns one datagram. A secure connection is TLS over TCP; its handshake is complete.
 class connection {
+    // The socket at the bottom of the stack (the TCP socket below TLS).
+    template <class S>
+    static auto& lowest(S& s) noexcept {
+        if constexpr (requires { s.next_layer(); }) return s.next_layer();
+        else return s;
+    }
+
 public:
-    explicit connection(ip::tcp::socket s) : sock_(std::move(s)) {}
-    explicit connection(ip::udp::socket s) : sock_(std::move(s)) {}
+    explicit connection(ip::tcp::socket s) noexcept : sock_(std::move(s)) {}
+    explicit connection(ip::udp::socket s) noexcept : sock_(std::move(s)) {}
+#if defined(STDNET_LIB_TLS)
+    explicit connection(tls_connection_stream s) noexcept : sock_(std::move(s)) {}
+#endif
     connection(connection&&) noexcept = default;
     connection& operator=(connection&&) noexcept = default;
 
     transport_protocol protocol() const noexcept {
-        return sock_.index() == 0 ? transport_protocol::tcp : transport_protocol::udp;
+        return sock_.index() == 1 ? transport_protocol::udp : transport_protocol::tcp;
     }
     io_context& context() const noexcept {
         return std::visit([](auto& s) -> io_context& { return s.context(); }, sock_);
     }
     detail::native_handle_type native_handle() const noexcept {
-        return std::visit([](auto& s) { return s.native_handle(); }, sock_);
+        return std::visit([](auto& s) { return lowest(s).native_handle(); }, sock_);
     }
     bool is_open() const noexcept {
-        return std::visit([](auto& s) { return s.is_open(); }, sock_);
+        return std::visit([](auto& s) { return lowest(s).is_open(); }, sock_);
+    }
+
+    // Security queries (#33). A cleartext connection reports false / empty values.
+    bool secure() const noexcept { return sock_.index() == 2; }
+    // Negotiated application protocol (ALPN), empty if none.
+    std::string_view alpn() const noexcept {
+#if defined(STDNET_LIB_TLS)
+        if (auto* t = std::get_if<2>(&sock_)) return t->alpn();
+#endif
+        return {};
+    }
+    // DER certificate presented by the peer, empty if none (servers do not request one).
+    std::span<const std::byte> peer_certificate() const noexcept {
+#if defined(STDNET_LIB_TLS)
+        if (auto* t = std::get_if<2>(&sock_)) return t->peer_certificate();
+#endif
+        return {};
     }
 
     ip::address remote_address() const {
-        return std::visit([](auto& s) { return s.remote_endpoint().address(); }, sock_);
+        return std::visit([](auto& s) { return lowest(s).remote_endpoint().address(); }, sock_);
     }
     ip::port_type remote_port() const {
-        return std::visit([](auto& s) { return s.remote_endpoint().port(); }, sock_);
+        return std::visit([](auto& s) { return lowest(s).remote_endpoint().port(); }, sock_);
     }
     ip::address local_address() const {
-        return std::visit([](auto& s) { return s.local_endpoint().address(); }, sock_);
+        return std::visit([](auto& s) { return lowest(s).local_endpoint().address(); }, sock_);
     }
     ip::port_type local_port() const {
-        return std::visit([](auto& s) { return s.local_endpoint().port(); }, sock_);
+        return std::visit([](auto& s) { return lowest(s).local_endpoint().port(); }, sock_);
     }
 
-    // Graceful close: no more data will be sent; pending operations are aborted.
+    // Graceful close: no more data will be sent; pending operations are aborted. On a secure
+    // connection, close_notify is sent first (best effort, without blocking).
     void close() noexcept {
         std::visit(
             [](auto& s) {
+#if defined(STDNET_LIB_TLS)
+                if constexpr (std::is_same_v<std::decay_t<decltype(s)>, tls_connection_stream>)
+                    if (s.next_layer().is_open()) s.try_shutdown();
+#endif
+                auto& sock = lowest(s);
                 std::error_code ec;
-                if (s.is_open()) {
-                    if constexpr (std::is_same_v<std::decay_t<decltype(s)>, ip::tcp::socket>)
-                        s.shutdown(socket_base::shutdown_send, ec);
-                    s.close(ec);
+                if (sock.is_open()) {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(sock)>, ip::tcp::socket>)
+                        sock.shutdown(socket_base::shutdown_send, ec);
+                    sock.close(ec);
                 }
             },
             sock_);
     }
 
-    // Abortive close (TCP RST).
+    // Abortive close (TCP RST); no close_notify.
     void abort() noexcept {
         std::visit(
             [](auto& s) {
-                if (!s.is_open()) return;
+                auto& sock = lowest(s);
+                if (!sock.is_open()) return;
                 ::linger l{};
                 l.l_onoff = 1;
                 l.l_linger = 0;
-                ::setsockopt(s.native_handle(), SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&l), sizeof l);
+                ::setsockopt(sock.native_handle(), SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&l), sizeof l);
                 std::error_code ec;
-                s.close(ec);
+                sock.close(ec);
             },
             sock_);
     }
 
-    // Access to the underlying socket, for options not covered by the property model.
-    ip::tcp::socket* tcp_socket() noexcept { return std::get_if<ip::tcp::socket>(&sock_); }
+    // Access to the underlying socket, for options not covered by the property model. For a
+    // secure connection, tcp_socket() is the socket below TLS: set options, never transfer data.
+    ip::tcp::socket* tcp_socket() noexcept {
+#if defined(STDNET_LIB_TLS)
+        if (auto* t = std::get_if<2>(&sock_)) return &t->next_layer();
+#endif
+        return std::get_if<ip::tcp::socket>(&sock_);
+    }
     ip::udp::socket* udp_socket() noexcept { return std::get_if<ip::udp::socket>(&sock_); }
+#if defined(STDNET_LIB_TLS)
+    tls_connection_stream* tls_stream() noexcept { return std::get_if<2>(&sock_); }
+#endif
 
 private:
+#if defined(STDNET_LIB_TLS)
+    std::variant<ip::tcp::socket, ip::udp::socket, tls_connection_stream> sock_;
+#else
     std::variant<ip::tcp::socket, ip::udp::socket> sock_;
+#endif
 };
 
-// Sends one message: the whole buffer sequence (TCP) or one datagram (UDP). set_value(n).
+namespace detail {
+
+// async_send / async_receive on a connection: the plain socket operation, or the TLS one for a
+// secure connection, chosen when the sender is connected.
+template <bool Send, class Seq>
+struct connection_io_sender {
+    using sender_concept = ex::sender_t;
+    using completion_signatures = io_completions<std::size_t>;
+    connection* c;
+    Seq bufs;
+
+    template <class Rcvr>
+    struct op {
+        using plain_op = std::conditional_t<Send, write_op<connection, Seq, Rcvr>, receive_op<connection, Seq, Rcvr>>;
+        std::optional<plain_op> plain;
+#if defined(STDNET_LIB_TLS)
+        using secure_op = tls::detail::tls_op<Send ? tls::detail::op_kind::send : tls::detail::op_kind::receive,
+                                              ip::tcp::socket, tls::server_engine, Seq, Rcvr>;
+        std::optional<secure_op> secure;
+#endif
+        op(connection& c, const Seq& b, Rcvr r) {
+#if defined(STDNET_LIB_TLS)
+            if (auto* t = c.tls_stream()) {
+                secure.emplace(*t, b, std::chrono::steady_clock::duration{}, std::move(r));
+                return;
+            }
+#endif
+            plain.emplace(c, b, std::move(r));
+        }
+        op(op&&) = delete;
+
+        void start() & noexcept {
+#if defined(STDNET_LIB_TLS)
+            if (secure) return secure->start();
+#endif
+            plain->start();
+        }
+    };
+
+    template <class Rcvr>
+    op<Rcvr> connect(Rcvr r) const {
+        return op<Rcvr>(*c, bufs, std::move(r));
+    }
+    io_env get_env() const noexcept { return {&c->context()}; }
+};
+
+} // namespace detail
+
+// Sends one message: the whole buffer sequence (TCP, TLS) or one datagram (UDP). set_value(n).
 template <const_buffer_sequence Seq>
 auto async_send(connection& c, const Seq& bufs) {
-    return detail::buffers_sender<detail::write_op, connection, Seq>{&c, bufs};
+    return detail::connection_io_sender<true, Seq>{&c, bufs};
 }
 
-// Receives available bytes (TCP, 0 at end of stream) or one datagram (UDP). set_value(n).
+// Receives available bytes (TCP, TLS; 0 at end of stream) or one datagram (UDP). set_value(n).
+// On a secure connection, 0 means close_notify was received (an authenticated end of stream);
+// the end of the transport without it is tls::errc::truncated_stream.
 template <mutable_buffer_sequence Seq>
 auto async_receive(connection& c, const Seq& bufs) {
-    return detail::buffers_sender<detail::receive_op, connection, Seq>{&c, bufs};
+    return detail::connection_io_sender<false, Seq>{&c, bufs};
 }
 
 namespace detail {
@@ -417,6 +556,7 @@ struct initiate_op : op_base {
     void start() & noexcept {
         auto proto = pc.select(ec);
         if (!ec && !pc.remote()) ec = std::make_error_code(std::errc::destination_address_required);
+        if (!ec && !pc.security().is_disabled()) ec = make_error_code(error::not_supported); // TLS client: #33 phase 2
         if (ec) {
             ctx->post(this); // complete on the context, not inline
             return;
@@ -450,23 +590,287 @@ inline detail::initiate_sender initiate(io_context::scheduler_type sch, preconne
 }
 
 // [net.taps.listener] -- passive open (TAPS "Listen"). Only stream transports are supported.
+namespace detail {
+
+// An async_accept on a secure listener, waiting for a connection whose handshake is complete.
+struct accept_waiter : op_base {
+    accept_waiter* next_waiter = nullptr;
+    bool queued = false;
+    std::optional<connection> result;
+    std::error_code ec;
+    bool stopped = false;
+};
+
+struct listener_state {
+    explicit listener_state(io_context& ctx) : acc(ctx) {}
+    ip::tcp::acceptor acc;
+    bool secure = false;
+
+#if defined(STDNET_LIB_TLS)
+    // ---- secure listener: the handshakes run here, several at once, and async_accept delivers
+    // the connections whose handshake completed (TAPS ConnectionReceived).
+    struct slot;
+    struct internal_env {
+        const listener_state* st;
+        ex::inplace_stop_token query(ex::get_stop_token_t) const noexcept { return st->stop.get_token(); }
+    };
+    struct handshake_rcvr {
+        using receiver_concept = ex::receiver_t;
+        listener_state* st;
+        slot* sl;
+        void set_value() && noexcept { st->on_handshake(sl, {}); }
+        void set_error(std::error_code ec) && noexcept { st->on_handshake(sl, ec ? ec : make_error_code(tls::errc::internal_error)); }
+        void set_stopped() && noexcept { st->on_handshake(sl, std::make_error_code(std::errc::operation_canceled)); }
+        internal_env get_env() const noexcept { return {st}; }
+    };
+    using handshake_op = tls::detail::tls_op<tls::detail::op_kind::handshake, ip::tcp::socket, tls::server_engine,
+                                             tls::detail::no_buffers, handshake_rcvr>;
+    struct slot {
+        enum class phase { free, handshaking, ready } state = phase::free;
+        std::optional<tls_connection_stream> stream;
+        std::optional<handshake_op> op;
+    };
+    struct accept_rcvr {
+        using receiver_concept = ex::receiver_t;
+        listener_state* st;
+        void set_value(ip::tcp::socket s) && noexcept { st->on_accept(std::move(s), {}); }
+        void set_error(std::error_code ec) && noexcept { st->on_accept(ip::tcp::socket(st->acc.context()), ec); }
+        void set_stopped() && noexcept {
+            st->on_accept(ip::tcp::socket(st->acc.context()), std::make_error_code(std::errc::operation_canceled));
+        }
+        internal_env get_env() const noexcept { return {st}; }
+    };
+    struct restart_node : op_base {
+        listener_state* st;
+        static void run(op_base* b) noexcept { static_cast<restart_node*>(b)->st->start_accept(); }
+    };
+    using accept_state = decltype(ex::connect(async_accept(std::declval<ip::tcp::acceptor&>()), std::declval<accept_rcvr>()));
+
+    std::shared_ptr<const tls::engine_config> config;
+    std::chrono::milliseconds timeout{};
+    std::mutex mutex;
+    std::vector<std::unique_ptr<slot>> slots;
+    accept_waiter* head = nullptr;
+    accept_waiter* tail = nullptr;
+    bool accepting = false;
+    bool closed = false;
+    std::size_t in_flight = 0;          // internal operations not completed yet
+    std::shared_ptr<listener_state> self; // keeps the state alive while in_flight != 0
+    ex::inplace_stop_source stop;
+    std::optional<accept_state> accepting_op;
+    restart_node restart;
+
+    void init_secure(const security_parameters& sp, std::shared_ptr<listener_state> me) {
+        secure = true;
+        auto c = std::make_shared<tls::engine_config>();
+        c->identity = sp.local_identity();
+        c->alpn = sp.alpn();
+        config = std::move(c);
+        timeout = sp.handshake_timeout();
+        slots.resize(sp.max_concurrent_handshakes());
+        for (auto& sl : slots) sl = std::make_unique<slot>();
+        restart.st = this;
+        restart.complete_fn_ = &restart_node::run;
+        weak_self = me;
+    }
+    std::weak_ptr<listener_state> weak_self;
+
+    // Under the mutex. A connection waits in a slot until an async_accept takes it.
+    slot* find(slot::phase p) noexcept {
+        for (auto& sl : slots)
+            if (sl->state == p) return sl.get();
+        return nullptr;
+    }
+    void hold() { // under the mutex
+        if (in_flight++ == 0) self = weak_self.lock();
+    }
+    // Under the mutex; returns the reference to drop once the mutex is released.
+    std::shared_ptr<listener_state> release() noexcept {
+        if (--in_flight == 0) return std::move(self);
+        return nullptr;
+    }
+
+    // Under the mutex: accept more TCP connections while someone waits and a slot is free.
+    void schedule_accept() noexcept {
+        if (closed || accepting || !head || !find(slot::phase::free)) return;
+        accepting = true;
+        hold();
+        acc.context().post(&restart);
+    }
+    void start_accept() noexcept {
+        accepting_op.reset();
+        accepting_op.emplace(emplacer{[&] { return ex::connect(async_accept(acc), accept_rcvr{this}); }});
+        ex::start(*accepting_op);
+    }
+
+    void on_accept(ip::tcp::socket s, std::error_code ec) noexcept {
+        std::shared_ptr<listener_state> drop;
+        slot* sl = nullptr;
+        {
+            std::lock_guard lk(mutex);
+            accepting = false;
+            if (!ec && !closed) {
+                sl = find(slot::phase::free);
+                if (sl) try {
+                    sl->stream.emplace(std::move(s), config);
+                    sl->state = slot::phase::handshaking;
+                    hold();
+                } catch (...) {
+                    sl = nullptr; // no memory for this connection: drop it
+                }
+            } else if (ec && !closed && ec != std::errc::connection_aborted && ec != std::errc::operation_canceled) {
+                // A listener-level failure (descriptors exhausted...): report it to one waiter.
+                if (auto* w = pop()) {
+                    w->ec = ec;
+                    acc.context().post(w);
+                }
+            }
+            if (!sl) schedule_accept();
+            drop = release();
+        }
+        if (sl) {
+            sl->op.reset();
+            sl->op.emplace(*sl->stream, tls::detail::no_buffers{}, timeout, handshake_rcvr{this, sl});
+            sl->op->start();
+            std::lock_guard lk(mutex);
+            schedule_accept();
+        }
+    }
+
+    void on_handshake(slot* sl, std::error_code ec) noexcept {
+        std::shared_ptr<listener_state> drop;
+        {
+            std::lock_guard lk(mutex);
+            if (ec || closed) {
+                sl->stream.reset(); // closes the socket; the operation never touches it again
+                sl->state = slot::phase::free;
+            } else if (auto* w = pop()) {
+                deliver(sl, w);
+            } else {
+                sl->state = slot::phase::ready;
+            }
+            schedule_accept();
+            drop = release();
+        }
+    }
+
+    accept_waiter* pop() noexcept {
+        auto* w = head;
+        if (!w) return nullptr;
+        head = w->next_waiter;
+        if (!head) tail = nullptr;
+        w->queued = false;
+        return w;
+    }
+    void deliver(slot* sl, accept_waiter* w) noexcept {
+        try {
+            w->result.emplace(std::move(*sl->stream));
+        } catch (...) {
+            w->ec = std::make_error_code(std::errc::not_enough_memory);
+        }
+        sl->stream.reset();
+        sl->state = slot::phase::free;
+        acc.context().post(w);
+    }
+
+    // An async_accept starts: a ready connection, or wait for one.
+    void enqueue(accept_waiter* w) noexcept {
+        std::lock_guard lk(mutex);
+        if (closed) {
+            w->ec = std::make_error_code(std::errc::operation_canceled);
+        } else if (w->cancel_requested_) {
+            w->stopped = true;
+        } else if (auto* sl = find(slot::phase::ready)) {
+            return deliver(sl, w);
+        } else {
+            w->queued = true;
+            if (tail) tail->next_waiter = w;
+            else head = w;
+            tail = w;
+            w->next_waiter = nullptr;
+            return schedule_accept();
+        }
+        acc.context().post(w);
+    }
+    void cancel(accept_waiter* w) noexcept {
+        std::lock_guard lk(mutex);
+        if (!w->queued) {
+            w->cancel_requested_ = true; // not queued yet: enqueue() will see it
+            return;
+        }
+        accept_waiter* prev = nullptr;
+        for (auto* cur = head; cur; prev = cur, cur = cur->next_waiter) {
+            if (cur != w) continue;
+            (prev ? prev->next_waiter : head) = cur->next_waiter;
+            if (tail == w) tail = prev;
+            break;
+        }
+        w->queued = false;
+        w->stopped = true;
+        acc.context().post(w);
+    }
+
+    void close() noexcept {
+        {
+            std::lock_guard lk(mutex);
+            if (closed) return;
+            closed = true;
+            while (auto* w = pop()) {
+                w->ec = std::make_error_code(std::errc::operation_canceled);
+                acc.context().post(w);
+            }
+            for (auto& sl : slots)
+                if (sl->state == slot::phase::ready) {
+                    sl->stream.reset();
+                    sl->state = slot::phase::free;
+                }
+        }
+        stop.request_stop(); // the pending accept and the handshakes complete with set_stopped
+        std::error_code ec;
+        acc.close(ec);
+    }
+#else
+    void close() noexcept {
+        std::error_code ec;
+        acc.close(ec);
+    }
+#endif
+};
+
+} // namespace detail
+
 class listener {
 public:
-    listener(io_context& ctx, const preconnection& pc) : acc_(ctx) {
+    listener(io_context& ctx, const preconnection& pc) : state_(std::make_shared<detail::listener_state>(ctx)) {
         std::error_code ec;
         open(pc, ec);
         if (ec) throw std::system_error(ec, "listen");
     }
-    listener(io_context& ctx, const preconnection& pc, std::error_code& ec) : acc_(ctx) { open(pc, ec); }
-
-    io_context& context() const noexcept { return acc_.context(); }
-    ip::port_type local_port() const { return acc_.local_endpoint().port(); }
-    ip::address local_address() const { return acc_.local_endpoint().address(); }
-    void close() noexcept {
-        std::error_code ec;
-        acc_.close(ec);
+    listener(io_context& ctx, const preconnection& pc, std::error_code& ec)
+        : state_(std::make_shared<detail::listener_state>(ctx)) {
+        open(pc, ec);
     }
-    ip::tcp::acceptor& acceptor() noexcept { return acc_; }
+    listener(listener&&) noexcept = default;
+    listener& operator=(listener&& other) noexcept {
+        if (this != &other) {
+            close();
+            state_ = std::move(other.state_);
+        }
+        return *this;
+    }
+    ~listener() { close(); }
+
+    io_context& context() const noexcept { return state_->acc.context(); }
+    ip::port_type local_port() const { return state_->acc.local_endpoint().port(); }
+    ip::address local_address() const { return state_->acc.local_endpoint().address(); }
+    bool secure() const noexcept { return state_->secure; }
+    // Stops listening. Pending async_accept operations complete with errc::operation_canceled;
+    // handshakes in progress are abandoned.
+    void close() noexcept {
+        if (state_) state_->close();
+    }
+    ip::tcp::acceptor& acceptor() noexcept { return state_->acc; }
+    detail::listener_state& state() noexcept { return *state_; }
 
 private:
     void open(const preconnection& pc, std::error_code& ec) {
@@ -476,6 +880,16 @@ private:
             ec = make_error_code(error::not_supported);
             return;
         }
+        if (!pc.security().is_disabled()) {
+#if defined(STDNET_LIB_TLS)
+            if (!pc.security().local_identity()) {
+                ec = make_error_code(tls::errc::no_local_identity);
+                return;
+            }
+            state_->init_secure(pc.security(), state_);
+#endif
+        }
+        auto& acc = state_->acc;
         ip::tcp::endpoint ep(ip::address_v6::any(), 0);
         bool dual_stack = true;
         if (pc.local()) {
@@ -498,27 +912,107 @@ private:
                 ep.port(port);
             }
         }
-        if (acc_.open(ep.protocol(), ec)) {
+        if (acc.open(ep.protocol(), ec)) {
             if (!dual_stack) return;
             // No IPv6 on this host: fall back to IPv4 "any".
             ep = ip::tcp::endpoint(ip::address_v4::any(), ep.port());
             dual_stack = false;
-            if (acc_.open(ep.protocol(), ec)) return;
+            if (acc.open(ep.protocol(), ec)) return;
         }
-        if (dual_stack) acc_.set_option(ip::v6_only(false), ec);
-        if (acc_.set_option(socket_base::reuse_address(true), ec)) return;
-        if (acc_.bind(ep, ec)) return;
-        acc_.listen(socket_base::max_listen_connections, ec);
+        if (dual_stack) acc.set_option(ip::v6_only(false), ec);
+        if (acc.set_option(socket_base::reuse_address(true), ec)) return;
+        if (acc.bind(ep, ec)) return;
+        acc.listen(socket_base::max_listen_connections, ec);
     }
 
-    ip::tcp::acceptor acc_;
+    std::shared_ptr<detail::listener_state> state_;
 };
 
 inline listener listen(io_context& ctx, const preconnection& pc) { return listener(ctx, pc); }
 
-// Completes with set_value(connection) for the next incoming connection.
-inline auto async_accept(listener& l) noexcept {
-    return ex::then(async_accept(l.acceptor()), [](ip::tcp::socket s) { return connection(std::move(s)); });
-}
+namespace detail {
+
+struct to_connection {
+    connection operator()(ip::tcp::socket s) const noexcept { return connection(std::move(s)); }
+};
+
+template <class Rcvr>
+struct secure_accept_op : accept_waiter {
+    listener_state* st;
+    Rcvr rcvr;
+    struct on_stop {
+        secure_accept_op* self;
+        void operator()() const noexcept {
+#if defined(STDNET_LIB_TLS)
+            self->st->cancel(self);
+#endif
+        }
+    };
+    stop_hook<Rcvr, on_stop> hook;
+
+    secure_accept_op(listener_state* s, Rcvr r) : st(s), rcvr(std::move(r)) { complete_fn_ = &do_complete; }
+    secure_accept_op(secure_accept_op&&) = delete;
+
+    void start() & noexcept {
+        if (hook.stop_requested(rcvr)) {
+            stopped = true;
+            st->acc.context().post(this);
+            return;
+        }
+        hook.arm(rcvr, on_stop{this});
+#if defined(STDNET_LIB_TLS)
+        st->enqueue(this);
+#endif
+    }
+    static void do_complete(op_base* b) noexcept {
+        auto* self = static_cast<secure_accept_op*>(b);
+        if (resume_on_start_context(b, &self->st->acc.context(), self->rcvr, &finish)) return;
+        finish(b);
+    }
+    static void finish(op_base* b) noexcept {
+        auto* self = static_cast<secure_accept_op*>(b);
+        self->hook.disarm();
+        if (self->stopped) ex::set_stopped(std::move(self->rcvr));
+        else if (self->ec) ex::set_error(std::move(self->rcvr), self->ec);
+        else ex::set_value(std::move(self->rcvr), std::move(*self->result));
+    }
+};
+
+struct listener_accept_sender {
+    using sender_concept = ex::sender_t;
+    using completion_signatures = io_completions<connection>;
+    listener_state* st;
+
+    template <class Rcvr>
+    struct op {
+        using plain_op = decltype(ex::connect(ex::then(async_accept(std::declval<ip::tcp::acceptor&>()), to_connection{}),
+                                              std::declval<Rcvr>()));
+        std::optional<plain_op> plain;
+        std::optional<secure_accept_op<Rcvr>> secure;
+        op(listener_state* st, Rcvr r) {
+            if (st->secure) secure.emplace(st, std::move(r));
+            else plain.emplace(emplacer{[&] { return ex::connect(ex::then(async_accept(st->acc), to_connection{}), std::move(r)); }});
+        }
+        op(op&&) = delete;
+        void start() & noexcept {
+            if (secure) secure->start();
+            else ex::start(*plain);
+        }
+    };
+
+    template <class Rcvr>
+    op<Rcvr> connect(Rcvr r) const {
+        return op<Rcvr>(st, std::move(r));
+    }
+    io_env get_env() const noexcept { return {&st->acc.context()}; }
+};
+
+} // namespace detail
+
+// Completes with set_value(connection) for the next incoming connection. On a secure listener,
+// the connection's TLS handshake is complete; handshakes run concurrently inside the listener
+// (at most max_concurrent_handshakes, each within handshake_timeout), and a failed handshake only
+// drops that connection.
+inline detail::listener_accept_sender async_accept(listener& l) noexcept { return {&l.state()}; }
 
 } // namespace stdnet
