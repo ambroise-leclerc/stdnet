@@ -51,6 +51,24 @@ coroutine author reports failure or cancellation. The underlying socket sender c
 signal the same outcomes through `set_error` and `set_stopped`.
 [Away From co_yield For std::execution::task, P4282R2](https://wg21.link/p4282r2)
 
+## TLS in the papers, and why the TAPS layer is the forward-compatible surface
+
+No paper proposes a TLS API for the standard library, and none is likely to be adopted soon. The
+documents agree on where it would go:
+
+* **P1860** asks for secure-by-default networking: cleartext must be requested.
+* **P3482** (TAPS for C++) carries security in the preconnection's security parameters, after
+  **RFC 9622 §6.3**: allowed protocols, local identity and private keys, pinned server
+  certificates, ALPN, groups, cipher suites, signature algorithms, session cache, PSK, and two
+  callbacks (trust verification, identity challenge). The application never sees a TLS object.
+* **P4100** (Network Endeavor) lists TLS as one of its thirteen planned papers, as a stream
+  wrapper in the Asio tradition. It is not published.
+
+stdnet therefore puts its TLS binding (#33) behind `security_parameters` with the RFC 9622 names:
+code written against it stays valid whether `std::net` never gets TLS or gets it through TAPS.
+The stream adaptor of the socket layer (`tls::stream`) is useful today but documented as an
+extension, because no paper on the standard track proposes one.
+
 ## What a realistic C++29 header looks like, given the above
 
 1. A **sender-based** core, because it is the only polled direction and it reuses C++26
@@ -74,6 +92,7 @@ signal the same outcomes through `set_error` and `set_stopped`.
 * P3185R0 — https://wg21.link/P3185R0
 * P3482R0 — https://open-std.org/JTC1/SC22/WG21/docs/papers/2024/p3482r0.html
 * P3482R1 — https://open-std.org/jtc1/sc22/wg21/docs/papers/2025/p3482r1.html
+* RFC 9622 (TAPS interface, §6.3 security parameters) — https://www.rfc-editor.org/rfc/rfc9622
 * beman.net — https://github.com/bemanproject/net
 * P4003R3 — https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p4003r3.pdf
 * P4007R0 — https://www.open-std.org/JTC1/SC22/WG21/docs/papers/2026/p4007r0.pdf

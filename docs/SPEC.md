@@ -95,12 +95,21 @@ namespace std::net {
   sender auto async_accept(listener&);
   sender auto async_send(connection&, const const_buffer_sequence auto&);
   sender auto async_receive(connection&, const mutable_buffer_sequence auto&);
+  template<class S> concept byte_stream = /* async_receive, async_send, context() */;
+
+  // §9.1 TLS (header <stdnet/tls.hpp>, included by <network>)
+  namespace tls {
+    enum class errc { /* one value per TLS alert (RFC 8446 §6), then local conditions */ };
+    const error_category& tls_category() noexcept;
+    class credentials;               // from_pem, from_der: certificate chain and private key
+    inline constexpr bool available;
+  }
 
   // §3.2 adaptor
   inline constexpr /* unspecified */ as_expected;
 
   // §12 feature detection (STDNET_LIB_* macros in <stdnet/version.hpp>)
-  inline constexpr long lib_sockets, lib_taps, lib_as_expected, lib_task;
+  inline constexpr long lib_sockets, lib_taps, lib_as_expected, lib_task, lib_tls;
 }
 ```
 
@@ -273,8 +282,15 @@ reliable, ordered, congestion-controlled stream). `reliable_stream()` and
 `unreliable_datagram()` are named presets.
 
 `security_parameters{}` means *a secure transport is required*;
-`security_parameters::disabled()` explicitly requests cleartext. `alpn(...)` records ALPN
-identifiers for a future TLS binding.
+`security_parameters::disabled()` explicitly requests cleartext. Its members take their names and
+meaning from RFC 9622 §6.3 (the TAPS security parameters P3482 builds on): `local_identity(tls::credentials)`
+(the certificate chain and key a server presents) and `alpn(...)` (identifiers in preference
+order). `handshake_timeout(...)` and `max_concurrent_handshakes(...)` are listener policy
+(implementation extensions). With security, the selected stack is TLS 1.3 over TCP; a secure
+datagram transport, or security without a TLS engine, is `error::not_supported`, never cleartext.
+The remaining RFC 9622 parameters (groups, cipher suites, signature algorithms, session cache,
+PSK) and the trust-verification and identity-challenge callbacks, as senders, are planned (§10).
+Details, profile and limits: [TLS.md](TLS.md).
 
 ### 9.2 Endpoints and preconnection
 
@@ -292,7 +308,10 @@ properties the implementation cannot satisfy (including any secure transport tod
   it names a host, then attempts the candidate addresses in order until one succeeds; on
   failure completes with the last error.
 * `listen(ctx, preconnection)` returns a `listener` (dual-stack when no local address is
-  given). `async_accept(listener&)` → `set_value(connection)`.
+  given). `async_accept(listener&)` → `set_value(connection)`. On a secure listener the
+  connection's handshake is complete: handshakes run concurrently inside the listener, and a
+  failed handshake drops only that connection.
+* `initiate` with security (a TLS client) is not implemented yet: `error::not_supported`.
 
 ### 9.4 `connection`
 
@@ -302,6 +321,23 @@ underlying socket. `async_send(connection&, bufs)` sends one *message*: the whol
 stream, one datagram otherwise. `async_receive(connection&, bufs)` returns available bytes on a
 stream (0 at end of stream) or one datagram.
 
+On a secure connection, `async_receive` completing with 0 is an *authenticated* end of stream
+(close_notify); the end of the transport without close_notify is `tls::errc::truncated_stream`, an
+error (a truncation attack is not an end of stream). `close()` sends close_notify, `abort()` does
+not. `secure()`, `alpn()` (negotiated protocol) and `peer_certificate()` (DER bytes) query the
+security state.
+
+### 9.5 Byte streams and `tls::stream` (extension)
+
+`byte_stream` is the concept generic byte-stream code is written against: `async_receive` and
+`async_send` with the completion signatures of §8.5, and `context()`. `ip::tcp::socket`,
+`connection` and `tls::stream<S>` model it.
+
+`tls::stream<Stream>` (with `tls::async_handshake`, `async_shutdown` and the `async_receive` /
+`async_send` overloads) adapts the socket layer. It is a **stdnet extension, not proposed for
+standardisation**: the standard-track way to get TLS is §9.1. Code that only uses §9.1 is portable;
+code that uses `tls::stream` relies on stdnet. Engines model the sans-I/O `tls::engine` concept.
+
 ## 10. Open questions and planned extensions
 
 1. **Coroutine-native alternative (P4003/P4100).** If WG21 adopts an `IoAwaitable` protocol,
@@ -310,6 +346,8 @@ stream (0 at end of stream) or one datagram.
 2. **Pipeable adaptors** (P2762 form): `just(buf) | async_send(sock)`.
 3. **Listener as a sequence sender** (P3482): needs sequence senders in the standard first.
 4. **TLS and QUIC** behind `security_parameters`; certificate and trust callbacks as senders.
+   *Started* (#33): TLS 1.3 server through `listen` and `tls::stream`; client, the remaining
+   RFC 9622 parameters, callbacks and other engines are next ([TLS.md](TLS.md)).
 5. **Framers / message contexts** (TAPS) for message-oriented protocols over streams.
 6. **Completion-based backends** (io_uring, IOCP). The operation model (perform on readiness)
    would gain a "submit" path; nothing in the public API assumes readiness.
@@ -328,7 +366,8 @@ stream (0 at end of stream) or one datagram.
 | TCP, UDP sockets and all senders of §8.5 | Done |
 | Resolver (sync and async) | Done |
 | TAPS layer: selection, initiate, listen, connection (TCP, UDP) | Done |
-| TLS, QUIC, framers, sequence-sender listener | Not started (§10) |
+| TLS 1.3 server: `listen` with `security_parameters`, `tls::stream`, built-in engine (#33) | Done — not audited ([TLS.md](TLS.md)) |
+| TLS client, QUIC, framers, sequence-sender listener | Not started (§10) |
 | `std::execution` backend | stdexec (NVIDIA) today; switches to `<execution>` when `__cpp_lib_senders` is defined |
 | Configuration, feature detection, named module (§12) | Done — module built and tested with Clang; GCC 15 blocked by stdexec in the global module fragment |
 
@@ -352,7 +391,7 @@ therefore configures and detects features the way the standard library does with
 * **Feature-test macros** live in a macro-only header, `<stdnet/version.hpp>` (the analogue of
   `<version>`, importable as a header unit, P2654R1 §4.1.1), with SD-6 date values. In the
   standard they would be `__cpp_lib_net_*` macros of `<version>`.
-* **Constants** `lib_sockets`, `lib_taps`, `lib_as_expected`, `lib_task` mirror the macros (0 when
+* **Constants** `lib_sockets`, `lib_taps`, `lib_as_expected`, `lib_task`, `lib_tls` mirror the macros (0 when
   the feature is absent) and are exported by the module, so detection is the same after
   `#include` and after `import`.
 * **Absent features stay declared** where possible and fail to compile when used, like C++26

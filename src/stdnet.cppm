@@ -20,6 +20,7 @@ using stdnet::lib_as_expected;
 using stdnet::lib_sockets;
 using stdnet::lib_taps;
 using stdnet::lib_task;
+using stdnet::lib_tls;
 
 // §3 errors
 using stdnet::error;
@@ -65,6 +66,9 @@ using stdnet::basic_socket_acceptor;
 using stdnet::basic_stream_socket;
 using stdnet::socket_base;
 
+// byte streams (tcp::socket, tls::stream, connection)
+using stdnet::byte_stream;
+
 // §9 connection layer (TAPS)
 using stdnet::connection;
 using stdnet::endpoint_specifier;
@@ -106,6 +110,28 @@ using stdnet::ip::udp;
 using stdnet::ip::v6_only;
 using stdnet::ip::operator|;
 } // namespace stdnet::ip
+
+// TLS (#33). In a profile without TLS the names stay declared and fail to compile when used.
+export namespace stdnet::tls {
+using stdnet::tls::async_handshake;
+using stdnet::tls::async_shutdown;
+using stdnet::tls::available;
+using stdnet::tls::credentials;
+using stdnet::tls::errc;
+using stdnet::tls::make_error_code;
+using stdnet::tls::role;
+using stdnet::tls::stream;
+using stdnet::tls::tls_category;
+#if defined(STDNET_LIB_TLS)
+using stdnet::tls::async_receive;
+using stdnet::tls::async_send;
+using stdnet::tls::engine;
+using stdnet::tls::engine_config;
+using stdnet::tls::random_source;
+using stdnet::tls::server_engine;
+using stdnet::tls::system_random;
+#endif
+} // namespace stdnet::tls
 
 // std::execution as seen through stdnet::ex: the names a program needs to drive stdnet senders.
 // A program that needs more includes <execution> (or stdexec) itself.
@@ -155,4 +181,5 @@ using address_formatter = std::formatter<stdnet::ip::address>;
 using tcp_endpoint_formatter = std::formatter<stdnet::ip::tcp::endpoint>;
 using udp_endpoint_formatter = std::formatter<stdnet::ip::udp::endpoint>;
 using error_code_enum = std::is_error_code_enum<stdnet::error>;
+using tls_error_code_enum = std::is_error_code_enum<stdnet::tls::errc>;
 } // namespace stdnet::detail_module

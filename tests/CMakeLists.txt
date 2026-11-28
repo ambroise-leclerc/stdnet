@@ -8,6 +8,54 @@ endif()
 add_test(NAME stdnet_tests COMMAND stdnet_tests)
 set_tests_properties(stdnet_tests PROPERTIES TIMEOUT 120)
 
+# TLS (#33)
+if(STDNET_TLS_ENGINE STREQUAL "builtin")
+    add_executable(stdnet_tls_tests test_tls.cpp)
+    target_link_libraries(stdnet_tls_tests PRIVATE stdnet::stdnet)
+    target_compile_definitions(stdnet_tls_tests PRIVATE STDNET_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls")
+    if(MSVC)
+        target_compile_options(stdnet_tls_tests PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(stdnet_tls_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME stdnet_tls_tests COMMAND stdnet_tls_tests)
+
+    # Interoperability with OpenSSL clients, through the TAPS listener and through tls::stream.
+    add_executable(stdnet_tls_server tls_server.cpp)
+    target_link_libraries(stdnet_tls_server PRIVATE stdnet::stdnet)
+    find_program(STDNET_OPENSSL openssl)
+    find_package(Python3 COMPONENTS Interpreter)
+    # Linux only: other systems ship other s_client implementations (LibreSSL on macOS).
+    if(STDNET_OPENSSL AND Python3_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        foreach(mode taps stream)
+            add_test(NAME stdnet_tls_interop_${mode}
+                     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tls_interop.py $<TARGET_FILE:stdnet_tls_server>
+                             ${STDNET_OPENSSL} ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls ${mode})
+            set_tests_properties(stdnet_tls_interop_${mode} PROPERTIES TIMEOUT 120)
+        endforeach()
+    endif()
+
+    # Constant-time regression of x25519 and p256_base under Valgrind Memcheck (Linux, optional).
+    find_program(STDNET_VALGRIND valgrind)
+    if(STDNET_VALGRIND AND EXISTS /usr/include/valgrind/memcheck.h)
+        add_executable(stdnet_tls_constant_time tls_constant_time.cpp)
+        target_link_libraries(stdnet_tls_constant_time PRIVATE stdnet::stdnet)
+        add_test(NAME stdnet_tls_constant_time
+                 COMMAND ${STDNET_VALGRIND} --error-exitcode=1 --quiet $<TARGET_FILE:stdnet_tls_constant_time>)
+        set_tests_properties(stdnet_tls_constant_time PROPERTIES TIMEOUT 600)
+    endif()
+
+    # libFuzzer target (Clang): -DSTDNET_BUILD_FUZZ=ON; run it with the corpus of tests/fuzz.
+    option(STDNET_BUILD_FUZZ "Build the libFuzzer target of the TLS parsers and engine (Clang)" OFF)
+    if(STDNET_BUILD_FUZZ)
+        add_executable(stdnet_fuzz_tls fuzz/fuzz_tls.cpp)
+        target_link_libraries(stdnet_fuzz_tls PRIVATE stdnet::stdnet)
+        target_compile_definitions(stdnet_fuzz_tls PRIVATE STDNET_FUZZ_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls")
+        target_compile_options(stdnet_fuzz_tls PRIVATE -fsanitize=fuzzer,address,undefined)
+        target_link_options(stdnet_fuzz_tls PRIVATE -fsanitize=fuzzer,address,undefined)
+    endif()
+endif()
+
 # Feature detection (#34), with the headers and, when built, with the named module.
 add_executable(stdnet_features test_features.cpp)
 target_link_libraries(stdnet_features PRIVATE stdnet::stdnet)

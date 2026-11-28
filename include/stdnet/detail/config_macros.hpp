@@ -48,6 +48,12 @@
 #define STDNET_REACTOR_INTERVAL 256
 #endif
 
+// TLS engine (#33): 1 for the built-in TLS 1.3 engine, 0 for none (security_parameters{} then
+// reports error::not_supported and the TLS types fail to compile when used).
+#if !defined(STDNET_TLS_BUILTIN)
+#define STDNET_TLS_BUILTIN 1
+#endif
+
 #if defined(STDNET_ENABLE_STATS)
 #define STDNET_DETAIL_STATS 1
 #else
@@ -64,15 +70,15 @@
 
 // The configuration namespace: every stdnet entity is declared in
 // `namespace stdnet::inline STDNET_CONFIG_NAMESPACE`, whose name encodes the settings that change
-// the layout or the behaviour of inline functions, e.g. stdnet::cfg_epoll_i0_r256_s0_x1. Two
+// the layout or the behaviour of inline functions, e.g. stdnet::cfg_epoll_i0_r256_s0_x1_t1. Two
 // translation units built with different settings then mangle stdnet types differently, and
 // passing one between them is a link error instead of a silent ODR violation, as with libc++'s
 // _LIBCPP_ABI_NAMESPACE. User code never names it.
-#define STDNET_DETAIL_CFG_NAME2(b, i, r, s, x) cfg_##b##_i##i##_r##r##_s##s##_x##x
-#define STDNET_DETAIL_CFG_NAME(b, i, r, s, x) STDNET_DETAIL_CFG_NAME2(b, i, r, s, x)
+#define STDNET_DETAIL_CFG_NAME2(b, i, r, s, x, t) cfg_##b##_i##i##_r##r##_s##s##_x##x##_t##t
+#define STDNET_DETAIL_CFG_NAME(b, i, r, s, x, t) STDNET_DETAIL_CFG_NAME2(b, i, r, s, x, t)
 #define STDNET_CONFIG_NAMESPACE                                                                                     \
     STDNET_DETAIL_CFG_NAME(STDNET_DETAIL_BACKEND, STDNET_INLINE_DEPTH, STDNET_REACTOR_INTERVAL, STDNET_DETAIL_STATS, \
-                           STDNET_USE_STDEXEC)
+                           STDNET_USE_STDEXEC, STDNET_TLS_BUILTIN)
 
 #define STDNET_DETAIL_STR2(x) #x
 #define STDNET_DETAIL_STR(x) STDNET_DETAIL_STR2(x)

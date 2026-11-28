@@ -19,6 +19,11 @@ set_property(CACHE STDNET_BACKEND PROPERTY STRINGS auto poll)
 set(STDNET_INLINE_DEPTH "0" CACHE STRING "Nested inline completions allowed on one thread (0: every completion is queued, SPEC D3)")
 set(STDNET_REACTOR_INTERVAL "256" CACHE STRING "Completions run before the reactor is polled again")
 option(STDNET_ENABLE_STATS "Count reactor activity in io_context::stats() (benchmarks)" OFF)
+set(STDNET_TLS_ENGINE "builtin" CACHE STRING "TLS engine: builtin (TLS 1.3 server extracted from WebFront) or none")
+set_property(CACHE STDNET_TLS_ENGINE PROPERTY STRINGS builtin none)
+if(NOT STDNET_TLS_ENGINE MATCHES "^(builtin|none)$")
+    message(FATAL_ERROR "STDNET_TLS_ENGINE must be builtin or none, not '${STDNET_TLS_ENGINE}'")
+endif()
 if(NOT STDNET_BACKEND MATCHES "^(auto|poll)$")
     message(FATAL_ERROR "STDNET_BACKEND must be auto or poll, not '${STDNET_BACKEND}'")
 endif()
@@ -43,13 +48,15 @@ target_compile_features(stdnet INTERFACE cxx_std_23)
 find_package(Threads REQUIRED)
 target_link_libraries(stdnet INTERFACE Threads::Threads)
 if(WIN32)
-    target_link_libraries(stdnet INTERFACE ws2_32)
+    target_link_libraries(stdnet INTERFACE ws2_32 bcrypt)
 endif()
 if(MSVC)
     # Required by stdexec (and by any std::execution implementation relying on __VA_OPT__):
     # they are propagated to every C++ consumer of the library, because the headers cannot be
     # parsed without them. Applied to C++ sources only.
-    target_compile_options(stdnet INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus /Zc:preprocessor /EHsc>)
+    # /bigobj: a translation unit including <network> (senders, TLS) can exceed the default
+    # section limit of COFF objects (C1128).
+    target_compile_options(stdnet INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus /Zc:preprocessor /EHsc /bigobj>)
 endif()
 
 # std::execution: use the standard library's when it has senders (__cpp_lib_senders), else stdexec.
@@ -90,6 +97,11 @@ if(STDNET_BACKEND STREQUAL "poll")
     set(STDNET_FORCE_POLL ON)
 else()
     set(STDNET_FORCE_POLL OFF)
+endif()
+if(STDNET_TLS_ENGINE STREQUAL "builtin")
+    set(STDNET_CONFIG_TLS_BUILTIN 1)
+else()
+    set(STDNET_CONFIG_TLS_BUILTIN 0)
 endif()
 configure_file(cmake/config_site.hpp.in ${STDNET_CONFIG_DIR}/stdnet/config_site.hpp @ONLY)
 

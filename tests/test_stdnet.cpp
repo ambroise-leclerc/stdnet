@@ -389,9 +389,27 @@ TEST("preconnection: candidate selection") {
     auto remote = net::remote_endpoint().with_hostname("example.com").with_port(80);
     std::error_code ec;
 
-    // Secure by default: no TLS in this implementation yet.
-    CHECK(!preconnection(remote).select(ec));
+    // Secure by default: TLS over TCP when a TLS engine is available (#33), never cleartext.
+    auto secure = preconnection(remote).select(ec);
+    if (net::tls::available) {
+        CHECK(!ec && secure == net::transport_protocol::tcp);
+    } else {
+        CHECK(!secure);
+        CHECK(ec == net::error::not_supported);
+    }
+    // No secure datagram transport (DTLS, QUIC).
+    CHECK(!preconnection(remote, net::transport_properties::unreliable_datagram()).select(ec));
     CHECK(ec == net::error::not_supported);
+    if (net::tls::available) {
+        // A soft preference for datagrams does not exclude TLS over TCP.
+        auto soft = net::transport_properties::reliable_stream();
+        soft.reliability = net::preference::no_preference;
+        soft.preserve_order = net::preference::no_preference;
+        soft.preserve_msg_boundaries = net::preference::prefer;
+        soft.congestion_control = net::preference::no_preference;
+        auto chosen = preconnection(remote, soft).select(ec);
+        CHECK(!ec && chosen == net::transport_protocol::tcp);
+    }
 
     auto clear = net::security_parameters::disabled();
     auto p = preconnection(remote, net::transport_properties::reliable_stream(), clear).select(ec);
