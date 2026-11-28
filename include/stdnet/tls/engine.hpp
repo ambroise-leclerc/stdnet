@@ -1075,7 +1075,16 @@ private:
 
 static_assert(engine<builtin_engine>);
 
-// The name of the built-in engine when it was server-only (#33 phase 1).
-using server_engine = builtin_engine;
+// The built-in engine as it was in #33 phase 1: server-only, its role fixed at construction (an
+// engine without identity has failed with no_local_identity; a client handshake on it completes
+// with error::not_supported).
+class server_engine : public builtin_engine {
+public:
+    explicit server_engine(std::shared_ptr<const engine_config> config) noexcept : builtin_engine(std::move(config)) {
+        set_role(tls::role::server);
+    }
+};
+
+static_assert(engine<server_engine>);
 
 } // namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls

@@ -2,6 +2,7 @@
 // TLS (#33): primitives against RFC vectors, the RFC 8448 key schedule, parser refusals, record
 // protection, credentials, and the server engine driven without I/O. Ported from WebFront.
 #include "check.hpp"
+#include "driver.hpp"
 
 #include <network>
 
@@ -399,6 +400,25 @@ TEST("tls engine: refusals produce a plaintext alert") {
     }
 }
 
+TEST("tls engine: server_engine keeps the phase 1 behaviour, its role fixed at construction") {
+    tls::server_engine e(config());
+    CHECK(!e.receive_buffer().empty() && e.role() == tls::role::server);
+    CHECK(!e.set_role(tls::role::client) && e.set_role(tls::role::server));
+    feed(e, record(d::handshake_record, trace_hello()));
+    CHECK(!e.failed() && !drain(e).empty());
+    tls::server_engine none(nullptr);
+    CHECK(none.error() == tls::errc::no_local_identity);
+    // Through tls::stream: a client handshake is not supported.
+    stdnet::io_context ctx;
+    using stdnet::ip::tcp;
+    tcp::acceptor acc(ctx, tcp::endpoint(stdnet::ip::address_v4::loopback(), 0));
+    tcp::socket socket(ctx);
+    socket.connect(acc.local_endpoint());
+    tls::stream<tcp::socket, tls::server_engine> s(std::move(socket), config());
+    auto r = test::run(ctx, tls::async_handshake(s, tls::role::client));
+    CHECK(r.error && *r.error == stdnet::error::not_supported);
+}
+
 TEST("tls engine: a ClientHello fragmented over records, one byte each") {
     tls::builtin_engine e(config());
     e.set_role(tls::role::server);
@@ -725,7 +745,6 @@ static_assert(stdnet::byte_stream<stdnet::ip::tcp::socket>);
 static_assert(stdnet::byte_stream<tls::stream<stdnet::ip::tcp::socket>>);
 static_assert(stdnet::byte_stream<stdnet::connection>);
 
-#include "driver.hpp"
 
 namespace {
 // A connected loopback pair: (server side, client side).

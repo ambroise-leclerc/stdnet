@@ -145,6 +145,9 @@ buffers (`set_role`, `receive_buffer`/`received`, `send_buffer`/`sent`, `read_bu
 and ESP32, OpenSSL on hosted systems, a future standard one) only have to model it. Randomness is
 a customisation point (`engine_config::random`, default `getentropy`/`BCryptGenRandom`).
 
+`tls::server_engine` keeps the phase 1 behaviour: a `builtin_engine` whose role is fixed to
+server at construction.
+
 The built-in engine (`tls::builtin_engine`, both roles) keeps fixed buffers: about 68 KiB per
 connection (16.6 KiB of input, 16.6 KiB of output, 16 KiB for a handshake message, 16 KiB for the
 server's Certificate kept by a client), allocated once per connection with the stream; the record
