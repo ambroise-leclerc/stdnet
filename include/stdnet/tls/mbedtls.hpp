@@ -102,7 +102,7 @@ public:
     // A pin, a trust-verification sender, or trust anchors and a name for the Web PKI.
     static bool can_authenticate_server(const engine_config& c) noexcept {
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) ||
-               (!c.trust_anchors.empty() && !c.server_name.empty());
+               (!c.trust_anchors.empty() && !detail::web_pki_name(c.server_name).empty());
     }
 
     bool set_role(tls::role r) noexcept {
@@ -305,8 +305,12 @@ private:
         if (int e = mbedtls_ssl_setup(&ssl_, &conf_)) return e;
         if (role_ == tls::role::client) {
             mbedtls_ssl_set_verify(&ssl_, &mbedtls_engine::verify_certificate, this);
-            std::string_view name = config_->server_name;
-            if (name.ends_with('.')) name.remove_suffix(1);
+            const auto name = detail::web_pki_name(config_->server_name);
+            // An empty name would leave the name unchecked: refused (can_authenticate_server too).
+            if (web_pki_ && name.empty()) {
+                fail(errc::no_trust_policy);
+                return MBEDTLS_ERR_SSL_BAD_INPUT_DATA;
+            }
             try {
                 host_.assign(name);
             } catch (...) {

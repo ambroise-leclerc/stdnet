@@ -96,7 +96,7 @@ public:
 
     // A pin, a trust-verification sender, or a name to validate with the Web PKI.
     static bool can_authenticate_server(const engine_config& c) noexcept {
-        return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || !c.server_name.empty();
+        return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || !detail::web_pki_name(c.server_name).empty();
     }
 
     bool set_role(tls::role r) noexcept {
@@ -158,8 +158,10 @@ public:
     }
 
     // ---- application -> engine: plaintext of one record, encrypted by commit()
+    // Back pressure: no room while a record's worth of output waits for the transport.
     std::span<std::byte> write_buffer() noexcept {
         if (state_ != state::established || close_queued_) return {};
+        if ((out_end_ - out_begin_) + BIO_ctrl_pending(wbio_) >= staging_size) return {};
         return std::span(*plain_).first(16384);
     }
     void commit(std::size_t n) noexcept {
@@ -301,7 +303,9 @@ private:
                 }
             }
             X509_VERIFY_PARAM* param = SSL_get0_param(ssl_);
-            const std::string host(name.ends_with('.') ? name.substr(0, name.size() - 1) : name);
+            const std::string host(detail::web_pki_name(name));
+            // An empty name would turn the name check off: refused (can_authenticate_server too).
+            if (host.empty()) return fail(errc::no_trust_policy), false;
             const int set = detail::ip_literal(host) ? X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str())
                                                      : X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size());
             if (set != 1) return false;

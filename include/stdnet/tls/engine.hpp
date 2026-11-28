@@ -73,6 +73,15 @@ inline bool system_random(std::span<std::byte> out) noexcept {
 #endif
 }
 
+namespace detail {
+// The name a Web PKI validation checks: server_name without its trailing dot. Empty means that
+// there is nothing to check, and such a client cannot authenticate a server with the Web PKI.
+inline std::string_view web_pki_name(std::string_view name) noexcept {
+    if (name.ends_with('.')) name.remove_suffix(1);
+    return name;
+}
+} // namespace detail
+
 // What an engine needs to know about one side of a connection.
 struct engine_config {
     credentials identity;                         // server: required

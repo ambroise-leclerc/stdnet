@@ -177,9 +177,13 @@ void back_pressure() {
     pump(client, server);
     REQUIRE(client.handshake_complete() && server.handshake_complete());
     std::string sent;
+    bool pressure = false;
     for (int i = 0; i != 64; ++i) {
         auto room = client.write_buffer();
-        if (room.empty()) break;
+        if (room.empty()) {
+            pressure = true; // bounded output: about one record waits for the transport at most
+            break;
+        }
         const auto n = std::min<std::size_t>(room.size(), 16000);
         std::memset(room.data(), 'a' + i % 26, n);
         sent.append(n, static_cast<char>('a' + i % 26));
@@ -201,6 +205,7 @@ void back_pressure() {
         }
         received += receive_text(server);
     }
+    CHECK(pressure);
     CHECK(received == sent);
     CHECK(!sent.empty());
 }
@@ -269,6 +274,9 @@ void trust_decision() {
 template <class C>
 void no_trust_policy() {
     auto c = client_config({}, nullptr);
+    c->server_name = "."; // empty once normalised: nothing a Web PKI validation could check
+    c->trust_anchors.push_back(pem_certificate("/ca-cert.pem"));
+    CHECK(!C::can_authenticate_server(*c));
     c->server_name.clear();
     CHECK(!C::can_authenticate_server(*c));
     C client(c);
