@@ -293,6 +293,37 @@ TEST("tls: RSA public keys outside 2048..4096 bits, with an even modulus or expo
     CHECK(!d::rsa::parse(ec, key));
 }
 
+TEST("tls: P-256 ECDH matches RFC 5903 section 8.1 (#51)") {
+    const auto scalar = [](const char* text) {
+        const auto b = hex(text);
+        return d::decode(std::span<const d::byte, 32>(b.data(), 32));
+    };
+    const auto i = scalar("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433");
+    const auto r = scalar("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53");
+    const auto gi = hex("04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c377258118052"
+                        "71a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3");
+    const auto gr = hex("04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63"
+                        "56fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab");
+    const auto gir = hex("d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de");
+    CHECK(eq(d::p256_share(i), gi));
+    CHECK(eq(d::p256_share(r), gr));
+    d::digest a{}, b{};
+    REQUIRE(d::p256_ecdh(i, gr, a));
+    REQUIRE(d::p256_ecdh(r, gi, b));
+    CHECK(eq(a, gir) && eq(b, gir));
+    // Shares that are not points of the curve are refused: y changed, compressed form, x >= p.
+    auto bad = gr;
+    bad[64] ^= 1;
+    CHECK(!d::p256_ecdh(i, bad, a));
+    bad = gr;
+    bad[0] = 2;
+    CHECK(!d::p256_ecdh(i, view(bad).first(33), a));
+    CHECK(!d::p256_ecdh(i, bad, a));
+    bad.assign(65, 0xff);
+    bad[0] = 4;
+    CHECK(!d::p256_ecdh(i, bad, a));
+}
+
 TEST("tls: ChaCha20-Poly1305 matches RFC 8439 section 2.8.2") {
     const auto key = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
     const auto nonce = hex("070000004041424344454647");
