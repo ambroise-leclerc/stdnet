@@ -1437,6 +1437,14 @@ TEST("taps: identities by server name, and a listener renewed while it runs (#49
     const auto cert = tls::certificate::from_pem(read_file(fixtures + "/cert.pem"));
     const auto other_cert = tls::certificate::from_pem(read_file(fixtures + "/other-cert.pem"));
     const auto other_id = tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
+    // Named identities without credentials cannot serve anything: refused at listen().
+    bool refused_empty = false;
+    try {
+        stdnet::listener empty(ctx, stdnet::preconnection(loopback, {}, stdnet::security_parameters{}.local_identity("localhost", tls::credentials{})));
+    } catch (const std::system_error& e) {
+        refused_empty = e.code() == tls::errc::no_local_identity;
+    }
+    CHECK(refused_empty);
     // Only a named identity: "localhost".
     auto owned = std::make_unique<stdnet::listener>(
         ctx, stdnet::preconnection(loopback, {}, stdnet::security_parameters{}.local_identity("localhost", test_identity())));
