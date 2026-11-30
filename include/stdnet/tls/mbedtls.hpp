@@ -461,6 +461,9 @@ private:
         if (role_ == tls::role::server) {
             // Identities by name (#49); the callback also keeps the name for requested_server_name().
             mbedtls_ssl_conf_sni(&conf_, &mbedtls_engine::server_name, this);
+            // Called after every ClientHello, with or without server_name: a client that sends
+            // none gets unrecognized_name from a listener with named identities only.
+            mbedtls_ssl_conf_cert_cb(&conf_, &mbedtls_engine::no_server_name);
             if (int e = config_->identity ? use_identity(*config_->identity.native()) : 0) {
                 fail(errc::invalid_credentials);
                 return e;
@@ -504,6 +507,7 @@ private:
             }
         }
         if (int e = mbedtls_ssl_setup(&ssl_, &conf_)) return e;
+        mbedtls_ssl_set_user_data_p(&ssl_, this); // for the callbacks without their own argument
         if (role_ == tls::role::server && config_->client_auth != client_authentication::none)
             mbedtls_ssl_set_verify(&ssl_, &mbedtls_engine::verify_certificate, this);
         if (role_ == tls::role::client) {
@@ -544,6 +548,16 @@ private:
     int use_identity(const detail::identity& id) noexcept {
         if (int e = load_identity(id, own_chain_, own_key_)) return e;
         return mbedtls_ssl_conf_own_cert(&conf_, &own_chain_, &own_key_);
+    }
+
+    // Server: no server_name (the SNI callback did not run), no identity without a name, and no
+    // PSK agreed (#49): the same unrecognized_name as an unknown name.
+    static int no_server_name(mbedtls_ssl_context* ssl) {
+        auto* self = static_cast<mbedtls_engine*>(mbedtls_ssl_get_user_data_p(ssl));
+        if (!self || !self->requested_name_.empty() || self->config_->identity || self->resumed_) return 0;
+        if (self->config_->identities.empty()) return 0;
+        mbedtls_ssl_send_alert_message(ssl, MBEDTLS_SSL_ALERT_LEVEL_FATAL, MBEDTLS_SSL_ALERT_MSG_UNRECOGNIZED_NAME);
+        return MBEDTLS_ERR_SSL_UNRECOGNIZED_NAME;
     }
 
     // Server: the identity for the name the client asked for (#49), loaded for this handshake.
