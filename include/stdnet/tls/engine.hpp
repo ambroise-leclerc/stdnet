@@ -20,6 +20,7 @@
 #pragma once
 
 #include "credentials.hpp"
+#include "identity_challenge.hpp"
 #include "parameters.hpp"
 #include "session.hpp"
 #include "trust_verifier.hpp"
@@ -87,7 +88,7 @@ inline std::string_view web_pki_name(std::string_view name) noexcept {
 
 // What an engine needs to know about one side of a connection.
 struct engine_config {
-    credentials identity;                         // server: required
+    credentials identity;                         // server: required (or a PSK); client: presented when asked (#47)
     std::vector<std::string> alpn;                // server: preference order; client: protocols offered
     std::string server_name;                      // client: SNI, and trust_request::server_name
     std::vector<certificate> pinned_certificates; // client: the server's key must be one of theirs
@@ -103,6 +104,9 @@ struct engine_config {
     // tickets in and a server issues them from (session_cache::native()), and the PSK.
     std::shared_ptr<detail::session_store> sessions;
     pre_shared_key psk;
+    // Client (#47): asked which identity to present when the server requests a certificate; without
+    // it, `identity` is presented, if any (RFC 9622 §6.3.2 identity challenge).
+    tls::identity_challenge identity_challenge;
 };
 
 namespace detail {
@@ -116,7 +120,7 @@ bool allows(const std::vector<T>& list, T value) noexcept {
 // [net.tls.engine.concept]
 template <class E>
 concept engine = std::constructible_from<E, std::shared_ptr<const engine_config>> &&
-                 requires(E& e, const E& ce, const engine_config& config, std::size_t n, role r, bool b) {
+                 requires(E& e, const E& ce, const engine_config& config, std::size_t n, role r, bool b, const credentials& id) {
     // whether a client with this configuration can authenticate a server (secure by default: if
     // not, initiate() fails with errc::no_trust_policy before connecting)
     { E::can_authenticate_server(config) } noexcept -> std::same_as<bool>;
@@ -143,6 +147,10 @@ concept engine = std::constructible_from<E, std::shared_ptr<const engine_config>
     // trust: the handshake waits for the decision of the trust-verification sender
     { ce.trust_pending() } noexcept -> std::same_as<bool>;
     { e.verified(b) } noexcept;
+    // identity (client, #47): the handshake waits for the identity-challenge sender
+    { ce.identity_pending() } noexcept -> std::same_as<bool>;
+    { ce.pending_identity_request() } noexcept -> std::same_as<identity_request>;
+    { e.provide_identity(id) } noexcept;
     // state
     { ce.handshake_complete() } noexcept -> std::same_as<bool>;
     { ce.peer_closed() } noexcept -> std::same_as<bool>;
@@ -306,6 +314,21 @@ public:
         process(); // records the server sent after its Finished
     }
 
+    // ---- identity (client, #47): the server asked for a certificate, the challenge decides
+    bool identity_pending() const noexcept { return state_ == state::wait_identity; }
+    identity_request pending_identity_request() const noexcept {
+        return {config_ ? std::string_view(config_->server_name) : std::string_view{},
+                std::span(request_schemes_.data(), request_scheme_count_), std::span(request_ca_spans_.data(), request_ca_count_)};
+    }
+    void provide_identity(const credentials& identity) noexcept {
+        if (state_ != state::wait_identity) return;
+        client_identity_ = identity;
+        identity_decided_ = true;
+        state_ = state::wait_server_finished; // finish_client_handshake() moves on
+        finish_client_handshake();
+        process(); // records the server sent after its Finished
+    }
+
     // ---- state
     bool handshake_complete() const noexcept { return state_ == state::established; }
     // close_notify received and every byte before it consumed: read side at its authenticated end.
@@ -330,7 +353,7 @@ public:
     bool resumed() const noexcept { return resumed_ && handshake_complete(); }
     // The engine needs bytes from the peer to make progress (and has room for them).
     bool wants_input() const noexcept {
-        return state_ != state::idle && state_ != state::failed && state_ != state::wait_trust && !eof_ &&
+        return state_ != state::idle && state_ != state::failed && state_ != state::wait_trust && state_ != state::wait_identity && !eof_ &&
                app_begin_ == app_end_ && !peer_closed_ && in_end_ != input_capacity;
     }
 
@@ -351,6 +374,7 @@ private:
         wait_verify,
         wait_server_finished,
         wait_trust,
+        wait_identity, // the identity-challenge sender decides what to present (#47)
         // both
         established,
         failed
@@ -379,7 +403,7 @@ private:
     // ---- input
 
     void process() noexcept {
-        while (state_ != state::failed && state_ != state::wait_trust && app_begin_ == app_end_) {
+        while (state_ != state::failed && state_ != state::wait_trust && state_ != state::wait_identity && app_begin_ == app_end_) {
             const auto available = in_end_ - in_begin_;
             if (available < detail::record_header) break;
             const view header(in_.data() + in_begin_, detail::record_header);
@@ -854,6 +878,7 @@ private:
     }
 
     static constexpr std::string_view server_context = "TLS 1.3, server CertificateVerify";
+    static constexpr std::string_view client_context = "TLS 1.3, client CertificateVerify";
 
     // The digest a CertificateVerify signs (RFC 8446 §4.4.3).
     static detail::digest verify_content(std::string_view context, const detail::digest& transcript) noexcept {
@@ -1236,6 +1261,39 @@ private:
         if (!body.end() || extensions.empty()) return fail(errc::decode_error);
         std::ranges::copy(context, request_context_.begin());
         request_context_size_ = context.size();
+        // What the server accepts (#47): its signature schemes (required) and the CAs it names.
+        detail::reader list{extensions};
+        bool schemes = false;
+        while (!list.empty()) {
+            const auto kind = list.number(2);
+            detail::reader data{list.vector(2)};
+            if (!list.ok()) return fail(errc::decode_error);
+            if (kind == 13) {
+                detail::reader algorithms{data.vector(2)};
+                if (!data.end() || algorithms.empty()) return fail(errc::decode_error);
+                request_scheme_count_ = 0;
+                while (!algorithms.empty()) {
+                    const auto scheme = algorithms.number(2);
+                    if (!algorithms.ok()) return fail(errc::decode_error);
+                    if (request_scheme_count_ != request_schemes_.size())
+                        request_schemes_[request_scheme_count_++] = static_cast<signature_scheme>(scheme);
+                }
+                schemes = true;
+            } else if (kind == 47) { // certificate_authorities: DistinguishedName list (best effort, bounded)
+                detail::reader names{data.vector(2)};
+                request_ca_count_ = 0;
+                std::size_t used = 0;
+                while (!names.empty()) {
+                    const auto name = names.vector(2);
+                    if (!names.ok() || name.empty()) return fail(errc::decode_error);
+                    if (request_ca_count_ == request_ca_spans_.size() || used + name.size() > request_cas_.size()) continue;
+                    std::ranges::copy(name, request_cas_.begin() + static_cast<std::ptrdiff_t>(used));
+                    request_ca_spans_[request_ca_count_++] = std::as_bytes(std::span(request_cas_.data() + used, name.size()));
+                    used += name.size();
+                }
+            }
+        }
+        if (!schemes) return fail(errc::missing_extension);
         certificate_requested_ = true;
         transcript_.update(message);
         state_ = state::wait_certificate;
@@ -1330,18 +1388,47 @@ private:
     // The client's second flight: change_cipher_spec (once), an empty Certificate if the server
     // asked for one (no client certificates), and Finished.
     void finish_client_handshake() noexcept {
+        // The server asked for a certificate: the identity challenge decides, else the local
+        // identity, if any (#47).
+        if (certificate_requested_ && !identity_decided_) {
+            if (config_->identity_challenge) {
+                state_ = state::wait_identity;
+                return;
+            }
+            client_identity_ = config_->identity;
+            identity_decided_ = true;
+        }
         if (!flight_drained()) return;
         scratch_.clear();
         const auto context = view(request_context_).first(request_context_size_);
+        // An ECDSA P-256 identity is presented if the server accepts its scheme; otherwise none.
+        const detail::identity* id = certificate_requested_ && client_identity_ ? client_identity_.native().get() : nullptr;
+        const auto accepted = std::span(request_schemes_.data(), request_scheme_count_);
+        if (id && std::ranges::find(accepted, static_cast<signature_scheme>(detail::signature_scheme)) == accepted.end()) id = nullptr;
+        // Certificate: the request's context, then the identity's entries (from the Certificate
+        // message built when the credentials were loaded: type, length, empty context, list length).
+        const view entries = id ? view(id->certificate_message).subspan(8) : view{};
         const auto certificate_at = scratch_.size();
         if (certificate_requested_) {
             scratch_.put(11, 1);
-            scratch_.put(1 + context.size() + 3, 3);
+            scratch_.put(1 + context.size() + 3 + entries.size(), 3);
             scratch_.vector(context, 1);
-            scratch_.put(0, 3);
+            scratch_.put(entries.size(), 3);
             transcript_.update(scratch_.span().subspan(certificate_at));
+            transcript_.update(entries);
         }
         const auto certificate_size = scratch_.size() - certificate_at;
+        // CertificateVerify (RFC 8446 §4.4.3), with the client's context string.
+        const auto verify_at = scratch_.size();
+        if (id) {
+            const auto signature = detail::sign(id->key, verify_content(client_context, transcript_.result()));
+            scratch_.put(15, 1);
+            scratch_.put(4 + signature.size, 3);
+            scratch_.put(detail::signature_scheme, 2);
+            scratch_.vector(signature.span(), 2);
+            transcript_.update(view(scratch_.data() + verify_at, scratch_.size() - verify_at));
+        }
+        const auto verify_size = scratch_.size() - verify_at;
         const auto finished_at = scratch_.size();
         {
             const detail::secret<> finished_key{detail::expand_label(client_handshake_, "finished")};
@@ -1358,7 +1445,11 @@ private:
         }
         if (!ccs_sent_) queue({compatibility_ccs.data(), 1, detail::change_cipher_spec, false, false});
         ccs_sent_ = true;
-        if (certificate_requested_) queue({scratch_.data() + certificate_at, certificate_size, detail::handshake_record, true, false});
+        if (certificate_requested_) {
+            queue({scratch_.data() + certificate_at, certificate_size, detail::handshake_record, true, false});
+            if (!entries.empty()) queue({entries.data(), entries.size(), detail::handshake_record, true, false});
+        }
+        if (verify_size != 0) queue({scratch_.data() + verify_at, verify_size, detail::handshake_record, true, false});
         queue({scratch_.data() + finished_at, 4 + 32, detail::handshake_record, true, true});
         state_ = state::established;
     }
@@ -1462,11 +1553,19 @@ private:
     bool sent_sni_ = false, retried_ = false, ccs_sent_ = false, certificate_requested_ = false;
     std::array<byte, 255> request_context_{};
     std::size_t request_context_size_ = 0;
+    // The server's CertificateRequest (#47): its schemes and CA names, and the identity presented.
+    std::array<signature_scheme, 32> request_schemes_{};
+    std::size_t request_scheme_count_ = 0;
+    std::array<byte, 4096> request_cas_{};
+    std::array<std::span<const std::byte>, 32> request_ca_spans_{};
+    std::size_t request_ca_count_ = 0;
+    credentials client_identity_;
+    bool identity_decided_ = false;
     std::array<std::span<const std::byte>, max_chain> chain_{};
     std::size_t chain_count_ = 0;
     std::array<byte, max_handshake_message> certificate_{};
 
-    std::array<segment, 6> flight_{};
+    std::array<segment, 8> flight_{};
     std::size_t flight_count_ = 0, flight_index_ = 0, flight_offset_ = 0;
     detail::bounded_buffer<2048> scratch_;
 

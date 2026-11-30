@@ -120,6 +120,7 @@ using stdnet::tls::certificate;
 using stdnet::tls::cipher_suite;
 using stdnet::tls::credentials;
 using stdnet::tls::errc;
+using stdnet::tls::identity_challenge;
 using stdnet::tls::make_error_code;
 using stdnet::tls::name;
 using stdnet::tls::named_group;
@@ -134,6 +135,7 @@ using stdnet::tls::tls_category;
 using stdnet::tls::trust_request;
 using stdnet::tls::trust_verifier;
 #if defined(STDNET_LIB_TLS)
+using stdnet::tls::identity_request;
 using stdnet::tls::async_receive;
 using stdnet::tls::async_send;
 using stdnet::tls::basic_builtin_engine;

@@ -2,7 +2,7 @@
 // TLS client interoperability program (#33 phase 2), driven by tests/tls_client_interop.py against
 // `openssl s_server`.
 //
-//   tls_client taps|stream host port pin.pem alpn|- path
+//   tls_client taps|stream host port pin.pem alpn|- path [identity-cert.pem identity-key.pem]
 //
 // Connects with the built-in engine, authenticating the server by the public key of pin.pem,
 // sends `GET path HTTP/1.0`, and writes "alpn: <protocol>" then the response to standard output
@@ -34,12 +34,23 @@ struct options {
     net::tls::certificate pin;
     std::vector<std::string> alpn;
     std::string path;
+    net::tls::credentials identity; // presented through the identity challenge (#47), if set
+    std::shared_ptr<int> asked = std::make_shared<int>(0);
 };
+
+// The identity challenge (#47): presents the configured identity, and counts the requests.
+net::tls::identity_challenge challenge(const options& o) {
+    return [identity = o.identity, asked = o.asked](const net::tls::identity_request&) {
+        ++*asked;
+        return ex::just(identity);
+    };
+}
 
 // Writes the negotiated protocol, sends the request and copies the response until close_notify.
 template <class Stream>
 ex::task<std::string> exchange(Stream& s, std::string_view alpn, const options& o) {
     std::string out = std::format("alpn: {}\n", alpn);
+    if (o.identity) out += std::format("identity asked: {}\n", *o.asked);
     const auto request = std::format("GET {} HTTP/1.0\r\nHost: {}\r\n\r\n", o.path, o.host);
     co_await net::async_send(s, net::buffer(std::string_view(request)));
     char buf[16384];
@@ -50,7 +61,8 @@ ex::task<std::string> exchange(Stream& s, std::string_view alpn, const options& 
 ex::task<std::string> run_taps(net::io_context::scheduler_type sch, const options& o) {
     net::preconnection pc(net::remote_endpoint().with_hostname(o.host).with_port(o.port),
                           net::transport_properties::reliable_stream(),
-                          net::security_parameters{}.pinned_server_certificate({o.pin}).alpn(o.alpn));
+                          o.identity ? net::security_parameters{}.pinned_server_certificate({o.pin}).alpn(o.alpn).identity_challenge(challenge(o))
+                                     : net::security_parameters{}.pinned_server_certificate({o.pin}).alpn(o.alpn));
     net::connection c = co_await net::initiate(sch, std::move(pc));
     auto out = co_await exchange(c, c.alpn(), o);
     c.close();
@@ -62,6 +74,7 @@ ex::task<std::string> run_stream(net::io_context::scheduler_type sch, const opti
     config->pinned_certificates = {o.pin};
     config->alpn = o.alpn;
     config->server_name = o.host;
+    if (o.identity) config->identity_challenge = challenge(o);
     tcp::socket socket(sch.context());
     auto endpoints = net::ip::resolve<tcp>(o.host, std::to_string(o.port));
     co_await net::async_connect(socket, endpoints.front());
@@ -82,7 +95,7 @@ std::string read_file(const char* path) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 7) return 2;
+    if (argc != 7 && argc != 9) return 2;
     options o;
     o.stream = std::string_view(argv[1]) == "stream";
     o.host = argv[2];
@@ -90,6 +103,7 @@ int main(int argc, char** argv) {
     o.pin = net::tls::certificate::from_pem(read_file(argv[4]));
     if (std::string_view(argv[5]) != "-") o.alpn = {argv[5]};
     o.path = argv[6];
+    if (argc == 9) o.identity = net::tls::credentials::from_pem(read_file(argv[7]), read_file(argv[8]));
 
     net::io_context ctx;
     auto guard = ctx.make_work_guard();

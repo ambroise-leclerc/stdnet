@@ -142,8 +142,10 @@ and resumes the sessions of its tickets (see [Resumption](#resumption-and-extern
 with an ECDSA P-256 certificate that accept ChaCha20-Poly1305 (an RSA-only server fails with
 `handshake_failure`). SNI carries `with_hostname` (or `engine_config::server_name`) unless it is an
 IP literal. A HelloRetryRequest may only add a cookie (x25519 is always offered with its share).
-With a session cache it keeps the tickets and resumes (no 0-RTT). When the server asks for a client
-certificate, the client answers with none. The server's chain is accepted up to 16 certificates
+When the server asks for a certificate, the client presents its ECDSA P-256 identity (if the
+server accepts `ecdsa_secp256r1_sha256`), chosen by the identity challenge or its local identity;
+otherwise an empty Certificate (see [Client certificates](#client-certificates)).
+With a session cache it keeps the tickets and resumes (no 0-RTT). The server's chain is accepted up to 16 certificates
 in a 16 KiB Certificate message.
 
 **Authenticating the server.** The built-in engine does **no Web PKI path validation**: no trust
@@ -304,6 +306,37 @@ TAPS layer against OpenSSL). On ESP32 it is the path to ESP-TLS and its hardware
 ECC; its footprint there, and on an RP2040, still has to be measured with the target SDKs (ESP-IDF,
 pico-sdk): the measurements below are those of the built-in engine.
 
+## Client certificates
+
+RFC 9622 §6.3.2 "Identity challenge callback" (#47), `<stdnet/tls/identity_challenge.hpp>`:
+
+```cpp
+auto sp = net::security_parameters{}.pinned_server_certificate({pin}).local_identity(client_id);
+auto sp2 = net::security_parameters{}.pinned_server_certificate({pin}).identity_challenge(
+    [&](const net::tls::identity_request& r) {          // the server asked for a certificate
+        return ex::just(wallet.pick(r.server_name, r.certificate_authorities));   // credentials, or {}
+    });
+```
+
+* A client presents a certificate only when the server asks (CertificateRequest): the credentials
+  the identity-challenge sender completes with, else its `local_identity`, else none (an empty
+  Certificate, which a server that requires one refuses: `certificate_required`).
+* The sender gets the server name, the signature schemes the server accepts and the CA names it
+  listed (`certificate_authorities`, often empty). It is asked once the server is authenticated (after
+  the trust decision), runs under the handshake deadline and can be stopped; `set_error` presents
+  none. It is not asked when the server does not ask, nor on a resumed handshake.
+* `tls::stream` takes it as `engine_config::identity_challenge`; the engine concept has
+  `identity_pending()`, `pending_identity_request()` and `provide_identity(credentials)`.
+
+| Engine | Local identity | Identity challenge |
+|---|---|---|
+| built-in | an ECDSA P-256 identity, if the server accepts `ecdsa_secp256r1_sha256` | yes |
+| OpenSSL | yes | yes (`SSL_set_cert_cb`, which suspends the handshake) |
+| mbedTLS | yes | no: `not_supported` (mbedTLS takes the certificate before the handshake) |
+| Schannel | no: `not_supported` | no |
+
+Servers request and verify client certificates with #48.
+
 ## Resumption and external PSK
 
 RFC 9622 §6.3.1 "Session cache options" and "Pre-shared key" (#46), `<stdnet/tls/session.hpp>`:
@@ -458,8 +491,7 @@ cleartext.
 
 ## Not implemented yet
 
-* The identity-challenge callback of RFC 9622 §6.3; client certificates (sending one, and asking
-  for one on a server).
+* Asking for a client certificate on a server (#48).
 * 0-RTT (early data): no replay protection; it would need an application-level opt-in.
 * Web PKI in the built-in engine (path building, names, dates): by design, it is the job of the
   OpenSSL and mbedTLS engines (and of the trust-verification sender for custom policies).

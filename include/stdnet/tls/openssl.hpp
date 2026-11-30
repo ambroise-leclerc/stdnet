@@ -332,6 +332,19 @@ public:
         close_written_ = true;
     }
 
+    // ---- identity (client, #47): OpenSSL's certificate callback suspends the handshake
+    bool identity_pending() const noexcept { return state_ == state::wait_identity; }
+    identity_request pending_identity_request() const noexcept {
+        return {config_ ? std::string_view(config_->server_name) : std::string_view{}, request_schemes_, request_cas_};
+    }
+    void provide_identity(const credentials& identity) noexcept {
+        if (state_ != state::wait_identity) return;
+        identity_decided_ = true;
+        state_ = state::handshake;
+        if (identity && !use_identity(*identity.native())) return fail(errc::invalid_credentials);
+        drive();
+    }
+
     // ---- trust: the trust-verification sender decides (client)
     bool trust_pending() const noexcept { return state_ == state::wait_trust; }
     void verified(bool accepted) noexcept {
@@ -359,7 +372,8 @@ public:
     tls::role role() const noexcept { return role_; }
     std::span<const std::span<const std::byte>> peer_certificates() const noexcept { return chain_; }
     bool wants_input() const noexcept {
-        return ssl_ && state_ != state::failed && state_ != state::wait_trust && !eof_ && app_begin_ == app_end_ && !peer_closed_;
+        return ssl_ && state_ != state::failed && state_ != state::wait_trust && state_ != state::wait_identity && !eof_ &&
+               app_begin_ == app_end_ && !peer_closed_;
     }
     bool close_sent() const noexcept { return close_written_ && out_begin_ == out_end_ && (!wbio_ || BIO_ctrl_pending(wbio_) == 0); }
 
@@ -381,7 +395,7 @@ public:
     SSL* native_handle() const noexcept { return ssl_; }
 
 private:
-    enum class state : unsigned char { idle, handshake, wait_trust, established, failed };
+    enum class state : unsigned char { idle, handshake, wait_trust, wait_identity, established, failed };
     using buffer = std::array<std::byte, staging_size>;
 
     void fail(errc e, bool = true) noexcept {
@@ -502,9 +516,44 @@ private:
         }
         SSL_set_verify(ssl_, SSL_VERIFY_PEER, nullptr);
         SSL_CTX_set_cert_verify_callback(ctx_, &openssl_engine::verify_certificate, nullptr);
+        // A client certificate (#47): the local identity, presented if the server asks, or the
+        // identity challenge, asked through the certificate callback (which suspends).
+        if (config_->identity_challenge) SSL_set_cert_cb(ssl_, &openssl_engine::client_certificate, this);
+        else if (config_->identity && !use_identity(*config_->identity.native())) return fail(errc::invalid_credentials), false;
         offer_cached_session();
         SSL_set_connect_state(ssl_);
         return true;
+    }
+
+    // Client: the server asked for a certificate; the identity challenge decides (#47).
+    static int client_certificate(SSL* ssl, void* arg) {
+        auto* self = static_cast<openssl_engine*>(arg);
+        if (self->identity_decided_) return 1;
+        try {
+            self->request_schemes_.clear();
+            const int count = SSL_get_sigalgs(ssl, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
+            for (int i = 0; i < count; ++i) {
+                unsigned char hash = 0, signature = 0;
+                SSL_get_sigalgs(ssl, i, nullptr, nullptr, nullptr, &signature, &hash);
+                self->request_schemes_.push_back(static_cast<signature_scheme>(hash << 8 | signature));
+            }
+            self->request_ca_der_.clear();
+            self->request_cas_.clear();
+            if (const STACK_OF(X509_NAME)* names = SSL_get0_peer_CA_list(ssl)) {
+                for (int i = 0; i < sk_X509_NAME_num(names); ++i) {
+                    const int size = i2d_X509_NAME(sk_X509_NAME_value(names, i), nullptr);
+                    if (size <= 0) continue;
+                    auto& der = self->request_ca_der_.emplace_back(static_cast<std::size_t>(size));
+                    auto* p = reinterpret_cast<unsigned char*>(der.data());
+                    i2d_X509_NAME(sk_X509_NAME_value(names, i), &p);
+                }
+                for (const auto& der : self->request_ca_der_) self->request_cas_.emplace_back(der);
+            }
+        } catch (...) {
+            return 0;
+        }
+        self->state_ = state::wait_identity;
+        return -1; // suspended: SSL_ERROR_WANT_X509_LOOKUP
     }
 
     // ---- resumption and external PSK (#46)
@@ -653,13 +702,14 @@ private:
     }
 
     void drive() noexcept {
-        if (!ssl_ || state_ == state::failed || state_ == state::idle || state_ == state::wait_trust) return;
+        if (!ssl_ || state_ == state::failed || state_ == state::idle || state_ == state::wait_trust || state_ == state::wait_identity) return;
         if (state_ == state::handshake) {
             ERR_clear_error();
             const int r = SSL_do_handshake(ssl_);
             if (r != 1) {
                 const int code = SSL_get_error(ssl_, r);
                 if (code == SSL_ERROR_WANT_READ) return;
+                if (code == SSL_ERROR_WANT_X509_LOOKUP && state_ == state::wait_identity) return; // the challenge decides
                 return fail_from(r);
             }
             const unsigned char* protocol = nullptr;
@@ -849,6 +899,10 @@ private:
     std::string alpn_;
     std::vector<std::vector<std::byte>> chain_der_;
     std::vector<std::span<const std::byte>> chain_;
+    bool identity_decided_ = false;                     // #47
+    std::vector<signature_scheme> request_schemes_;
+    std::vector<std::vector<std::byte>> request_ca_der_;
+    std::vector<std::span<const std::byte>> request_cas_;
 };
 
 static_assert(engine<openssl_engine>);

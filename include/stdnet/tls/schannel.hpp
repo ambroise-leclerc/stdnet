@@ -136,7 +136,7 @@ public:
         const auto known = [](protocol_version v) { return v == protocol_version::tls1_2 || v == protocol_version::tls1_3; };
         // No external PSK either (#46): Schannel offers none.
         return (c.protocols.empty() || std::ranges::any_of(c.protocols, known)) && c.cipher_suites.empty() &&
-               c.groups.empty() && c.signature_algorithms.empty() && !c.psk;
+               c.groups.empty() && c.signature_algorithms.empty() && !c.psk && !c.identity && !c.identity_challenge; // no client certificate (#47)
     }
 
     static bool can_authenticate_server(const engine_config& c) noexcept {
@@ -276,6 +276,10 @@ public:
     named_group negotiated_group() const noexcept { return handshake_complete() ? negotiated_.group : named_group::none; }
     // Schannel resumes within one credentials handle; each engine has its own (#46): never.
     bool resumed() const noexcept { return false; }
+    // No client certificate (#47): supports() refuses an identity or a challenge.
+    bool identity_pending() const noexcept { return false; }
+    identity_request pending_identity_request() const noexcept { return {}; }
+    void provide_identity(const credentials&) noexcept {}
     bool wants_input() const noexcept {
         return in_ && state_ != state::idle && state_ != state::failed && state_ != state::wait_trust && !eof_ &&
                app_size_ == 0 && !peer_closed_ && in_end_ != in_->size();

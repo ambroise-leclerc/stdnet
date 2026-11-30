@@ -20,6 +20,9 @@
 #include "../config.hpp"
 #include "../scheduler.hpp"
 #include "trust_verifier.hpp"
+#if defined(STDNET_LIB_TLS)
+#include "identity_challenge.hpp"
+#endif
 
 #include <exception>
 #include <memory>
@@ -85,5 +88,68 @@ template <class Fn>
     requires(!std::same_as<std::remove_cvref_t<Fn>, trust_verifier> && std::is_invocable_v<const std::decay_t<Fn>&, const trust_request&>)
 trust_verifier::trust_verifier(Fn&& fn)
     : impl_(std::make_shared<const detail::trust_model<std::decay_t<Fn>>>(std::forward<Fn>(fn))) {}
+
+#if defined(STDNET_LIB_TLS)
+// ---- the identity-challenge callback (RFC 9622 §6.3.2, #47): the same machinery, a sender of
+// tls::credentials instead of bool.
+namespace detail {
+
+struct identity_target {
+    virtual void identity_value(credentials identity) noexcept = 0;
+    virtual void identity_stopped() noexcept = 0;
+    virtual ex::inplace_stop_token identity_stop_token() const noexcept = 0;
+    virtual io_context& identity_context() const noexcept = 0;
+
+protected:
+    ~identity_target() = default;
+};
+
+struct identity_env {
+    identity_target* target;
+    ex::inplace_stop_token query(ex::get_stop_token_t) const noexcept { return target->identity_stop_token(); }
+    io_context::scheduler_type query(ex::get_scheduler_t) const noexcept { return target->identity_context().get_scheduler(); }
+};
+
+struct identity_receiver {
+    using receiver_concept = ex::receiver_t;
+    identity_target* target;
+    void set_value(credentials identity) && noexcept { target->identity_value(std::move(identity)); }
+    template <class E>
+    void set_error(E&&) && noexcept {
+        target->identity_value({}); // no identity
+    }
+    void set_stopped() && noexcept { target->identity_stopped(); }
+    identity_env get_env() const noexcept { return {target}; }
+};
+
+template <class Fn>
+struct identity_model final : identity_challenge::interface {
+    using sender_type = std::invoke_result_t<const Fn&, const identity_request&>;
+    using state_type = decltype(ex::connect(std::declval<sender_type>(), std::declval<identity_receiver>()));
+
+    struct operation final : identity_operation {
+        state_type state;
+        operation(sender_type&& s, identity_receiver r) : state(ex::connect(std::move(s), std::move(r))) {}
+        void start() noexcept override { ex::start(state); }
+    };
+
+    template <class F>
+    explicit identity_model(F&& f) : fn(std::forward<F>(f)) {}
+
+    std::unique_ptr<identity_operation> connect(const identity_request& request, identity_target& target) const override {
+        return std::make_unique<operation>(fn(request), identity_receiver{&target});
+    }
+
+    Fn fn;
+};
+
+} // namespace detail
+
+template <class Fn>
+    requires(!std::same_as<std::remove_cvref_t<Fn>, identity_challenge> &&
+             std::is_invocable_v<const std::decay_t<Fn>&, const identity_request&>)
+identity_challenge::identity_challenge(Fn&& fn)
+    : impl_(std::make_shared<const detail::identity_model<std::decay_t<Fn>>>(std::forward<Fn>(fn))) {}
+#endif
 
 } // namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls
