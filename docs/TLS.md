@@ -203,10 +203,12 @@ engine loads it (`SSL_check_private_key`).
 
 **Encrypted keys.** `credentials::from_pem(chain, key, passphrase)` takes an `ENCRYPTED PRIVATE KEY`
 (PKCS#8 with PBES2, as `openssl pkcs8 -topk8 -v2 aes-256-cbc` writes it). The key is decrypted
-once, when the credentials are loaded, by the library of the OpenSSL or mbedTLS engine: including
-`<stdnet/tls/openssl.hpp>` or `<stdnet/tls/mbedtls.hpp>` registers it. The built-in engine has no
-decryption of its own: without one of those headers, or with a wrong passphrase, the result is
-`invalid_credentials`. The decrypted key lives in the credentials (wiped when they are destroyed).
+once, when the credentials are loaded, by the library of the OpenSSL or mbedTLS engine: the
+configured engine's (`STDNET_TLS_ENGINE`) directly, whatever the initialisation order; otherwise
+the one whose header (`<stdnet/tls/openssl.hpp>`, `<stdnet/tls/mbedtls.hpp>`) the program
+includes, which registers it during dynamic initialisation (load such keys once `main` has
+started). The built-in engine has no decryption of its own: without either library, or with a
+wrong passphrase, the result is `invalid_credentials`. The decrypted key lives in the credentials (wiped when they are destroyed).
 
 **Keys in hardware.** `credentials::from_signer(chain_pem, signer)` takes, in place of the private
 key, a `p256_signer`: a callable that signs a SHA-256 digest with the ECDSA P-256 key of a secure
@@ -633,6 +635,66 @@ cleartext.
 * Measurements of the mbedTLS engine on ESP32 and RP2040 hardware with ESP-IDF and pico-sdk, and
   of the built-in engine on Xtensa.
 * An external audit; side channels other than timing (power, electromagnetic, faults).
+
+## Conformance and interoperability (#53)
+
+The CI workflow `TLS interop` (`.github/workflows/interop.yml`) runs on the pull requests that
+touch TLS, on every push to develop and nightly. Its scripts are in `tests/interop/`.
+
+**Interoperability matrix** (`matrix.py`). The built-in server (`tests/tls_server.cpp`) against
+each peer's TLS 1.3 client, and the built-in client (`tests/tls_client.cpp`) against each peer's
+server. The peer restricts itself to one suite and one group, so the combination is the one the
+handshake negotiates:
+
+| Peer | Suites | Groups |
+|---|---|---|
+| Go `crypto/tls` (`tests/interop/go/peer.go`) | the peer's choice (Go does not let TLS 1.3 suites be chosen) | x25519, secp256r1 |
+| GnuTLS (`gnutls-cli`, `gnutls-serv`) | ChaCha20-Poly1305, AES-128-GCM | x25519, secp256r1 |
+| BoringSSL (`bssl`, pinned commit) | the peer's choice | x25519, P-256 |
+| wolfSSL (example programs, pinned release) | ChaCha20-Poly1305, AES-128-GCM | the peer's choice |
+| rustls (`tlsclient-mio`, `tlsserver-mio`, pinned release) | ChaCha20-Poly1305, AES-128-GCM | the peer's choice |
+| NSS (`tstclnt`, `selfserv`; Fedora container) | ChaCha20-Poly1305, AES-128-GCM | x25519, P256 |
+
+Every combination is expected to pass (`EXPECTED_FAILURES` is empty); the job's summary holds the
+table. Go was also run locally, in both directions and with both groups.
+
+**Conformance** (`tlsfuzzer.py`). tlsfuzzer's TLS 1.3 scripts (pinned commit, with tlslite-ng)
+against the built-in server, which has a session cache and an external PSK so that the
+resumption and PSK scripts apply. The scripts are written for an RSA server: a bootstrap
+(`tlsfuzzer_bootstrap.py`) puts `ecdsa_secp256r1_sha256` in place of the last scheme of the
+modern RSA lists, keeping every length and offset (the scripts pad to exact sizes and fuzz bytes at
+fixed positions). A script passes when its failing cases all match a documented expected failure:
+TLS 1.2, AES-256-GCM and CCM, x448, P-384 and P-521, FFDHE, ClientHellos above
+`STDNET_TLS_MAX_HANDSHAKE` (16 KiB, `decode_error`), and repeated change_cipher_spec records (RFC
+8446 §5 has a receiver drop each one received before the peer's Finished; tlsfuzzer expects the
+second to be refused). The scripts for what the engine does not implement (certificate
+compression, post-handshake authentication, RSA or EdDSA servers, ML-KEM, psk_ke, obsolete curves)
+are listed as not applicable with their reason. Running them found and fixed (#53):
+
+* an empty Handshake or Alert record answered with `decode_error` instead of
+  `unexpected_message` (RFC 8446 §5.1, §5.4);
+* a TLSInnerPlaintext of more than 2^14 + 1 bytes (content, type and padding) accepted when its
+  content fits in 2^14: now `record_overflow`;
+* a ClientHello with more than 128 extensions refused: any number of unknown extensions is now
+  ignored, and duplicates are refused for the types the engine reads;
+* an unprotected application_data record during the handshake answered with `protocol_version`
+  (its record version) or `decode_error` (zero length) instead of `unexpected_message`;
+* a ClientHello offering a PSK without `signature_algorithms` refused with `missing_extension`:
+  RFC 8446 §9.2 requires that extension only without `pre_shared_key`; the engine now requires it
+  only when no PSK is agreed.
+
+Two deliberate differences remain, documented with the scripts: a client that lists no
+`psk_key_exchange_modes` the engine supports (psk_dhe_ke) gets no NewSessionTicket (RFC 8446
+§4.2.9: it could not use it), and repeated change_cipher_spec records are dropped (see above).
+
+**Public servers** (`public_servers.py`, nightly). The built-in client, accepting any chain
+through its trust-verification sender (the built-in engine has no Web PKI), against twenty public
+HTTPS servers (CDNs, cloud front ends, server stacks, several with RSA certificates). Locally,
+every one completed a TLS 1.3 handshake and answered; four end without close_notify, which the
+report notes.
+
+**Long fuzzing** (nightly). An hour of libFuzzer on `tests/fuzz/fuzz_tls.cpp`, whose corpus is
+kept between runs; a crash uploads its input. CI's own run stays at 60 seconds.
 
 ## Tests
 

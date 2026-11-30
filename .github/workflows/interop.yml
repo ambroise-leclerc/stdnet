@@ -111,7 +111,7 @@ jobs:
       - name: TLS 1.3 conformance
         run: |
           ~/venv/bin/python tests/interop/tlsfuzzer.py --server build/tests/stdnet_tls_server --fixtures tests/fixtures/tls \
-            --tlsfuzzer ~/tlsfuzzer --markdown tlsfuzzer.md
+            --tlsfuzzer ~/tlsfuzzer --markdown tlsfuzzer.md ${{ github.event_name == 'schedule' && '--long' || '' }}
       - if: always()
         run: cat tlsfuzzer.md >> "$GITHUB_STEP_SUMMARY" || true
 

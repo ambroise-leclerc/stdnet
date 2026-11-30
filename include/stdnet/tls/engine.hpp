@@ -587,8 +587,6 @@ private:
         if (!read_encrypted_) {
             if (type == detail::application_data && early_skip_ != 0) return skip_early(payload.size());
             early_skip_ = 0; // rejected early data can only precede a ClientHello
-            // RFC 8446 §5.1: no zero-length Handshake or Alert fragment, as protected (§5.4).
-            if (payload.empty() && (type == detail::handshake_record || type == detail::alert)) return fail(errc::unexpected_message);
             if (type == detail::alert) return on_alert(payload);
             if (type != detail::handshake_record) return fail(errc::unexpected_message);
             return on_handshake_fragment(payload);
@@ -859,6 +857,8 @@ private:
         }
         if (psk_index < 0 && !id) // a PSK-only server and no PSK agreed, or a name it has no identity for
             return fail(!config_->identities.empty() ? errc::unrecognized_name : errc::handshake_failure); // a name, or none, not served
+        // No PSK agreed: the certificate signs, so the client must have offered its scheme (#53).
+        if (psk_index < 0 && !hello.ecdsa) return fail(hello.signature_algorithms ? errc::handshake_failure : errc::missing_extension);
         resumed_ = psk_index >= 0;
         // Tickets only for the modes the client listed (RFC 8446 §4.2.9), and not when client
         // certificates are asked for (#48).

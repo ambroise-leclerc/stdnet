@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // TLS interoperability test server (#33), driven by tests/tls_interop.py with OpenSSL clients.
 //
-//   tls_server cert.pem key.pem taps|stream timeout_ms max_handshakes
+//   tls_server cert.pem key.pem taps|stream timeout_ms max_handshakes [tickets] [psk=IDENTITY:HEX]
 //
+// tickets: a session cache (resumption tickets, #46); psk=: an external PSK (#46). Both serve
+// tlsfuzzer's resumption and PSK scripts (#53).
 // Prints the port, then serves on four threads until standard input closes. GET / answers a short body, GET /big
 // one MiB, POST answers the number of body bytes received. Connection failures are written to
 // standard error as "connection: <message>".
@@ -13,6 +15,7 @@
 #include <format>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -109,8 +112,26 @@ std::string read_file(const char* path) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 6) return 2;
+    if (argc < 6) return 2;
     auto identity = net::tls::credentials::from_pem(read_file(argv[1]), read_file(argv[2]));
+    std::optional<net::tls::session_cache> cache;
+    net::tls::pre_shared_key psk;
+    for (int i = 6; i < argc; ++i) {
+        const std::string_view option = argv[i];
+        if (option == "tickets") {
+            cache.emplace();
+        } else if (option.starts_with("psk=") && option.find(':') != option.npos) {
+            const auto colon = option.find(':');
+            psk.identity = std::string(option.substr(4, colon - 4));
+            for (auto hex = option.substr(colon + 1); hex.size() >= 2; hex.remove_prefix(2)) {
+                unsigned value = 0;
+                std::from_chars(hex.data(), hex.data() + 2, value, 16);
+                psk.key.push_back(static_cast<std::byte>(value));
+            }
+        } else {
+            return 2;
+        }
+    }
     const bool stream_mode = std::string_view(argv[3]) == "stream";
     const std::chrono::milliseconds timeout(std::stoi(argv[4]));
     const auto max_handshakes = static_cast<std::size_t>(std::stoi(argv[5]));
@@ -124,17 +145,21 @@ int main(int argc, char** argv) {
         auto config = std::make_shared<net::tls::engine_config>();
         config->identity = identity;
         config->alpn = {"http/1.1"};
+        if (cache) config->sessions = cache->native();
+        config->psk = psk;
         acc.emplace(ctx, tcp::endpoint(net::ip::address_v4::loopback(), 0));
         std::cout << acc->local_endpoint().port() << std::endl;
         ex::spawn(ex::starts_on(sch, log_errors(stream_loop(*acc, config, timeout, scope, sch))), scope.get_token());
     } else {
+        auto sp = net::security_parameters{}
+                      .local_identity(identity)
+                      .alpn({"http/1.1"})
+                      .handshake_timeout(timeout)
+                      .max_concurrent_handshakes(max_handshakes);
+        if (cache) sp.session_cache(*cache);
+        if (psk) sp.pre_shared_key(psk);
         l.emplace(net::listen(ctx, net::preconnection(net::local_endpoint().with_address(net::ip::address_v4::loopback()),
-                                                      net::transport_properties::reliable_stream(),
-                                                      net::security_parameters{}
-                                                          .local_identity(identity)
-                                                          .alpn({"http/1.1"})
-                                                          .handshake_timeout(timeout)
-                                                          .max_concurrent_handshakes(max_handshakes))));
+                                                      net::transport_properties::reliable_stream(), std::move(sp))));
         std::cout << l->local_port() << std::endl;
         ex::spawn(ex::starts_on(sch, log_errors(taps_loop(*l, scope, sch))), scope.get_token());
     }

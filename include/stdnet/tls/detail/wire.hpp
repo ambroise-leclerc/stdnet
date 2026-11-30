@@ -135,6 +135,8 @@ struct client_hello {
     // pre_shared_key (RFC 8446 §4.2.11, #46): the identities and the binders, and the offset in
     // the message of the binders list (its length prefix), where the truncated ClientHello that the
     // binders sign ends. psk_dhe: psk_key_exchange_modes offers psk_dhe_ke.
+    bool signature_algorithms = false; // the extension is present (it may not be, with a PSK: #53)
+    bool ecdsa = false;                // it offers ecdsa_secp256r1_sha256, the scheme the server signs with
     view suites;      // cipher_suites, validated (#50)
     view server_name; // server_name (RFC 6066), the host_name entry, empty if absent (#49)
     view psk_identities;
@@ -281,9 +283,13 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
             invariant.update(encoded.first(encoded.size() - extensions.remaining.size()));
     }
     if (!supports_tls13) return errc::protocol_version;
-    if (!has(13) || !has(51)) return errc::missing_extension;
-    if (!offered_suite || !signature || !supported_group) return errc::handshake_failure;
+    // signature_algorithms may be left out when a PSK is offered (RFC 8446 §9.2, tlsfuzzer's
+    // psk_dhe_ke, #53): the engine then requires a PSK it accepts.
     const bool has_psk = has(41);
+    if ((!has(13) && !has_psk) || !has(51)) return errc::missing_extension;
+    if (!offered_suite || (!signature && !has_psk) || !supported_group) return errc::handshake_failure;
+    result.signature_algorithms = has(13);
+    result.ecdsa = signature;
     if (has_psk && !has(45)) return errc::missing_extension;
     if (result.early_data && (retry || !has_psk)) return errc::illegal_parameter;
     reader keys{shares};
@@ -340,10 +346,12 @@ inline errc parse_record_header(view header, bool encrypted, record_header_info&
     if (encrypted && out.type == application_data && version != 0x0303) return errc::protocol_version;
     const auto limit = encrypted && out.type == application_data ? max_body : std::min(max_plaintext, max_body);
     if (out.size > limit) return errc::record_overflow;
-    // Zero-length application data is allowed (RFC 8446 §5.1): unprotected, the engine refuses it
-    // as unexpected_message (tlsfuzzer's zero-length-data, #53); protected, it cannot hold a tag.
-    if ((out.size == 0 && (encrypted || out.type != application_data)) ||
-        (encrypted && out.type == application_data && out.size < record_overhead))
+    // RFC 8446 §5.1: no zero-length Handshake or Alert fragment (unexpected_message, as protected
+    // ones are by §5.4, #53). Zero-length application data is allowed: unprotected, the engine
+    // refuses it as unexpected_message (tlsfuzzer's zero-length-data); protected, it cannot hold a
+    // tag (decode_error).
+    if (out.size == 0 && (out.type == handshake_record || out.type == alert)) return errc::unexpected_message;
+    if ((out.size == 0 && encrypted) || (encrypted && out.type == application_data && out.size < record_overhead))
         return errc::decode_error;
     return no_error;
 }
