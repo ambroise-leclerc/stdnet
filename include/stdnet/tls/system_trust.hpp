@@ -130,20 +130,29 @@ inline bool root_for_server_authentication(PCCERT_CONTEXT c) noexcept {
 }
 #endif
 
-// Whether the platform explicitly distrusts this certificate (DER), whatever its place in a
-// chain: on Windows, the Disallowed store; elsewhere, distrust is expressed by leaving the root
-// out of the bundle, so nothing more is checked. A Web PKI validation built on
-// system_trust_anchors() checks every certificate of the chain with it (the OpenSSL engine does).
+// Whether the platform refuses this certificate (DER) in a TLS server's chain, whatever its place
+// in it: on Windows, a certificate of the Disallowed store, or one of the ROOT store whose usages an
+// administrator restricted away from server authentication; elsewhere, distrust is expressed by
+// leaving the root out of the bundle, so nothing more is checked. A Web PKI validation that may
+// trust roots from other sources than system_trust_anchors() (OpenSSL's own locations) checks every
+// certificate of the chain with it (the OpenSSL engine does).
 inline bool system_distrusts(std::span<const std::byte> der) noexcept {
 #if defined(_WIN32)
     static const HCERTSTORE disallowed = CertOpenSystemStoreW(0, L"Disallowed"); // for the process
-    if (!disallowed || der.empty()) return false;
+    static const HCERTSTORE roots = CertOpenSystemStoreW(0, L"ROOT");
+    if (der.empty()) return false;
     PCCERT_CONTEXT c = CertCreateCertificateContext(X509_ASN_ENCODING, reinterpret_cast<const BYTE*>(der.data()),
                                                     static_cast<DWORD>(der.size()));
     if (!c) return false;
-    const bool distrusted = in_disallowed(disallowed, c);
+    bool refused = in_disallowed(disallowed, c);
+    if (!refused && roots) {
+        if (PCCERT_CONTEXT entry = CertFindCertificateInStore(roots, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_EXISTING, c, nullptr)) {
+            refused = !root_for_server_authentication(entry); // the usages are a property of the store entry
+            CertFreeCertificateContext(entry);
+        }
+    }
     CertFreeCertificateContext(c);
-    return distrusted;
+    return refused;
 #else
     (void)der;
     return false;
