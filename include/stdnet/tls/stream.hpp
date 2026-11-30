@@ -23,7 +23,8 @@
 #include "../error.hpp"
 #include "../scheduler.hpp"
 #include "../senders.hpp"
-#include "engine.hpp"
+#include "default_engine.hpp"
+#include "trust.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -78,7 +79,7 @@ struct stream_state {
 } // namespace detail
 
 // [net.tls.stream.class]
-template <class Stream, engine Engine = builtin_engine>
+template <class Stream, engine Engine = default_engine>
 class stream {
 public:
     using next_layer_type = Stream;

@@ -109,7 +109,8 @@ inline void carry_poly(poly_limbs& value) noexcept {
         value[i + 1] += value[i] >> 26;
         value[i] &= poly_mask;
     }
-    value[0] += 5 * (value[4] >> 26);
+    const auto carry = value[4] >> 26;
+    value[0] += carry + value_barrier(carry << 2); // 5 * carry, without a multiplication (multiply_wide)
     value[4] &= poly_mask;
 }
 
@@ -142,6 +143,8 @@ inline tag poly_tag(const digest& key, const nonce& iv, view aad, view ciphertex
     for (const auto i : {3u, 7u, 11u, 15u}) one_time_key[i] &= 15;
     for (const auto i : {4u, 8u, 12u}) one_time_key[i] &= 252;
     auto r = unpack(one_time_key.data());
+    poly_limbs r5; // 5r: the radix makes the products that wrap around worth five times more
+    for (std::size_t i = 0; i != 5; ++i) r5[i] = r[i] + value_barrier(r[i] << 2);
     poly_limbs h{};
     const auto absorb = [&](const byte* data) {
         const auto m = unpack(data);
@@ -149,7 +152,11 @@ inline tag poly_tag(const digest& key, const nonce& iv, view aad, view ciphertex
         h[4] += 1u << 24;
         poly_limbs product{};
         for (std::size_t i = 0; i != 5; ++i)
-            for (std::size_t j = 0; j != 5; ++j) product[(i + j) % 5] += h[i] * r[j] * (i + j < 5 ? 1u : 5u);
+            for (std::size_t j = 0; j != 5; ++j) {
+                // No division (a Cortex-M UDIV takes an operand-dependent time); limbs below 2^32.
+                const auto k = i + j;
+                product[k < 5 ? k : k - 5] += multiply_wide(static_cast<std::uint32_t>(h[i]), static_cast<std::uint32_t>(k < 5 ? r[j] : r5[j]));
+            }
         h = product;
         carry_poly(h);
         carry_poly(h); // the first carry leaves only limb 0 potentially wide
@@ -175,8 +182,14 @@ inline tag poly_tag(const digest& key, const nonce& iv, view aad, view ciphertex
 
     tag result;
     unsigned pad_carry = 0;
+    // Byte i of the tag starts at bit 8i: limb 8i / 26, offset 8i % 26 (computed at compile time).
+    static constexpr auto split = [] {
+        std::array<std::array<unsigned char, 2>, 16> s{};
+        for (unsigned i = 0; i != s.size(); ++i) s[i] = {static_cast<unsigned char>(8 * i / 26), static_cast<unsigned char>(8 * i % 26)};
+        return s;
+    }();
     for (unsigned i = 0; i != result.size(); ++i) {
-        const auto index = 8 * i / 26, offset = 8 * i % 26;
+        const unsigned index = split[i][0], offset = split[i][1];
         const auto pair = h[index] | (index < 4 ? h[index + 1] << 26 : 0);
         pad_carry += static_cast<byte>(pair >> offset) + unsigned{one_time_key[16 + i]};
         result[i] = static_cast<byte>(pad_carry);
@@ -184,6 +197,7 @@ inline tag poly_tag(const digest& key, const nonce& iv, view aad, view ciphertex
     }
     wipe(one_time_key.data(), one_time_key.size());
     wipe(r.data(), sizeof(r));
+    wipe(r5.data(), sizeof(r5));
     wipe(h.data(), sizeof(h));
     return result;
 }
@@ -337,12 +351,17 @@ inline der_signature sign(std::span<const byte, 32> key, const digest& message_h
         v = {hmac(mac, {v})};
         auto k = decode(v);
         erase erase_nonce{k};
-        if (F::valid_scalar(k)) {
-            const auto x = F::reduce(p256_base(k)[0]);
+        // A candidate outside [1, n - 1] is rejected (probability 2^-32): that it was is public.
+        bool valid = F::valid_scalar(k);
+        STDNET_TLS_DECLASSIFY(&valid, sizeof(valid));
+        if (valid) {
+            auto x = F::reduce(p256_base(k)[0]);
+            STDNET_TLS_DECLASSIFY(&x, sizeof(x)); // r: part of the signature
             auto sum = F::add(z, F::multiply(F::enter(x), scalar));
             erase erase_sum{sum};
             auto y = F::leave(F::multiply(F::invert(F::enter(k)), sum));
             erase erase_result{y};
+            STDNET_TLS_DECLASSIFY(&y, sizeof(y)); // s: part of the signature
             if (nonzero(x) && nonzero(y)) {
                 const auto r = encode(x), s = encode(y);
                 der_signature out{{0x30, 0}, 2};

@@ -128,12 +128,19 @@ using stdnet::tls::trust_verifier;
 #if defined(STDNET_LIB_TLS)
 using stdnet::tls::async_receive;
 using stdnet::tls::async_send;
+using stdnet::tls::basic_builtin_engine;
 using stdnet::tls::builtin_engine;
+using stdnet::tls::default_engine;
 using stdnet::tls::engine;
 using stdnet::tls::engine_config;
 using stdnet::tls::random_source;
 using stdnet::tls::server_engine;
 using stdnet::tls::system_random;
+#if STDNET_TLS_ENGINE_ID == 2
+using stdnet::tls::openssl_engine;
+#elif STDNET_TLS_ENGINE_ID == 3
+using stdnet::tls::mbedtls_engine;
+#endif
 #endif
 } // namespace stdnet::tls
 

@@ -19,26 +19,17 @@
 
 #include "../config.hpp"
 #include "../scheduler.hpp"
+#include "trust_verifier.hpp"
 
-#include <cstddef>
 #include <exception>
 #include <memory>
-#include <span>
-#include <string_view>
 #include <type_traits>
 #include <utility>
 
 namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls {
 
-// What a trust verification is given.
-struct trust_request {
-    std::string_view server_name;                             // the name the client asked for (may be empty)
-    std::span<const std::span<const std::byte>> certificates; // DER, leaf first, as sent by the server
-};
-
 namespace detail {
 
-// The handshake waiting for a trust decision (implemented by the adaptors).
 struct trust_target {
     virtual void trust_value(bool accepted) noexcept = 0;
     virtual void trust_stopped() noexcept = 0;
@@ -47,12 +38,6 @@ struct trust_target {
 
 protected:
     ~trust_target() = default;
-};
-
-// A started verification: the connected sender, kept until the handshake operation ends.
-struct trust_operation {
-    virtual ~trust_operation() = default;
-    virtual void start() noexcept = 0;
 };
 
 struct trust_env {
@@ -73,58 +58,32 @@ struct trust_receiver {
     trust_env get_env() const noexcept { return {target}; }
 };
 
-} // namespace detail
+template <class Fn>
+struct trust_model final : trust_verifier::interface {
+    using sender_type = std::invoke_result_t<const Fn&, const trust_request&>;
+    using state_type = decltype(ex::connect(std::declval<sender_type>(), std::declval<trust_receiver>()));
 
-// A type-erased trust-verification callable: trust_request -> sender of bool. Cheap to copy.
-class trust_verifier {
-public:
-    trust_verifier() = default; // empty: no verification
+    struct operation final : trust_operation {
+        state_type state;
+        operation(sender_type&& s, trust_receiver r) : state(ex::connect(std::move(s), std::move(r))) {}
+        void start() noexcept override { ex::start(state); }
+    };
 
-    template <class Fn>
-        requires(!std::same_as<std::remove_cvref_t<Fn>, trust_verifier> && std::is_invocable_v<const std::decay_t<Fn>&, const trust_request&>)
-    trust_verifier(Fn&& fn) : impl_(std::make_shared<const model<std::decay_t<Fn>>>(std::forward<Fn>(fn))) {}
+    template <class F>
+    explicit trust_model(F&& f) : fn(std::forward<F>(f)) {}
 
-    explicit operator bool() const noexcept { return impl_ != nullptr; }
-
-    // Implementation detail used by the adaptors: invokes the callable and connects its sender to
-    // the target. Returns null if that failed (an exception, or no verifier): a rejection.
-    std::unique_ptr<detail::trust_operation> connect(const trust_request& request, detail::trust_target& target) const noexcept {
-        if (!impl_) return nullptr;
-        try {
-            return impl_->connect(request, target);
-        } catch (...) {
-            return nullptr;
-        }
+    std::unique_ptr<trust_operation> connect(const trust_request& request, trust_target& target) const override {
+        return std::make_unique<operation>(fn(request), trust_receiver{&target});
     }
 
-private:
-    struct interface {
-        virtual ~interface() = default;
-        virtual std::unique_ptr<detail::trust_operation> connect(const trust_request&, detail::trust_target&) const = 0;
-    };
-
-    template <class Fn>
-    struct model final : interface {
-        using sender_type = std::invoke_result_t<const Fn&, const trust_request&>;
-        using state_type = decltype(ex::connect(std::declval<sender_type>(), std::declval<detail::trust_receiver>()));
-
-        struct operation final : detail::trust_operation {
-            state_type state;
-            operation(sender_type&& s, detail::trust_receiver r) : state(ex::connect(std::move(s), std::move(r))) {}
-            void start() noexcept override { ex::start(state); }
-        };
-
-        template <class F>
-        explicit model(F&& f) : fn(std::forward<F>(f)) {}
-
-        std::unique_ptr<detail::trust_operation> connect(const trust_request& request, detail::trust_target& target) const override {
-            return std::make_unique<operation>(fn(request), detail::trust_receiver{&target});
-        }
-
-        Fn fn;
-    };
-
-    std::shared_ptr<const interface> impl_;
+    Fn fn;
 };
+
+} // namespace detail
+
+template <class Fn>
+    requires(!std::same_as<std::remove_cvref_t<Fn>, trust_verifier> && std::is_invocable_v<const std::decay_t<Fn>&, const trust_request&>)
+trust_verifier::trust_verifier(Fn&& fn)
+    : impl_(std::make_shared<const detail::trust_model<std::decay_t<Fn>>>(std::forward<Fn>(fn))) {}
 
 } // namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls

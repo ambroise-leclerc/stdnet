@@ -10,7 +10,8 @@
 //
 // Built-in engine profile (extracted from WebFront, see docs/TLS.md): TLS 1.3 only,
 // TLS_CHACHA20_POLY1305_SHA256, x25519, ecdsa_secp256r1_sha256, HelloRetryRequest, KeyUpdate,
-// close_notify, middlebox-compatibility change_cipher_spec, ALPN from the configuration. Server:
+// close_notify, middlebox-compatibility change_cipher_spec, ALPN from the configuration, record
+// size limit (RFC 8449, the limit set by STDNET_TLS_MAX_RECORD). Server:
 // SNI ignored, no resumption, no 0-RTT (offered early data is skipped), no client certificates.
 // Client: SNI from the configuration, the server authenticated by a pinned public key and/or the
 // trust-verification sender (no Web PKI path validation), session tickets ignored, an empty
@@ -19,8 +20,9 @@
 #pragma once
 
 #include "credentials.hpp"
-#include "trust.hpp"
+#include "trust_verifier.hpp"
 
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <memory>
@@ -36,11 +38,12 @@
 #if defined(_MSC_VER)
 #pragma comment(lib, "bcrypt")
 #endif
-#else
+#elif defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <sys/random.h>
 #endif
+#define STDNET_DETAIL_GETENTROPY 1
 #endif
 
 namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls {
@@ -49,22 +52,35 @@ enum class role { client, server };
 
 // Customisation point for randomness: fills the span, returns false on failure. The default uses
 // the operating system (getentropy, BCryptGenRandom); embedded targets provide their own
-// (esp_fill_random, a TRNG...).
+// (esp_fill_random, a TRNG...): without an operating system the default always fails, and a
+// handshake fails with entropy_unavailable.
 using random_source = bool (*)(std::span<std::byte>) noexcept;
 
 inline bool system_random(std::span<std::byte> out) noexcept {
 #if defined(_WIN32)
     return BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(out.data()), static_cast<ULONG>(out.size()),
                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
-#else
+#elif defined(STDNET_DETAIL_GETENTROPY)
     while (!out.empty()) { // getentropy() is limited to 256 bytes per call
         const auto n = out.size() < 256 ? out.size() : 256;
         if (::getentropy(out.data(), n) != 0) return false;
         out = out.subspan(n);
     }
     return true;
+#else
+    (void)out;
+    return false;
 #endif
 }
+
+namespace detail {
+// The name a Web PKI validation checks: server_name without its trailing dot. Empty means that
+// there is nothing to check, and such a client cannot authenticate a server with the Web PKI.
+inline std::string_view web_pki_name(std::string_view name) noexcept {
+    if (name.ends_with('.')) name.remove_suffix(1);
+    return name;
+}
+} // namespace detail
 
 // What an engine needs to know about one side of a connection.
 struct engine_config {
@@ -73,12 +89,17 @@ struct engine_config {
     std::string server_name;                      // client: SNI, and trust_request::server_name
     std::vector<certificate> pinned_certificates; // client: the server's key must be one of theirs
     trust_verifier verify_trust;                  // client: the trust-verification sender
+    std::vector<certificate> trust_anchors;       // client: roots for Web PKI validation (OpenSSL, mbedTLS)
     random_source random = &system_random;
 };
 
 // [net.tls.engine.concept]
 template <class E>
-concept engine = requires(E& e, const E& ce, std::size_t n, role r, bool b) {
+concept engine = std::constructible_from<E, std::shared_ptr<const engine_config>> &&
+                 requires(E& e, const E& ce, const engine_config& config, std::size_t n, role r, bool b) {
+    // whether a client with this configuration can authenticate a server (secure by default: if
+    // not, initiate() fails with errc::no_trust_policy before connecting)
+    { E::can_authenticate_server(config) } noexcept -> std::same_as<bool>;
     // role, fixed before the handshake: false if the engine does not support it
     { e.set_role(r) } noexcept -> std::same_as<bool>;
     // transport -> engine
@@ -114,17 +135,38 @@ concept engine = requires(E& e, const E& ce, std::size_t n, role r, bool b) {
 };
 
 // [net.tls.builtin_engine]
-class builtin_engine {
-public:
-    static constexpr std::size_t input_capacity = detail::record_header + detail::max_ciphertext;
-    static constexpr std::size_t output_capacity = detail::record_header + detail::max_plaintext + 256;
-    static constexpr std::size_t max_handshake_message = 16384; // ClientHello, server Certificate
-    static constexpr std::size_t max_early_data = 64 * 1024;   // offered 0-RTT data skipped
-    static constexpr std::size_t max_chain = 16;               // certificates accepted from a server
+// RecordLimit: the largest plaintext of a record this engine receives (advertised to the peer with
+// the record_size_limit extension, RFC 8449) and sends. HandshakeLimit: the largest handshake
+// message it accepts (a ClientHello, the server's Certificate). Both size the buffers that are part
+// of the engine; builtin_engine uses the configured values (STDNET_TLS_MAX_RECORD and
+// STDNET_TLS_MAX_HANDSHAKE).
+template <std::size_t RecordLimit, std::size_t HandshakeLimit>
+class basic_builtin_engine {
+    static_assert(RecordLimit >= 512 && RecordLimit <= detail::max_plaintext, "record limit: 512 to 16384 bytes");
+    static_assert(HandshakeLimit >= 2048 && HandshakeLimit <= 16384, "handshake message limit: 2048 to 16384 bytes");
 
-    explicit builtin_engine(std::shared_ptr<const engine_config> config) noexcept : config_(std::move(config)) {}
-    builtin_engine(const builtin_engine&) = delete;
-    builtin_engine& operator=(const builtin_engine&) = delete;
+public:
+    static constexpr std::size_t max_record = RecordLimit;
+    // A protected record within the advertised limit; unprotected records (a ClientHello, a
+    // ServerHello) are not subject to the limit (RFC 8449 §4): they may carry a whole handshake
+    // message up to HandshakeLimit.
+    static constexpr std::size_t max_input_record =
+        RecordLimit == detail::max_plaintext ? detail::max_ciphertext : std::max(RecordLimit + detail::record_overhead, HandshakeLimit);
+    static constexpr std::size_t input_capacity = detail::record_header + max_input_record;
+    static constexpr std::size_t output_capacity = detail::record_header + RecordLimit + 256;
+    static constexpr std::size_t max_handshake_message = HandshakeLimit; // ClientHello, server Certificate
+    static constexpr std::size_t max_early_data = 64 * 1024;            // offered 0-RTT data skipped
+    static constexpr std::size_t max_chain = 16;                        // certificates accepted from a server
+
+    explicit basic_builtin_engine(std::shared_ptr<const engine_config> config) noexcept : config_(std::move(config)) {}
+    basic_builtin_engine(const basic_builtin_engine&) = delete;
+    basic_builtin_engine& operator=(const basic_builtin_engine&) = delete;
+
+    // The built-in engine does no Web PKI validation: a client needs a pinned certificate or a
+    // trust-verification sender.
+    static bool can_authenticate_server(const engine_config& c) noexcept {
+        return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust);
+    }
 
     // Fixes the role; a client queues its ClientHello. Repeating the same role is accepted.
     bool set_role(tls::role r) noexcept {
@@ -194,7 +236,7 @@ public:
         const auto free = output_capacity - out_end_;
         constexpr auto overhead = detail::record_header + detail::record_overhead;
         if (free <= overhead) return {};
-        const auto size = std::min(detail::max_plaintext, free - overhead);
+        const auto size = std::min(send_limit(), free - overhead);
         return std::as_writable_bytes(std::span(out_).subspan(out_end_ + detail::record_header, size));
     }
     void commit(std::size_t n) noexcept {
@@ -290,7 +332,7 @@ private:
             const view header(in_.data() + in_begin_, detail::record_header);
             const bool encrypted = read_encrypted_ || early_skip_ != 0;
             detail::record_header_info info;
-            if (auto e = detail::parse_record_header(header, encrypted, info); e != detail::no_error) return fail(e);
+            if (auto e = detail::parse_record_header(header, encrypted, info, max_input_record); e != detail::no_error) return fail(e);
             if (available < detail::record_header + info.size) break;
             const std::span<byte> payload(in_.data() + in_begin_ + detail::record_header, info.size);
             in_begin_ += detail::record_header + info.size;
@@ -326,7 +368,7 @@ private:
         if (type != detail::application_data) return fail(errc::unexpected_message);
         byte inner = 0;
         std::size_t size = 0;
-        if (auto e = read_.open(header, payload, inner, size); e != detail::no_error) {
+        if (auto e = read_.open(header, payload, inner, size, RecordLimit); e != detail::no_error) {
             if (e == errc::bad_record_mac && early_skip_ != 0) return skip_early(payload.size());
             return fail(e);
         }
@@ -497,6 +539,9 @@ private:
 
     void respond(view message, const detail::client_hello& hello, bool retry) noexcept {
         const auto& id = *config_->identity.native();
+        // RFC 8449: the client's limit applies to every protected record of this server, from
+        // EncryptedExtensions on; this server's own limit is answered only to a client that offered.
+        if (hello.record_size_limit != 0) peer_limit_ = std::min<std::size_t>(hello.record_size_limit - 1, detail::max_plaintext);
         if (!hello.alpn.empty() && !config_->alpn.empty()) {
             selected_alpn_ = detail::select_alpn(hello.alpn, config_->alpn);
             if (selected_alpn_ < 0) return fail(errc::no_application_protocol);
@@ -530,14 +575,20 @@ private:
         {
             const auto protocol = alpn();
             const std::size_t alpn_size = protocol.empty() ? 0 : 2 + 2 + 2 + 1 + protocol.size();
+            const std::size_t limit_size = hello.record_size_limit != 0 ? 2 + 2 + 2 : 0;
             scratch_.put(8, 1);
-            scratch_.put(2 + alpn_size, 3);
-            scratch_.put(alpn_size, 2);
+            scratch_.put(2 + alpn_size + limit_size, 3);
+            scratch_.put(alpn_size + limit_size, 2);
             if (!protocol.empty()) {
                 scratch_.put(16, 2);                   // application_layer_protocol_negotiation
                 scratch_.put(2 + 1 + protocol.size(), 2);
                 scratch_.put(1 + protocol.size(), 2);  // ProtocolNameList
                 scratch_.vector(detail::bytes(protocol), 1);
+            }
+            if (limit_size != 0) {
+                scratch_.put(28, 2); // record_size_limit (RFC 8449): content type included
+                scratch_.put(2, 2);
+                scratch_.put(RecordLimit + 1, 2);
             }
         }
         const auto extensions_size = scratch_.size() - extensions_at;
@@ -674,7 +725,8 @@ private:
             if (p.empty() || p.size() > 255) return false;
             alpn_list += 1 + p.size();
         }
-        std::size_t extensions = 8 + 8 + 7 + 42; // supported_groups, signature_algorithms, supported_versions, key_share
+        // supported_groups, signature_algorithms, supported_versions, key_share, record_size_limit
+        std::size_t extensions = 8 + 8 + 7 + 42 + 6;
         if (!name.empty()) extensions += 4 + 2 + 1 + 2 + name.size();
         if (alpn_list != 0) extensions += 4 + 2 + alpn_list;
         if (!cookie.empty()) extensions += 4 + 2 + cookie.size();
@@ -713,6 +765,9 @@ private:
         scratch_.put(2 + 2 + key_share_.size(), 2);
         scratch_.put(detail::group, 2);
         scratch_.vector(key_share_, 2);
+        scratch_.put(28, 2); // record_size_limit (RFC 8449): content type included
+        scratch_.put(2, 2);
+        scratch_.put(RecordLimit + 1, 2);
         if (alpn_list != 0) { // application_layer_protocol_negotiation
             scratch_.put(16, 2);
             scratch_.put(2 + alpn_list, 2);
@@ -825,18 +880,28 @@ private:
         if (failed()) return;
         detail::reader extensions{body.vector(2)};
         if (!body.end()) return fail(errc::decode_error);
-        unsigned seen = 0; // bit 0: server_name, 1: supported_groups, 2: ALPN
+        unsigned seen = 0; // bit 0: server_name, 1: supported_groups, 2: ALPN, 3: record_size_limit
         while (!extensions.empty()) {
             const auto kind = extensions.number(2);
             detail::reader data{extensions.vector(2)};
             if (!extensions.ok()) return fail(errc::decode_error);
             // A server answers only the extensions the client offered (RFC 8446 §4.2).
-            const unsigned bit = kind == 0 && sent_sni_ ? 1u : kind == 10 ? 2u : kind == 16 && !config_->alpn.empty() ? 4u : 0u;
+            const unsigned bit = kind == 0 && sent_sni_                     ? 1u
+                                 : kind == 10                               ? 2u
+                                 : kind == 16 && !config_->alpn.empty()     ? 4u
+                                 : kind == 28                               ? 8u
+                                                                            : 0u;
             if (bit == 0) return fail(errc::unsupported_extension);
             if (seen & bit) return fail(errc::illegal_parameter);
             seen |= bit;
             if (kind == 10) {
                 if (data.vector(2).empty()) return fail(errc::decode_error);
+            } else if (kind == 28) {
+                // RFC 8449 §4: at least 64, at most 2^14 + 1 in TLS 1.3 (a client may refuse more).
+                const auto limit = data.number(2);
+                if (!data.ok()) return fail(errc::decode_error);
+                if (limit < 64 || limit > detail::max_plaintext + 1) return fail(errc::illegal_parameter);
+                peer_limit_ = limit - 1;
             } else if (kind == 16) {
                 detail::reader list{data.vector(2)};
                 const auto protocol = list.vector(1);
@@ -1001,7 +1066,7 @@ private:
     void fill_output() noexcept {
         while (flight_index_ != flight_count_ && state_ != state::failed) {
             const auto& s = flight_[flight_index_];
-            const auto chunk = std::min(s.size - flight_offset_, detail::max_plaintext);
+            const auto chunk = std::min(s.size - flight_offset_, send_limit());
             if (!seal_record(s.type, view(s.data + flight_offset_, chunk), s.encrypted)) break;
             alerts_encrypted_ |= s.encrypted;
             flight_offset_ += chunk;
@@ -1024,6 +1089,9 @@ private:
 
     static constexpr std::array<byte, 1> compatibility_ccs{1};
 
+    // The largest plaintext this engine puts in a record: the peer's limit (RFC 8449), and its own.
+    std::size_t send_limit() const noexcept { return std::min(peer_limit_, RecordLimit); }
+
     std::shared_ptr<const engine_config> config_;
     state state_ = state::idle;
     tls::role role_ = tls::role::server;
@@ -1038,6 +1106,7 @@ private:
     bool alerts_encrypted_ = false; // our alerts are protected
     int selected_alpn_ = -1;
     std::optional<byte> pending_alert_;
+    std::size_t peer_limit_ = detail::max_plaintext; // the peer's record_size_limit, minus the content type
     unsigned skipped_ = 0;
     std::size_t early_skip_ = 0;
 
@@ -1072,6 +1141,9 @@ private:
     std::array<byte, output_capacity> out_{};
     std::size_t out_begin_ = 0, out_end_ = 0;
 };
+
+// The built-in engine with the configured limits (STDNET_TLS_MAX_RECORD, STDNET_TLS_MAX_HANDSHAKE).
+using builtin_engine = basic_builtin_engine<STDNET_TLS_MAX_RECORD, STDNET_TLS_MAX_HANDSHAKE>;
 
 static_assert(engine<builtin_engine>);
 

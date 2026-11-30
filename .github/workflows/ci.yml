@@ -68,7 +68,8 @@ jobs:
       - run: ctest --test-dir build --output-on-failure
 
   tls:
-    # TLS (#33): constant-time regression under Valgrind, and the libFuzzer target for 60 seconds.
+    # TLS (#33): constant-time regression under Valgrind (scalar multiplications, ECDSA signing,
+    # record protection), every engine against every engine, and the libFuzzer target for 60 s.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -80,6 +81,58 @@ jobs:
         run: |
           mkdir -p corpus && cp tests/fuzz/corpus/* corpus/
           build/tests/stdnet_fuzz_tls corpus -max_total_time=60
+
+  tls-engines:
+    # The TAPS layer on the OpenSSL and mbedTLS engines (#33 phase 3): the whole suite, including the
+    # interoperability tests with openssl s_client / s_server. Ubuntu 24.04 ships mbedTLS 2.28,
+    # without TLS 1.3: mbedTLS 3.6 is built from its release.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [openssl, mbedtls]
+    name: tls-engine-${{ matrix.engine }}
+    env:
+      MBEDTLS_VERSION: "3.6.5"
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get install -y ninja-build
+      - name: Cache mbedTLS
+        if: matrix.engine == 'mbedtls'
+        id: mbedtls-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/mbedtls
+          key: mbedtls-${{ env.MBEDTLS_VERSION }}-ubuntu-24.04
+      - name: Build mbedTLS
+        if: matrix.engine == 'mbedtls' && steps.mbedtls-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o mbedtls.tar.bz2 https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VERSION}/mbedtls-${MBEDTLS_VERSION}.tar.bz2
+          tar xjf mbedtls.tar.bz2
+          cmake -S mbedtls-${MBEDTLS_VERSION} -B mbedtls-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF -DCMAKE_INSTALL_PREFIX=$HOME/mbedtls
+          cmake --build mbedtls-build
+          cmake --install mbedtls-build
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-14 -DSTDNET_TLS_ENGINE=${{ matrix.engine }} -DCMAKE_PREFIX_PATH=$HOME/mbedtls
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+
+  embedded:
+    # The built-in TLS engine on Cortex-M0, M0+, M3, M4 and M33 (#33 phase 3): constant-time traces
+    # under QEMU, a TLS 1.3 handshake on the emulated boards, and the footprint report.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
+      - run: python3 tests/embedded/run.py --markdown embedded-report.md
+      - run: if [ -f embedded-report.md ]; then cat embedded-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+        if: always()
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: embedded-report
+          path: embedded-report.md
 
   bench-smoke:
     # Functional check of the benchmark suite; CI runners are too noisy for absolute numbers.

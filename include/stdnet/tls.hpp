@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-// <stdnet/tls.hpp> -- TLS 1.3 for stdnet (#33): error codes, credentials, the engine concept and
-// the built-in engine, and the tls::stream adaptor. Included by <network>; a program that never
-// names TLS links none of it (everything is inline).
+// <stdnet/tls.hpp> -- TLS 1.3 for stdnet (#33): error codes, credentials, the engine concept, the
+// built-in engine (and the OpenSSL or mbedTLS engine when it is the configured one), and the
+// tls::stream adaptor. Included by <network>; a program that never names TLS links none of it
+// (everything is inline).
 //
 // The portable entry point is the TAPS layer: security_parameters on a preconnection
 // (SPEC §9.1). tls::stream is a stdnet extension for the socket layer.
@@ -15,6 +16,7 @@
 
 #if defined(STDNET_LIB_TLS)
 #include "tls/credentials.hpp"
+#include "tls/default_engine.hpp"
 #include "tls/engine.hpp"
 #include "tls/stream.hpp"
 #endif

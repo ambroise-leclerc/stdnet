@@ -47,6 +47,10 @@ std::shared_ptr<const tls::engine_config> make_client_config() {
 }
 } // namespace
 
+template <class Engine>
+void drive(const std::uint8_t* data, std::size_t size, const std::shared_ptr<const tls::engine_config>& config,
+           const std::shared_ptr<const tls::engine_config>& client);
+
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     static const auto config = make_config();
     const d::view input(data, size);
@@ -72,11 +76,20 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     std::copy_n(data, std::min(size, key.size()), key.begin());
     (void)d::verify_signature(key, d::hash(input), input);
 
-    // The engine in both roles, fed in fragments whose sizes come from the first byte; a pending
-    // trust decision is taken from the input.
+    // The engine in both roles, with the default record limits and with small ones (RFC 8449),
+    // fed in fragments whose sizes come from the first byte; a pending trust decision is taken
+    // from the input.
     static const auto client = make_client_config();
+    drive<tls::builtin_engine>(data, size, config, client);
+    drive<tls::basic_builtin_engine<512, 4096>>(data, size, config, client);
+    return 0;
+}
+
+template <class Engine>
+void drive(const std::uint8_t* data, std::size_t size, const std::shared_ptr<const tls::engine_config>& config,
+           const std::shared_ptr<const tls::engine_config>& client) {
     for (const auto role : {tls::role::server, tls::role::client}) {
-        auto engine = std::make_unique<tls::builtin_engine>(role == tls::role::server ? config : client);
+        auto engine = std::make_unique<Engine>(role == tls::role::server ? config : client);
         engine->set_role(role);
         const std::size_t step = size ? 1 + data[0] % 64 : 1;
         for (std::size_t at = 0; at < size && !engine->failed();) {
@@ -93,5 +106,4 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         engine->received_eof();
         (void)engine->peer_certificates();
     }
-    return 0;
 }

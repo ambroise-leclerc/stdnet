@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+// TLS engines (#33 phase 3): every engine against every engine, driven without I/O through the
+// tls::engine concept only (what the adaptors use): handshake, ALPN, data both ways, close_notify,
+// truncation, pinning, the trust decision, and Web PKI validation for the engines that do it.
+// The OpenSSL and mbedTLS engines are tested when the libraries are found (STDNET_TEST_OPENSSL,
+// STDNET_TEST_MBEDTLS).
+#include "check.hpp"
+
+#include <network>
+#if defined(STDNET_TEST_OPENSSL)
+#include <stdnet/tls/openssl.hpp>
+#endif
+#if defined(STDNET_TEST_MBEDTLS)
+#include <stdnet/tls/mbedtls.hpp>
+#endif
+
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+namespace tls = stdnet::tls;
+
+namespace {
+
+const std::string fixtures = STDNET_TEST_FIXTURES;
+
+std::string read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+tls::certificate pem_certificate(const char* name) { return tls::certificate::from_pem(read_file(fixtures + name)); }
+
+std::shared_ptr<tls::engine_config> server_config(std::vector<std::string> alpn = {}, const char* cert = "/cert.pem",
+                                                  const char* key = "/key.pem") {
+    auto c = std::make_shared<tls::engine_config>();
+    c->identity = tls::credentials::from_pem(read_file(fixtures + cert), read_file(fixtures + key));
+    c->alpn = std::move(alpn);
+    return c;
+}
+
+std::shared_ptr<tls::engine_config> client_config(std::vector<std::string> alpn = {}, const char* pin = "/cert.pem") {
+    auto c = std::make_shared<tls::engine_config>();
+    if (pin) c->pinned_certificates.push_back(pem_certificate(pin));
+    c->alpn = std::move(alpn);
+    c->server_name = "localhost";
+    return c;
+}
+
+template <class E>
+std::vector<std::byte> drain(E& e) {
+    std::vector<std::byte> out;
+    for (auto b = e.send_buffer(); !b.empty(); b = e.send_buffer()) {
+        out.insert(out.end(), b.begin(), b.end());
+        e.sent(b.size());
+    }
+    return out;
+}
+
+template <class E>
+void feed(E& e, std::span<const std::byte> data) {
+    while (!data.empty()) {
+        auto room = e.receive_buffer();
+        if (room.empty()) return;
+        const auto n = std::min(room.size(), data.size());
+        std::memcpy(room.data(), data.data(), n);
+        e.received(n);
+        data = data.subspan(n);
+    }
+}
+
+// Moves bytes both ways until neither engine has anything to send.
+template <class C, class S>
+void pump(C& client, S& server) {
+    for (bool moved = true; moved;) {
+        moved = false;
+        if (auto out = drain(client); !out.empty()) {
+            feed(server, out);
+            moved = true;
+        }
+        if (auto out = drain(server); !out.empty()) {
+            feed(client, out);
+            moved = true;
+        }
+    }
+}
+
+template <class E>
+std::string receive_text(E& e) {
+    std::string text;
+    for (auto data = e.read_buffer(); !data.empty(); data = e.read_buffer()) {
+        text.append(reinterpret_cast<const char*>(data.data()), data.size());
+        e.consume(data.size());
+    }
+    return text;
+}
+
+// Sends the whole text, one record at a time, and returns what the other side received.
+template <class From, class To>
+std::string transfer(From& from, To& to, std::string_view text) {
+    std::string received;
+    while (!text.empty()) {
+        auto room = from.write_buffer();
+        if (room.empty()) return received + "<no room to write>";
+        const auto n = std::min(room.size(), text.size());
+        std::memcpy(room.data(), text.data(), n);
+        from.commit(n);
+        text.remove_prefix(n);
+        auto wire = drain(from);
+        for (std::span<const std::byte> rest = wire; !rest.empty();) {
+            received += receive_text(to);
+            auto space = to.receive_buffer();
+            if (space.empty()) return received + "<no room to receive>";
+            const auto m = std::min(space.size(), rest.size());
+            std::memcpy(space.data(), rest.data(), m);
+            to.received(m);
+            rest = rest.subspan(m);
+        }
+        received += receive_text(to);
+    }
+    return received;
+}
+
+template <class S>
+constexpr bool mbedtls_server =
+#if defined(STDNET_TEST_MBEDTLS)
+    std::is_same_v<S, tls::mbedtls_engine>;
+#else
+    false;
+#endif
+
+template <class C, class S>
+void handshake_data_close() {
+    C client(client_config({"h2", "http/1.1"}));
+    S server(server_config({"http/1.1", "h2"}));
+    REQUIRE(client.set_role(tls::role::client) && server.set_role(tls::role::server));
+    CHECK(!client.set_role(tls::role::server));
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(client.alpn() == "http/1.1" && server.alpn() == "http/1.1"); // the server's order wins
+    REQUIRE(client.peer_certificates().size() == 1);
+    const auto identity = tls::credentials::from_pem(read_file(fixtures + "/cert.pem"), read_file(fixtures + "/key.pem"));
+    CHECK(std::ranges::equal(client.peer_certificates()[0], identity.leaf_certificate()));
+
+    const std::string big(40000, 'b'); // several records
+    CHECK(transfer(client, server, big) == big);
+    CHECK(transfer(server, client, "pong") == "pong");
+
+    client.shutdown();
+    pump(client, server);
+    CHECK(client.close_sent());
+    CHECK(server.read_buffer().empty() && server.peer_closed());
+    server.shutdown();
+    pump(client, server);
+    CHECK(client.peer_closed());
+    CHECK(!client.failed() && !server.failed());
+    client.received_eof(); // after close_notify: the authenticated end, not a truncation
+    CHECK(!client.failed());
+}
+
+// Records committed without draining the output in between: the engine offers no more room once
+// its output is full (back pressure), and nothing is lost.
+template <class C, class S>
+void back_pressure() {
+    C client(client_config());
+    S server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    std::string sent;
+    bool pressure = false;
+    for (int i = 0; i != 64; ++i) {
+        auto room = client.write_buffer();
+        if (room.empty()) {
+            pressure = true; // bounded output: about one record waits for the transport at most
+            break;
+        }
+        const auto n = std::min<std::size_t>(room.size(), 16000);
+        std::memset(room.data(), 'a' + i % 26, n);
+        sent.append(n, static_cast<char>('a' + i % 26));
+        client.commit(n);
+        CHECK(!client.failed());
+    }
+    CHECK(!client.failed());
+    std::string received;
+    for (auto wire = drain(client); !wire.empty(); wire = drain(client)) {
+        for (std::span<const std::byte> rest = wire; !rest.empty() || !server.read_buffer().empty();) {
+            received += receive_text(server);
+            if (rest.empty()) break;
+            auto space = server.receive_buffer();
+            REQUIRE(!space.empty());
+            const auto m = std::min(space.size(), rest.size());
+            std::memcpy(space.data(), rest.data(), m);
+            server.received(m);
+            rest = rest.subspan(m);
+        }
+        received += receive_text(server);
+    }
+    CHECK(pressure);
+    CHECK(received == sent);
+    CHECK(!sent.empty());
+}
+
+template <class C, class S>
+void truncation() {
+    C client(client_config());
+    S server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete());
+    client.received_eof(); // the transport ended without close_notify
+    CHECK(client.failed() && client.error() == tls::errc::truncated_stream);
+}
+
+template <class C, class S>
+void wrong_pin() {
+    C client(client_config({}, "/other-cert.pem"));
+    S server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(client.failed() && client.error() == tls::errc::unknown_ca);
+    CHECK(server.failed() || !server.handshake_complete());
+}
+
+template <class C, class S>
+void no_common_alpn() {
+    C client(client_config({"h2"}));
+    S server(server_config({"http/1.1"}));
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(server.failed() && server.error() == tls::errc::no_application_protocol);
+    CHECK(client.failed() && client.error() == tls::errc::no_application_protocol);
+}
+
+template <class C, class S>
+void trust_decision() {
+    for (bool accept : {true, false}) {
+        auto c = client_config({}, nullptr);
+        c->verify_trust = [](const tls::trust_request&) { return stdnet::ex::just(true); };
+        C client(c);
+        S server(server_config());
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.trust_pending());
+        CHECK(!client.handshake_complete() && !server.handshake_complete());
+        REQUIRE(client.peer_certificates().size() == 1);
+        client.verified(accept);
+        pump(client, server);
+        if (accept) {
+            CHECK(client.handshake_complete() && server.handshake_complete());
+        } else {
+            CHECK(client.failed() && client.error() == tls::errc::certificate_unknown);
+            // The alert reached the server. mbedTLS reports a plaintext alert received after it
+            // has sent its Finished as bad_record_mac.
+            CHECK(server.failed());
+            if (!mbedtls_server<S>) CHECK(server.error() == tls::errc::certificate_unknown);
+        }
+    }
+}
+
+template <class C>
+void no_trust_policy() {
+    auto c = client_config({}, nullptr);
+    c->server_name = "."; // empty once normalised: nothing a Web PKI validation could check
+    c->trust_anchors.push_back(pem_certificate("/ca-cert.pem"));
+    CHECK(!C::can_authenticate_server(*c));
+    c->server_name.clear();
+    CHECK(!C::can_authenticate_server(*c));
+    C client(c);
+    CHECK(client.set_role(tls::role::client));
+    CHECK(client.failed() && client.error() == tls::errc::no_trust_policy);
+    CHECK(drain(client).empty());
+}
+
+// Web PKI: the server's chain validated against trust anchors, with its name.
+template <class C, class S>
+void web_pki() {
+    const auto run = [](const char* name, const char* anchor) -> std::error_code {
+        auto c = client_config({}, nullptr);
+        c->server_name = name;
+        c->trust_anchors.push_back(pem_certificate(anchor));
+        CHECK(C::can_authenticate_server(*c));
+        C client(c);
+        S server(server_config({}, "/ca-leaf-cert.pem", "/ca-leaf-key.pem"));
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        return client.handshake_complete() ? std::error_code{} : client.error();
+    };
+    CHECK(!run("localhost", "/ca-cert.pem"));
+    CHECK(!run("127.0.0.1", "/ca-cert.pem"));
+    CHECK(run("example.com", "/ca-cert.pem") == tls::errc::certificate_unknown); // another name
+    CHECK(run("localhost", "/cert.pem") == tls::errc::unknown_ca);            // another root
+}
+
+} // namespace
+
+// Registers the tests of one client engine against one server engine.
+template <class C, class S>
+bool engine_pair(const char* label) {
+    static std::deque<std::string> names; // test_case keeps the name's pointer
+    const auto add = [&](const char* what, void (*fn)()) {
+        names.push_back(std::string("tls engines ") + label + ": " + what);
+        check::registry().push_back({names.back().c_str(), fn});
+    };
+    add("handshake, ALPN, data both ways and close_notify", &handshake_data_close<C, S>);
+    add("the end of the transport without close_notify is a truncation", &truncation<C, S>);
+    add("records committed without draining the output: back pressure, nothing lost", &back_pressure<C, S>);
+    add("a pin that does not match is unknown_ca", &wrong_pin<C, S>);
+    add("no common ALPN protocol", &no_common_alpn<C, S>);
+    add("the trust decision accepts or rejects the server", &trust_decision<C, S>);
+    return true;
+}
+
+#define STDNET_ENGINE_PAIR(C, S, label) [[maybe_unused]] static const bool CHECK_CAT(pair_, __LINE__) = engine_pair<C, S>(label);
+
+STDNET_ENGINE_PAIR(tls::builtin_engine, tls::builtin_engine, "builtin -> builtin")
+TEST("tls engines builtin: no trust policy without a pin or a verifier") { no_trust_policy<tls::builtin_engine>(); }
+
+#if defined(STDNET_TEST_OPENSSL)
+STDNET_ENGINE_PAIR(tls::openssl_engine, tls::openssl_engine, "openssl -> openssl")
+STDNET_ENGINE_PAIR(tls::builtin_engine, tls::openssl_engine, "builtin -> openssl")
+STDNET_ENGINE_PAIR(tls::openssl_engine, tls::builtin_engine, "openssl -> builtin")
+TEST("tls engines openssl: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::openssl_engine>(); }
+TEST("tls engines openssl -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::openssl_engine, tls::builtin_engine>(); }
+TEST("tls engines openssl: the system trust store is the default") {
+    auto c = client_config({}, nullptr);
+    CHECK(tls::openssl_engine::can_authenticate_server(*c)); // a name: Web PKI with the system's roots
+    tls::openssl_engine client(c);
+    tls::builtin_engine server(server_config()); // self-signed: not in the system store
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(client.failed() && client.error() == tls::errc::unknown_ca);
+}
+#endif
+
+#if defined(STDNET_TEST_MBEDTLS)
+STDNET_ENGINE_PAIR(tls::mbedtls_engine, tls::mbedtls_engine, "mbedtls -> mbedtls")
+STDNET_ENGINE_PAIR(tls::builtin_engine, tls::mbedtls_engine, "builtin -> mbedtls")
+STDNET_ENGINE_PAIR(tls::mbedtls_engine, tls::builtin_engine, "mbedtls -> builtin")
+TEST("tls engines mbedtls: no trust policy without a pin, a verifier or trust anchors") {
+    no_trust_policy<tls::mbedtls_engine>();
+    auto c = client_config({}, nullptr); // a name but no anchors: mbedTLS has no system store
+    CHECK(!tls::mbedtls_engine::can_authenticate_server(*c));
+}
+TEST("tls engines mbedtls -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::mbedtls_engine, tls::builtin_engine>(); }
+#endif
+
+#if defined(STDNET_TEST_OPENSSL) && defined(STDNET_TEST_MBEDTLS)
+STDNET_ENGINE_PAIR(tls::openssl_engine, tls::mbedtls_engine, "openssl -> mbedtls")
+STDNET_ENGINE_PAIR(tls::mbedtls_engine, tls::openssl_engine, "mbedtls -> openssl")
+#endif
+
+int main(int argc, char** argv) { return check::run_all(argc, argv); }

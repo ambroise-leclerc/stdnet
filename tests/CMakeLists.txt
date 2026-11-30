@@ -9,7 +9,7 @@ add_test(NAME stdnet_tests COMMAND stdnet_tests)
 set_tests_properties(stdnet_tests PROPERTIES TIMEOUT 120)
 
 # TLS (#33)
-if(STDNET_TLS_ENGINE STREQUAL "builtin")
+if(NOT STDNET_TLS_ENGINE STREQUAL "none")
     add_executable(stdnet_tls_tests test_tls.cpp)
     target_link_libraries(stdnet_tls_tests PRIVATE stdnet::stdnet)
     target_compile_definitions(stdnet_tls_tests PRIVATE STDNET_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls")
@@ -19,6 +19,30 @@ if(STDNET_TLS_ENGINE STREQUAL "builtin")
         target_compile_options(stdnet_tls_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME stdnet_tls_tests COMMAND stdnet_tls_tests)
+
+    # Every engine against every engine (#33 phase 3): OpenSSL and mbedTLS when they are found.
+    add_executable(stdnet_tls_engine_tests test_tls_engines.cpp)
+    target_link_libraries(stdnet_tls_engine_tests PRIVATE stdnet::stdnet)
+    target_compile_definitions(stdnet_tls_engine_tests PRIVATE STDNET_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls")
+    if(MSVC)
+        target_compile_options(stdnet_tls_engine_tests PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(stdnet_tls_engine_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    # OpenSSL: Linux and macOS (the Windows runners carry partial OpenSSL installations).
+    if(NOT WIN32)
+        find_package(OpenSSL 3.0 QUIET)
+    endif()
+    if(OPENSSL_FOUND)
+        target_link_libraries(stdnet_tls_engine_tests PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        target_compile_definitions(stdnet_tls_engine_tests PRIVATE STDNET_TEST_OPENSSL)
+    endif()
+    include(${PROJECT_SOURCE_DIR}/cmake/FindStdnetMbedTLS.cmake)
+    if(TARGET stdnet_mbedtls)
+        target_link_libraries(stdnet_tls_engine_tests PRIVATE stdnet_mbedtls)
+        target_compile_definitions(stdnet_tls_engine_tests PRIVATE STDNET_TEST_MBEDTLS)
+    endif()
+    add_test(NAME stdnet_tls_engine_tests COMMAND stdnet_tls_engine_tests)
 
     # Interoperability with OpenSSL, through the TAPS layer and through tls::stream.
     add_executable(stdnet_tls_server tls_server.cpp)
@@ -32,17 +56,18 @@ if(STDNET_TLS_ENGINE STREQUAL "builtin")
         foreach(mode taps stream)
             add_test(NAME stdnet_tls_interop_${mode}
                      COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tls_interop.py $<TARGET_FILE:stdnet_tls_server>
-                             ${STDNET_OPENSSL} ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls ${mode})
+                             ${STDNET_OPENSSL} ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls ${mode} ${STDNET_TLS_ENGINE})
             set_tests_properties(stdnet_tls_interop_${mode} PROPERTIES TIMEOUT 120)
             # The client (#33 phase 2) against `openssl s_server`.
             add_test(NAME stdnet_tls_client_interop_${mode}
                      COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tls_client_interop.py
-                             $<TARGET_FILE:stdnet_tls_client> ${STDNET_OPENSSL} ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls ${mode})
+                             $<TARGET_FILE:stdnet_tls_client> ${STDNET_OPENSSL} ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls ${mode}
+                             ${STDNET_TLS_ENGINE})
             set_tests_properties(stdnet_tls_client_interop_${mode} PROPERTIES TIMEOUT 180)
         endforeach()
     endif()
 
-    # Constant-time regression of x25519 and p256_base under Valgrind Memcheck (Linux, optional).
+    # Constant-time regression of the secret operations under Valgrind Memcheck (Linux, optional).
     find_program(STDNET_VALGRIND valgrind)
     if(STDNET_VALGRIND AND EXISTS /usr/include/valgrind/memcheck.h)
         add_executable(stdnet_tls_constant_time tls_constant_time.cpp)

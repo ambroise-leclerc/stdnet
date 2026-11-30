@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+// [net.tls.openssl_engine] -- a TLS engine on OpenSSL 3 (#33 phase 3), for hosted systems.
+//
+// It models tls::engine with memory BIOs: the adaptors move the records, OpenSSL never touches a
+// socket. What it adds to the built-in engine:
+//
+//  * Web PKI validation: with neither a pinned certificate nor a trust-verification sender, a
+//    client validates the server's chain against the system's trust store (or the configured
+//    trust_anchors), checks the validity dates and the server's name (DNS name or IP address);
+//  * every suite and group OpenSSL enables for TLS 1.3 (AES-GCM, ChaCha20-Poly1305; X25519,
+//    P-256, the hybrid post-quantum groups...), RSA and ECDSA certificates from servers.
+//
+// Like the built-in engine it speaks TLS 1.3 only, does not resume sessions, and supports the
+// same trust policy: public-key pinning (checked when the server's Certificate arrives) and the
+// trust-verification sender, asked once the server has proved possession of its key and its
+// Finished is checked: the client's last flight is held back until the decision, and a rejection
+// sends certificate_unknown instead (in plaintext: OpenSSL has no hook between the server's
+// Finished and the client's). engine_config::random is not used
+// (OpenSSL has its own generator). The engine allocates (OpenSSL objects and 32 KiB of staging
+// buffers per connection); the record path does not throw.
+//
+// Include this header and link OpenSSL (libssl, libcrypto) to use it with tls::stream; with
+// STDNET_TLS_ENGINE=openssl it is also the engine of the TAPS layer and CMake links OpenSSL.
+#pragma once
+
+#include "engine.hpp"
+
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
+#include <openssl/x509v3.h>
+
+#include <array>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+#error "the OpenSSL engine needs OpenSSL 3.0 or later"
+#endif
+
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls {
+
+namespace detail {
+
+// The X.509 verification errors as TLS alerts (RFC 8446 §6.2), for error().
+inline errc verify_error_alert(long result) noexcept {
+    switch (result) {
+    case X509_V_ERR_CERT_HAS_EXPIRED:
+    case X509_V_ERR_CERT_NOT_YET_VALID: return errc::certificate_expired;
+    case X509_V_ERR_CERT_REVOKED: return errc::certificate_revoked;
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
+    case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
+    case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+    case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE:
+    case X509_V_ERR_CERT_UNTRUSTED: return errc::unknown_ca;
+    case X509_V_ERR_HOSTNAME_MISMATCH:
+    case X509_V_ERR_IP_ADDRESS_MISMATCH: return errc::certificate_unknown;
+    default: return errc::bad_certificate;
+    }
+}
+
+// An IP literal (v4 or v6), checked against the certificate's IP addresses instead of its names.
+inline bool ip_literal(std::string_view name) noexcept {
+    return !name.empty() && (name.find(':') != name.npos || name.find_first_not_of("0123456789.") == name.npos);
+}
+
+// The system's trust store, loaded once per process and shared by every engine (reference counted).
+inline X509_STORE* openssl_default_store() noexcept {
+    static X509_STORE* store = [] {
+        X509_STORE* s = X509_STORE_new();
+        if (s && X509_STORE_set_default_paths(s) != 1) {
+            X509_STORE_free(s);
+            s = nullptr;
+        }
+        return s;
+    }();
+    return store;
+}
+
+} // namespace detail
+
+class openssl_engine {
+public:
+    static constexpr std::size_t staging_size = 16384 + 256 + 5; // one record
+
+    explicit openssl_engine(std::shared_ptr<const engine_config> config) noexcept : config_(std::move(config)) {}
+    openssl_engine(const openssl_engine&) = delete;
+    openssl_engine& operator=(const openssl_engine&) = delete;
+    ~openssl_engine() {
+        if (ssl_) SSL_free(ssl_); // frees both BIOs
+        if (ctx_) SSL_CTX_free(ctx_);
+        if (app_) detail::wipe(app_->data(), app_->size());
+    }
+
+    // A pin, a trust-verification sender, or a name to validate with the Web PKI.
+    static bool can_authenticate_server(const engine_config& c) noexcept {
+        return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || !detail::web_pki_name(c.server_name).empty();
+    }
+
+    bool set_role(tls::role r) noexcept {
+        if (role_chosen_) return r == role_;
+        role_chosen_ = true;
+        role_ = r;
+        state_ = state::handshake;
+        if (r == tls::role::server && (!config_ || !config_->identity)) return fail(errc::no_local_identity), true;
+        if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
+        if (!setup()) {
+            if (state_ != state::failed) fail(errc::internal_error);
+            return true;
+        }
+        if (r == tls::role::client) drive(); // queues the ClientHello
+        return true;
+    }
+
+    // ---- transport -> engine
+    std::span<std::byte> receive_buffer() noexcept {
+        if (!ssl_ || state_ == state::failed || eof_) return {};
+        return std::span(*in_);
+    }
+    void received(std::size_t n) noexcept {
+        if (!ssl_ || n == 0) return;
+        if (BIO_write(rbio_, in_->data(), static_cast<int>(n)) != static_cast<int>(n)) return fail(errc::internal_error);
+        drive();
+    }
+    void received_eof() noexcept {
+        eof_ = true;
+        if (state_ == state::failed) return;
+        if (state_ != state::established || !peer_closed_) fail(errc::truncated_stream, false);
+    }
+
+    // ---- engine -> transport
+    std::span<const std::byte> send_buffer() noexcept {
+        if (!ssl_ || state_ == state::wait_trust) return {}; // the client's Finished waits for the decision
+        if (out_begin_ == out_end_) {
+            out_begin_ = out_end_ = 0;
+            if (BIO_ctrl_pending(wbio_) != 0) {
+                const int n = BIO_read(wbio_, out_->data(), static_cast<int>(out_->size()));
+                if (n > 0) out_end_ = static_cast<std::size_t>(n);
+            }
+        }
+        return std::span<const std::byte>(*out_).subspan(out_begin_, out_end_ - out_begin_);
+    }
+    void sent(std::size_t n) noexcept { out_begin_ += n; }
+
+    // ---- engine -> application
+    std::span<const std::byte> read_buffer() const noexcept {
+        if (!app_) return {};
+        return std::span<const std::byte>(*app_).subspan(app_begin_, app_end_ - app_begin_);
+    }
+    void consume(std::size_t n) noexcept {
+        app_begin_ += n;
+        if (app_begin_ == app_end_) {
+            app_begin_ = app_end_ = 0;
+            drive(); // records already received behind the one just delivered
+        }
+    }
+
+    // ---- application -> engine: plaintext of one record, encrypted by commit()
+    // Back pressure: no room while a record's worth of output waits for the transport.
+    std::span<std::byte> write_buffer() noexcept {
+        if (state_ != state::established || close_queued_) return {};
+        if ((out_end_ - out_begin_) + BIO_ctrl_pending(wbio_) >= staging_size) return {};
+        return std::span(*plain_).first(16384);
+    }
+    void commit(std::size_t n) noexcept {
+        if (n == 0 || state_ != state::established) return;
+        ERR_clear_error();
+        const int r = SSL_write(ssl_, plain_->data(), static_cast<int>(n));
+        if (r <= 0) fail_from(r);
+    }
+    // Queues close_notify after the data already committed (nothing during a handshake).
+    void shutdown() noexcept {
+        if (state_ == state::failed || close_queued_) return;
+        close_queued_ = true;
+        if (state_ == state::established) {
+            ERR_clear_error();
+            SSL_shutdown(ssl_); // queues close_notify after the data already written
+        }
+        close_written_ = true;
+    }
+
+    // ---- trust: the trust-verification sender decides (client)
+    bool trust_pending() const noexcept { return state_ == state::wait_trust; }
+    void verified(bool accepted) noexcept {
+        if (state_ != state::wait_trust) return;
+        if (!accepted) {
+            // The held flight is dropped; certificate_unknown goes in its place.
+            (void)BIO_reset(wbio_);
+            constexpr std::array<std::byte, 7> alert{std::byte{21}, std::byte{3}, std::byte{3}, std::byte{0},
+                                                     std::byte{2}, std::byte{2}, std::byte{46}};
+            std::ranges::copy(alert, out_->begin());
+            out_begin_ = 0;
+            out_end_ = alert.size();
+            return fail(errc::certificate_unknown);
+        }
+        state_ = state::established;
+        drive(); // the records the server sent after its Finished
+    }
+
+    // ---- state
+    bool handshake_complete() const noexcept { return state_ == state::established; }
+    bool peer_closed() const noexcept { return peer_closed_ && app_begin_ == app_end_; }
+    bool failed() const noexcept { return state_ == state::failed; }
+    std::error_code error() const noexcept { return state_ == state::failed ? make_error_code(error_) : std::error_code{}; }
+    std::string_view alpn() const noexcept { return alpn_; }
+    tls::role role() const noexcept { return role_; }
+    std::span<const std::span<const std::byte>> peer_certificates() const noexcept { return chain_; }
+    bool wants_input() const noexcept {
+        return ssl_ && state_ != state::failed && state_ != state::wait_trust && !eof_ && app_begin_ == app_end_ && !peer_closed_;
+    }
+    bool close_sent() const noexcept { return close_written_ && out_begin_ == out_end_ && (!wbio_ || BIO_ctrl_pending(wbio_) == 0); }
+
+    SSL* native_handle() const noexcept { return ssl_; }
+
+private:
+    enum class state : unsigned char { idle, handshake, wait_trust, established, failed };
+    using buffer = std::array<std::byte, staging_size>;
+
+    void fail(errc e, bool = true) noexcept {
+        if (state_ == state::failed) return;
+        state_ = state::failed;
+        error_ = e;
+        app_begin_ = app_end_ = 0;
+    }
+
+    // An OpenSSL failure: the reason this engine decided, else the alert received or sent.
+    void fail_from(int result) noexcept {
+        const int code = SSL_get_error(ssl_, result);
+        if (reason_ != detail::no_error) fail(reason_);
+        else if (received_alert_ >= 0) fail(received_alert_ == 0 ? errc::truncated_stream : static_cast<errc>(received_alert_));
+        else if (sent_alert_ >= 0) fail(static_cast<errc>(sent_alert_));
+        else if (code == SSL_ERROR_SYSCALL || code == SSL_ERROR_SSL) fail(errc::internal_error);
+        else fail(errc::internal_error);
+        ERR_clear_error();
+    }
+
+    bool setup() noexcept {
+        try {
+            in_ = std::make_unique<buffer>();
+            out_ = std::make_unique<buffer>();
+            plain_ = std::make_unique<buffer>();
+            app_ = std::make_unique<buffer>();
+        } catch (...) {
+            return false;
+        }
+        ERR_clear_error();
+        ctx_ = SSL_CTX_new(TLS_method());
+        if (!ctx_) return false;
+        SSL_CTX_set_min_proto_version(ctx_, TLS1_3_VERSION);
+        SSL_CTX_set_max_proto_version(ctx_, TLS1_3_VERSION);
+        SSL_CTX_set_session_cache_mode(ctx_, SSL_SESS_CACHE_OFF);
+        SSL_CTX_set_num_tickets(ctx_, 0); // no resumption
+        ssl_ = SSL_new(ctx_);
+        if (!ssl_) return false;
+        rbio_ = BIO_new(BIO_s_mem());
+        wbio_ = BIO_new(BIO_s_mem());
+        if (!rbio_ || !wbio_) {
+            if (rbio_) BIO_free(rbio_);
+            if (wbio_) BIO_free(wbio_);
+            rbio_ = wbio_ = nullptr;
+            return false;
+        }
+        BIO_set_mem_eof_return(rbio_, -1); // an empty input means "retry", not end of stream
+        SSL_set_bio(ssl_, rbio_, wbio_);
+        SSL_set_app_data(ssl_, this);
+        SSL_set_info_callback(ssl_, &openssl_engine::on_info);
+        if (role_ == tls::role::server) {
+            if (!use_identity(*config_->identity.native())) {
+                fail(errc::invalid_credentials);
+                return false;
+            }
+            SSL_set_verify(ssl_, SSL_VERIFY_NONE, nullptr);
+            if (!config_->alpn.empty()) SSL_CTX_set_alpn_select_cb(ctx_, &openssl_engine::select_alpn, this);
+            SSL_set_accept_state(ssl_);
+            return true;
+        }
+        // Client: SNI, ALPN, trust.
+        const auto name = std::string_view(config_->server_name);
+        std::string sni(name.ends_with('.') ? name.substr(0, name.size() - 1) : name);
+        if (!sni.empty() && !detail::ip_literal(sni) && SSL_set_tlsext_host_name(ssl_, sni.c_str()) != 1) return false;
+        if (!config_->alpn.empty()) {
+            std::string wire;
+            for (const auto& p : config_->alpn) {
+                if (p.empty() || p.size() > 255) return fail(errc::internal_error), false;
+                wire += static_cast<char>(p.size());
+                wire += p;
+            }
+            if (SSL_set_alpn_protos(ssl_, reinterpret_cast<const unsigned char*>(wire.data()), static_cast<unsigned>(wire.size())) != 0)
+                return false;
+        }
+        web_pki_ = config_->pinned_certificates.empty() && !config_->verify_trust;
+        if (web_pki_) {
+            if (config_->trust_anchors.empty()) {
+                X509_STORE* store = detail::openssl_default_store();
+                if (!store) return false;
+                SSL_CTX_set1_cert_store(ctx_, store);
+            } else {
+                X509_STORE* store = X509_STORE_new();
+                if (!store) return false;
+                SSL_CTX_set_cert_store(ctx_, store); // owned by the context from here
+                for (const auto& anchor : config_->trust_anchors) {
+                    const auto der = anchor.der();
+                    const auto* p = reinterpret_cast<const unsigned char*>(der.data());
+                    X509* x = d2i_X509(nullptr, &p, static_cast<long>(der.size()));
+                    if (!x) return fail(errc::invalid_credentials), false;
+                    const int ok = X509_STORE_add_cert(store, x);
+                    X509_free(x);
+                    if (ok != 1) return false;
+                }
+            }
+            X509_VERIFY_PARAM* param = SSL_get0_param(ssl_);
+            const std::string host(detail::web_pki_name(name));
+            // An empty name would turn the name check off: refused (can_authenticate_server too).
+            if (host.empty()) return fail(errc::no_trust_policy), false;
+            const int set = detail::ip_literal(host) ? X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str())
+                                                     : X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size());
+            if (set != 1) return false;
+        }
+        SSL_set_verify(ssl_, SSL_VERIFY_PEER, nullptr);
+        SSL_CTX_set_cert_verify_callback(ctx_, &openssl_engine::verify_certificate, nullptr);
+        SSL_set_connect_state(ssl_);
+        return true;
+    }
+
+    // The certificate chain (from the TLS Certificate message built when the credentials were
+    // loaded) and the P-256 key (as a SEC 1 ECPrivateKey; OpenSSL derives the public key).
+    bool use_identity(const detail::identity& id) noexcept {
+        detail::reader message{id.certificate_message};
+        message.number(1);
+        detail::reader body{message.vector(3)};
+        body.vector(1); // request context
+        detail::reader list{body.vector(3)};
+        bool first = true;
+        while (!list.empty()) {
+            const auto der = list.vector(3);
+            list.vector(2);
+            if (!list.ok()) return false;
+            const auto* p = der.data();
+            X509* x = d2i_X509(nullptr, &p, static_cast<long>(der.size()));
+            if (!x) return false;
+            const int ok = first ? SSL_use_certificate(ssl_, x) : static_cast<int>(SSL_add1_chain_cert(ssl_, x));
+            X509_free(x);
+            if (ok != 1) return false;
+            first = false;
+        }
+        std::array<detail::byte, 51> sec1{0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20};
+        std::ranges::copy(id.key, sec1.begin() + 7);
+        constexpr std::array<detail::byte, 12> curve{0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
+        std::ranges::copy(curve, sec1.begin() + 39);
+        const auto* p = sec1.data();
+        EVP_PKEY* key = d2i_PrivateKey(EVP_PKEY_EC, nullptr, &p, static_cast<long>(sec1.size()));
+        detail::wipe(sec1.data(), sec1.size());
+        if (!key) return false;
+        const int ok = SSL_use_PrivateKey(ssl_, key);
+        EVP_PKEY_free(key);
+        return ok == 1 && SSL_check_private_key(ssl_) == 1;
+    }
+
+    void drive() noexcept {
+        if (!ssl_ || state_ == state::failed || state_ == state::idle || state_ == state::wait_trust) return;
+        if (state_ == state::handshake) {
+            ERR_clear_error();
+            const int r = SSL_do_handshake(ssl_);
+            if (r != 1) {
+                const int code = SSL_get_error(ssl_, r);
+                if (code == SSL_ERROR_WANT_READ) return;
+                return fail_from(r);
+            }
+            const unsigned char* protocol = nullptr;
+            unsigned size = 0;
+            SSL_get0_alpn_selected(ssl_, &protocol, &size);
+            alpn_.assign(reinterpret_cast<const char*>(protocol), size);
+            if (role_ == tls::role::client && config_->verify_trust) {
+                state_ = state::wait_trust; // the server proved its key and sent its Finished
+                return;
+            }
+            state_ = state::established;
+        }
+        while (app_begin_ == app_end_ && !peer_closed_ && state_ == state::established) {
+            ERR_clear_error();
+            const int r = SSL_read(ssl_, app_->data(), static_cast<int>(app_->size()));
+            if (r > 0) {
+                app_end_ = static_cast<std::size_t>(r);
+                return;
+            }
+            const int code = SSL_get_error(ssl_, r);
+            if (code == SSL_ERROR_WANT_READ) return;
+            if (code == SSL_ERROR_ZERO_RETURN) {
+                peer_closed_ = true; // close_notify: the authenticated end of the stream
+                return;
+            }
+            return fail_from(r);
+        }
+    }
+
+    // Records the alerts OpenSSL sends and receives: error() reports them.
+    static void on_info(const SSL* ssl, int where, int value) {
+        if (!(where & SSL_CB_ALERT)) return;
+        auto* self = static_cast<openssl_engine*>(SSL_get_app_data(ssl));
+        const int level = value >> 8, description = value & 0xff;
+        if (where & SSL_CB_READ) {
+            if (description == 0 && self->state_ == state::established) return; // close_notify
+            if (level == 2 || description == 0) self->received_alert_ = description;
+        } else if (level == 2) {
+            self->sent_alert_ = description;
+        }
+    }
+
+    // Server ALPN: the server's preference order wins (RFC 7301 §3.2).
+    static int select_alpn(SSL*, const unsigned char** out, unsigned char* out_size, const unsigned char* in, unsigned in_size, void* arg) {
+        auto* self = static_cast<openssl_engine*>(arg);
+        for (const auto& p : self->config_->alpn) {
+            detail::reader offered{detail::view(in, in_size)};
+            while (!offered.empty()) {
+                const auto candidate = offered.vector(1);
+                if (!offered.ok()) return SSL_TLSEXT_ERR_ALERT_FATAL;
+                if (std::ranges::equal(candidate, detail::bytes(p))) {
+                    *out = candidate.data();
+                    *out_size = static_cast<unsigned char>(candidate.size());
+                    return SSL_TLSEXT_ERR_OK;
+                }
+            }
+        }
+        return SSL_TLSEXT_ERR_ALERT_FATAL; // no_application_protocol
+    }
+
+    // Client: replaces OpenSSL's chain verification. Pins and the trust-verification sender, or
+    // the Web PKI (OpenSSL's own verification, with the server's name).
+    static int verify_certificate(X509_STORE_CTX* store, void*) {
+        auto* ssl = static_cast<SSL*>(X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx()));
+        auto* self = static_cast<openssl_engine*>(SSL_get_app_data(ssl));
+        if (!self->keep_chain(store)) {
+            self->reason_ = errc::internal_error;
+            X509_STORE_CTX_set_error(store, X509_V_ERR_OUT_OF_MEM);
+            return 0;
+        }
+        if (self->web_pki_) {
+            const int ok = X509_verify_cert(store);
+            if (ok != 1) self->reason_ = detail::verify_error_alert(X509_STORE_CTX_get_error(store));
+            return ok == 1 ? 1 : 0;
+        }
+        if (const auto& pins = self->config_->pinned_certificates; !pins.empty()) {
+            const auto leaf = detail::certificate_public_key(
+                {reinterpret_cast<const detail::byte*>(self->chain_[0].data()), self->chain_[0].size()});
+            const bool pinned = std::ranges::any_of(pins, [&](const certificate& c) {
+                return !leaf.empty() && std::ranges::equal(c.public_key_info(), std::as_bytes(leaf));
+            });
+            if (!pinned) {
+                self->reason_ = errc::unknown_ca;
+                X509_STORE_CTX_set_error(store, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
+                return 0;
+            }
+        }
+        return 1; // the trust-verification sender, if any, decides once the handshake is verified
+    }
+
+    // The chain as the server sent it (DER, leaf first), for peer_certificates().
+    bool keep_chain(X509_STORE_CTX* store) noexcept {
+        try {
+            chain_der_.clear();
+            chain_.clear();
+            STACK_OF(X509)* sent = X509_STORE_CTX_get0_untrusted(store);
+            const int count = sent ? sk_X509_num(sent) : 0;
+            for (int i = 0; i < count; ++i) {
+                X509* x = sk_X509_value(sent, i);
+                const int size = i2d_X509(x, nullptr);
+                if (size <= 0) return false;
+                auto& der = chain_der_.emplace_back(static_cast<std::size_t>(size));
+                auto* p = reinterpret_cast<unsigned char*>(der.data());
+                i2d_X509(x, &p);
+            }
+            if (chain_der_.empty()) return false;
+            for (const auto& der : chain_der_) chain_.emplace_back(der);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    std::shared_ptr<const engine_config> config_;
+    SSL_CTX* ctx_ = nullptr;
+    SSL* ssl_ = nullptr;
+    BIO* rbio_ = nullptr; // records from the peer (owned by ssl_)
+    BIO* wbio_ = nullptr; // records to the peer (owned by ssl_)
+    std::unique_ptr<buffer> in_, out_, plain_, app_;
+    std::size_t out_begin_ = 0, out_end_ = 0, app_begin_ = 0, app_end_ = 0;
+    state state_ = state::idle;
+    tls::role role_ = tls::role::server;
+    bool role_chosen_ = false, eof_ = false, peer_closed_ = false, close_queued_ = false, close_written_ = false;
+    bool web_pki_ = false;
+    errc error_ = detail::no_error;
+    errc reason_ = detail::no_error;
+    int received_alert_ = -1, sent_alert_ = -1;
+    std::string alpn_;
+    std::vector<std::vector<std::byte>> chain_der_;
+    std::vector<std::span<const std::byte>> chain_;
+};
+
+static_assert(engine<openssl_engine>);
+
+} // namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls
