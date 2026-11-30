@@ -1310,10 +1310,12 @@ private:
                 detail::reader algorithms{data.vector(2)};
                 if (!data.end() || algorithms.empty()) return fail(errc::decode_error);
                 request_scheme_count_ = 0;
+                server_accepts_p256_ = false;
                 while (!algorithms.empty()) {
                     const auto scheme = algorithms.number(2);
                     if (!algorithms.ok()) return fail(errc::decode_error);
-                    if (request_scheme_count_ != request_schemes_.size())
+                    server_accepts_p256_ |= scheme == detail::signature_scheme; // wherever it is in the list
+                    if (request_scheme_count_ != request_schemes_.size())    // the challenge sees the first ones
                         request_schemes_[request_scheme_count_++] = static_cast<signature_scheme>(scheme);
                 }
                 schemes = true;
@@ -1460,8 +1462,7 @@ private:
         const auto context = view(request_context_).first(request_context_size_);
         // An ECDSA P-256 identity is presented if the server accepts its scheme; otherwise none.
         const detail::identity* id = certificate_requested_ && client_identity_ ? client_identity_.native().get() : nullptr;
-        const auto accepted = std::span(request_schemes_.data(), request_scheme_count_);
-        if (id && std::ranges::find(accepted, static_cast<signature_scheme>(detail::signature_scheme)) == accepted.end()) id = nullptr;
+        if (!server_accepts_p256_) id = nullptr;
         // Certificate: the request's context, then the identity's entries (from the Certificate
         // message built when the credentials were loaded: type, length, empty context, list length).
         const view entries = id ? view(id->certificate_message).subspan(8) : view{};
@@ -1612,8 +1613,9 @@ private:
     std::array<byte, 255> request_context_{};
     std::size_t request_context_size_ = 0;
     // The server's CertificateRequest (#47): its schemes and CA names, and the identity presented.
-    std::array<signature_scheme, 32> request_schemes_{};
+    std::array<signature_scheme, 64> request_schemes_{};
     std::size_t request_scheme_count_ = 0;
+    bool server_accepts_p256_ = false;
     std::array<byte, 4096> request_cas_{};
     std::array<std::span<const std::byte>, 32> request_ca_spans_{};
     std::size_t request_ca_count_ = 0;
