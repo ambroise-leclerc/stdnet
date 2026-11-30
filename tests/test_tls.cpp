@@ -584,6 +584,19 @@ TEST("tls: system_trust_anchors returns the platform's roots (#42)") {
         CHECK(one.size() == 1 && std::ranges::equal(one[0].der(), tls::certificate::from_pem(read_file(fixtures + "/ca-cert.pem")).der()));
     });
     with(fixtures + "/no-such-file.pem", [&] { CHECK(tls::system_trust_anchors(ec).size() == roots.size() && !ec); });
+    // A root stdnet cannot parse is skipped, not the whole bundle (unlike all_from_pem).
+    const auto mixed = std::filesystem::temp_directory_path() / "stdnet-mixed-bundle.pem";
+    {
+        std::ofstream out(mixed, std::ios::binary);
+        out << "-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n"   // not a certificate
+            << "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"       // not base64
+            << read_file(fixtures + "/ca-cert.pem");
+    }
+    with(mixed.string(), [&] {
+        const auto one = tls::system_trust_anchors(ec);
+        CHECK(!ec && one.size() == 1);
+    });
+    std::filesystem::remove(mixed);
 #endif
 }
 

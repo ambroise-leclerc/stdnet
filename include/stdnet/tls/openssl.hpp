@@ -98,11 +98,15 @@ inline X509_STORE* openssl_default_store() noexcept {
         (void)X509_STORE_set_default_paths(s); // missing locations are not an error
         ERR_pop_to_mark();
         std::vector<certificate> roots;
+        std::error_code ec; // no platform store: OpenSSL's locations only
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
         try {
-            std::error_code ec;
             roots = system_trust_anchors(ec);
-        } catch (...) {
+        } catch (...) { // out of memory: OpenSSL's locations only
         }
+#else
+        roots = system_trust_anchors(ec);
+#endif
         if (!add_to_store(s, roots)) {
             X509_STORE_free(s);
             s = nullptr;
