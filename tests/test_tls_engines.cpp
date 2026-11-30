@@ -13,6 +13,10 @@
 #if defined(STDNET_TEST_MBEDTLS)
 #include <stdnet/tls/mbedtls.hpp>
 #endif
+#if defined(_WIN32)
+#define STDNET_TEST_SCHANNEL 1 // Schannel is part of the system (#43)
+#include <stdnet/tls/schannel.hpp>
+#endif
 
 #include <cstring>
 #include <deque>
@@ -306,6 +310,19 @@ void web_pki() {
     CHECK(run("localhost", "/cert.pem") == tls::errc::unknown_ca);            // another root
 }
 
+// A client with a name but neither pin, verifier nor anchors: Web PKI with the system's roots.
+template <class C, class S>
+void system_store_default() {
+    auto c = client_config({}, nullptr);
+    CHECK(C::can_authenticate_server(*c));
+    C client(c);
+    S server(server_config()); // self-signed: not in the system store
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(client.failed() && client.error() == tls::errc::unknown_ca);
+}
+
 } // namespace
 
 // Registers the tests of one client engine against one server engine.
@@ -336,16 +353,7 @@ STDNET_ENGINE_PAIR(tls::builtin_engine, tls::openssl_engine, "builtin -> openssl
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::builtin_engine, "openssl -> builtin")
 TEST("tls engines openssl: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::openssl_engine>(); }
 TEST("tls engines openssl -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::openssl_engine, tls::builtin_engine>(); }
-TEST("tls engines openssl: the system trust store is the default") {
-    auto c = client_config({}, nullptr);
-    CHECK(tls::openssl_engine::can_authenticate_server(*c)); // a name: Web PKI with the system's roots
-    tls::openssl_engine client(c);
-    tls::builtin_engine server(server_config()); // self-signed: not in the system store
-    client.set_role(tls::role::client);
-    server.set_role(tls::role::server);
-    pump(client, server);
-    CHECK(client.failed() && client.error() == tls::errc::unknown_ca);
-}
+TEST("tls engines openssl: the system trust store is the default") { system_store_default<tls::openssl_engine, tls::builtin_engine>(); }
 #endif
 
 #if defined(STDNET_TEST_MBEDTLS)
@@ -363,6 +371,22 @@ TEST("tls engines mbedtls -> builtin: Web PKI with trust anchors and the server'
 #if defined(STDNET_TEST_OPENSSL) && defined(STDNET_TEST_MBEDTLS)
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::mbedtls_engine, "openssl -> mbedtls")
 STDNET_ENGINE_PAIR(tls::mbedtls_engine, tls::openssl_engine, "mbedtls -> openssl")
+#endif
+
+#if defined(STDNET_TEST_SCHANNEL)
+// Schannel: client role only (#43). Schannel offers AES-GCM suites only, which the built-in engine
+// does not have yet (#50): its server is OpenSSL's here.
+TEST("tls engines schannel: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::schannel_engine>(); }
+TEST("tls engines schannel: the server role is not supported") {
+    tls::schannel_engine server(server_config());
+    CHECK(!server.set_role(tls::role::server));
+    CHECK(!server.failed() && !server.handshake_complete());
+}
+#if defined(STDNET_TEST_OPENSSL)
+STDNET_ENGINE_PAIR(tls::schannel_engine, tls::openssl_engine, "schannel -> openssl")
+TEST("tls engines schannel -> openssl: Web PKI with trust anchors and the server's name") { web_pki<tls::schannel_engine, tls::openssl_engine>(); }
+TEST("tls engines schannel: the system trust store is the default") { system_store_default<tls::schannel_engine, tls::openssl_engine>(); }
+#endif
 #endif
 
 int main(int argc, char** argv) { return check::run_all(argc, argv); }

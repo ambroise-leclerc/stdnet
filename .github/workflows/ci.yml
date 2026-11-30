@@ -159,6 +159,18 @@ jobs:
       - run: cmake --build build --config Debug -j 4
       - run: ctest --test-dir build -C Debug --output-on-failure --no-tests=error
 
+  tls-schannel:
+    # The Schannel engine as the engine of the TAPS layer (#43), client role: the engine tests and a
+    # public HTTPS server validated by Windows' chain engine. The listener tests need an engine with
+    # the server role, so only the client side runs here; schannel -> openssl runs in
+    # tls-openssl-windows.
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - run: cmake -S . -B build -DSTDNET_TLS_ENGINE=schannel -DSTDNET_TEST_NETWORK=ON
+      - run: cmake --build build --config Debug -j 4 --target stdnet_tls_engine_tests taps_get
+      - run: ctest --test-dir build -C Debug --output-on-failure --no-tests=error -R "stdnet_tls_engine_tests|example_taps_get_web_pki"
+
   tls-openssl-macos:
     # The OpenSSL engine with Apple Clang (#42), Homebrew's OpenSSL linked statically; the Web PKI
     # test runs with OpenSSL's own locations made empty (/etc/ssl/cert.pem must be enough).

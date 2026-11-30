@@ -162,7 +162,7 @@ malformed one, is `invalid_credentials`. `all_from_pem_file` is its hosted conve
 ## Engines
 
 The adaptors (`tls::stream`, the TAPS `connection` and listener) drive any type modelling
-`tls::engine`. Three engines model it; `STDNET_TLS_ENGINE` selects the one of the TAPS layer
+`tls::engine`. Four engines model it; `STDNET_TLS_ENGINE` selects the one of the TAPS layer
 (`tls::default_engine`), and the others stay usable with `tls::stream` when their library is linked:
 
 | Engine | Header | Library | Server authentication (client) | Use |
@@ -170,6 +170,7 @@ The adaptors (`tls::stream`, the TAPS `connection` and listener) drive any type 
 | `tls::builtin_engine` | `<stdnet/tls/engine.hpp>` | none | pin and/or trust-verification sender | every profile, embedded targets, servers with their own identity |
 | `tls::openssl_engine` | `<stdnet/tls/openssl.hpp>` | OpenSSL 3 | pin and/or sender, else Web PKI (system store or `trust_anchors`) | hosted clients of the public Internet |
 | `tls::mbedtls_engine` | `<stdnet/tls/mbedtls.hpp>` | mbedTLS 3.6 | pin and/or sender, else Web PKI (`trust_anchors`) | ESP32 (ESP-TLS), Cortex-M SDKs, hardware acceleration |
+| `tls::schannel_engine` | `<stdnet/tls/schannel.hpp>` | Schannel (Windows) | pin and/or sender, else Web PKI (Windows' chain engine, or `trust_anchors`) | Windows clients: nothing to ship, the system's roots and policies |
 
 ### The engine concept
 
@@ -195,17 +196,17 @@ adaptors use exactly these members:
 
 `tls::server_engine` keeps the phase 1 behaviour: a `builtin_engine` whose role is fixed to server
 at construction. The adaptors serialise the calls on one engine (one mutex per stream). The other engines only have
-to model this concept: a future `std::net` TLS, a platform library (Schannel, Network.framework),
-or a hardware TLS offload.
+to model this concept: a future `std::net` TLS, a platform library (Schannel, below), or a
+hardware TLS offload.
 
 ### Trust policy, the same on every engine
 
-| Configuration of the client | Built-in | OpenSSL | mbedTLS |
-|---|---|---|---|
-| pinned certificate(s) | the leaf's public key must match | same | same |
-| trust-verification sender | asked once the server's Finished is checked | asked once the server's Finished is checked (the client's flight is held back until the decision) | asked once the server's Finished is checked (the handshake is driven step by step) |
-| neither, with a server name | `no_trust_policy` | Web PKI: system trust store, or `trust_anchors`; name (DNS or IP) and dates checked | Web PKI with `trust_anchors` (`no_trust_policy` without them) |
-| neither, without a name | `no_trust_policy` | `no_trust_policy` | `no_trust_policy` |
+| Configuration of the client | Built-in | OpenSSL | mbedTLS | Schannel |
+|---|---|---|---|---|
+| pinned certificate(s) | the leaf's public key must match | same | same | same |
+| trust-verification sender | asked once the server's Finished is checked | asked once the server's Finished is checked (the client's flight is held back until the decision) | asked once the server's Finished is checked (the handshake is driven step by step) | asked once the handshake is verified (the client's Finished is held back) |
+| neither, with a server name | `no_trust_policy` | Web PKI: system trust store, or `trust_anchors`; name (DNS or IP) and dates checked | Web PKI with `trust_anchors` (`no_trust_policy` without them) | Web PKI: Windows' chain engine, or exclusively `trust_anchors` |
+| neither, without a name | `no_trust_policy` | `no_trust_policy` | `no_trust_policy` | `no_trust_policy` |
 
 A mismatched pin is `unknown_ca`, a rejection by the sender `certificate_unknown` (the alert the
 server receives too; the OpenSSL and mbedTLS clients send it in plaintext, which an mbedTLS
@@ -241,11 +242,34 @@ What a Web PKI client trusts when it is given no `trust_anchors`:
 | built-in | no Web PKI (`no_trust_policy`) | same | same |
 | OpenSSL | OpenSSL's locations (`OPENSSLDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) and `system_trust_anchors()` | same | same |
 | mbedTLS | `no_trust_policy`: give it `trust_anchors` (for instance `system_trust_anchors()`) | same | same |
+| Schannel | - | - | Windows' chain engine: the ROOT store, roots fetched on demand, Disallowed, the usages an administrator set |
 
 With OpenSSL linked statically, `OPENSSLDIR` is a directory of the build machine and usually does
 not exist where the program runs; the platform's roots make Web PKI work there anyway. The CI jobs
 `tls-openssl-windows` and `tls-openssl-macos` check it against a public server with OpenSSL's own
 locations made empty.
+
+### Schannel engine (Windows, client role)
+
+`tls::schannel_engine` (#43): SSPI with memory buffers (`InitializeSecurityContextW`,
+`EncryptMessage`, `DecryptMessage`), never a socket. Nothing to ship or patch: Schannel is
+serviced with Windows. TLS 1.3 only, like the other engines, which Schannel offers from Windows 11
+and Windows Server 2022 (an older system fails the handshake); the suites (AES-GCM; Schannel has no
+ChaCha20-Poly1305), groups and signature schemes are those the system enables. Web PKI goes through
+Windows' chain engine (`CertGetCertificateChain`, `CERT_CHAIN_POLICY_SSL`): the roots of the ROOT
+store and those Windows Update fetches on demand, the Disallowed store, the usages an administrator
+set, the server's DNS name or IP address; with `trust_anchors`, those roots only. Revocation is not
+checked, as with the other engines. The client role only: `set_role(role::server)` returns false, so
+with `STDNET_TLS_ENGINE=schannel` a TAPS listener fails with `not_supported` (servers use the
+built-in or OpenSSL engine). Each connection allocates about 50 KiB of staging buffers.
+
+**Network.framework (macOS, iOS): not an engine.** Investigated for #43: Network.framework performs
+its own I/O (`nw_connection` owns the socket, and its framers sit above TLS), so it cannot be fed
+records by the adaptors, which is what `tls::engine` requires. Security.framework's `SSLContext`,
+which could, is deprecated and has no TLS 1.3. On Apple platforms the OpenSSL engine with
+`system_trust_anchors()` (`/etc/ssl/cert.pem`) is the supported way. Using Network.framework would
+mean a transport of its own behind the TAPS layer (a `connection` whose stack is Network.framework
+end to end), not an engine; that is outside #43.
 
 ### mbedTLS engine (spike for RP2040 and ESP32)
 
@@ -359,13 +383,13 @@ of their libraries.
 ## Configuration and profiles
 
 `STDNET_TLS_ENGINE` (CMake, written to `<stdnet/config_site.hpp>`, #34) selects `builtin`
-(default), `openssl`, `mbedtls` or `none`; `STDNET_TLS_MAX_RECORD` and `STDNET_TLS_MAX_HANDSHAKE`
+(default), `openssl`, `mbedtls`, `schannel` (Windows) or `none`; `STDNET_TLS_MAX_RECORD` and `STDNET_TLS_MAX_HANDSHAKE`
 size the built-in engine. Feature detection: `STDNET_LIB_TLS` (`202612L`) in `<stdnet/version.hpp>`,
 `stdnet::lib_tls` and `stdnet::tls::available` in code, also after `import stdnet;`.
 
 | Profile | TLS |
 |---|---|
-| Hosted (Linux, macOS, Windows) | built-in engine (client and server), or OpenSSL (Web PKI) |
+| Hosted (Linux, macOS, Windows) | built-in engine (client and server), or OpenSSL (Web PKI); on Windows also Schannel (client) |
 | Cortex-M (#5) | built-in engine (measured above, smaller limits with RFC 8449), or mbedTLS |
 | ESP32 (#6) | mbedTLS (ESP-TLS); the built-in engine is portable, unmeasured |
 | 8-bit AVR (#3, #4) | none: 16 KiB records, the transcript and the certificate do not fit in 2–16 KB of RAM |

@@ -141,6 +141,8 @@ using stdnet::tls::system_random;
 using stdnet::tls::openssl_engine;
 #elif STDNET_TLS_ENGINE_ID == 3
 using stdnet::tls::mbedtls_engine;
+#elif STDNET_TLS_ENGINE_ID == 4
+using stdnet::tls::schannel_engine;
 #endif
 #endif
 } // namespace stdnet::tls
