@@ -6,9 +6,10 @@
 //
 //  * no TLS library to ship or patch: Schannel is part of the system and serviced with it;
 //  * Web PKI through the system chain engine (CertGetCertificateChain, then
-//    CertVerifyCertificateChainPolicy with CERT_CHAIN_POLICY_SSL): the roots of Windows Update and
+//    CertVerifyCertificateChainPolicy with CERT_CHAIN_POLICY_SSL): the roots Windows Update has downloaded and
 //    those an administrator installed (the proxy roots of an enterprise), the Disallowed store,
-//    the name check; or exclusively the configured trust_anchors.
+//    the name check, offline (nothing is fetched: the engine must not block); or exclusively the
+//    configured trust_anchors.
 //
 // TLS 1.3 only, like the other engines (Schannel offers it from Windows 11 and Windows Server
 // 2022; elsewhere the handshake fails with protocol_version). The suites, groups and signature
@@ -490,7 +491,7 @@ private:
         return web_pki(leaf);
     }
 
-    // Web PKI with Windows' chain engine (system_trust.hpp): the system's roots, fetched on demand,
+    // Web PKI with Windows' chain engine (system_trust.hpp): the system's roots (offline),
     // or exclusively the configured trust anchors; the server's name.
     errc web_pki(PCCERT_CONTEXT) noexcept {
         return detail::windows_web_pki(chain_, detail::web_pki_name(config_->server_name), config_->trust_anchors);

@@ -242,7 +242,7 @@ What a Web PKI client trusts when it is given no `trust_anchors`:
 | built-in | no Web PKI (`no_trust_policy`) | same | same |
 | OpenSSL | OpenSSL's locations (`OPENSSLDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) and `system_trust_anchors()` | same | same |
 | mbedTLS | `no_trust_policy`: give it `trust_anchors` (for instance `system_trust_anchors()`) | same | same |
-| Schannel | - | - | Windows' chain engine: the ROOT store, roots fetched on demand, Disallowed, the usages an administrator set |
+| Schannel | - | - | Windows' chain engine: offline: the ROOT store (roots Windows has downloaded), Disallowed, the usages an administrator set |
 
 With OpenSSL linked statically, `OPENSSLDIR` is a directory of the build machine and usually does
 not exist where the program runs; the platform's roots make Web PKI work there anyway. The CI jobs
@@ -257,7 +257,7 @@ serviced with Windows. TLS 1.3 only, like the other engines, which Schannel offe
 and Windows Server 2022 (an older system fails the handshake); the suites (AES-GCM; Schannel has no
 ChaCha20-Poly1305), groups and signature schemes are those the system enables. Web PKI goes through
 Windows' chain engine (`CertGetCertificateChain`, `CERT_CHAIN_POLICY_SSL`): the roots of the ROOT
-store and those Windows Update fetches on demand, the Disallowed store, the usages an administrator
+store (the public roots Windows has downloaded; nothing is fetched, the engine being sans-I/O), the Disallowed store, the usages an administrator
 set, the server's DNS name or IP address; with `trust_anchors`, those roots only. Revocation is not
 checked, as with the other engines. The client role only: `set_role(role::server)` returns false, so
 with `STDNET_TLS_ENGINE=schannel` a TAPS listener fails with `not_supported` (servers use the
