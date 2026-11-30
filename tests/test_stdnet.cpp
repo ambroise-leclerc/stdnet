@@ -570,6 +570,24 @@ TEST("preconnection: a refused address starts the next attempt at once (#44)") {
     CHECK(std::chrono::steady_clock::now() - begin < 1500ms); // not after the 2 s delay
 }
 
+TEST("preconnection: races on an io_context run by four threads (#44)") {
+    net::io_context ctx;
+    tcp::endpoint dead;
+    {
+        auto acc = make_listener(ctx);
+        dead = acc.local_endpoint();
+    }
+    tcp::acceptor good(ctx, tcp::endpoint(net::ip::address_v4::loopback(), 0));
+    std::vector<std::unique_ptr<race>> races; // started from this thread, before the others run
+    for (int i = 0; i != 64; ++i)
+        races.push_back(std::make_unique<race>(ctx, std::vector{dead, good.local_endpoint(), dead, good.local_endpoint()},
+                                               i % 2 ? 10ms : 0ms));
+    std::vector<std::thread> threads; // run() returns once every race has completed
+    for (int i = 0; i != 4; ++i) threads.emplace_back([&] { ctx.run(); });
+    for (auto& t : threads) t.join();
+    CHECK(std::ranges::all_of(races, [](const auto& r) { return r->out.done && r->out.value.has_value(); }));
+}
+
 TEST("preconnection: when every attempt fails, the last error is reported (#44)") {
     net::io_context ctx;
     tcp::endpoint dead;

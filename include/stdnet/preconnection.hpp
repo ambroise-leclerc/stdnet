@@ -24,6 +24,7 @@
 #include "socket.hpp"
 #include "tls.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -588,6 +589,8 @@ struct initiate_impl {
     bool start_next = false;         // an attempt failed, or the delay elapsed: start the next one
     bool timer_running = false, timer_due = false;
     bool settle_posted = false;
+    bool starting = false, settle_again = false; // a settle is starting operations outside the mutex
+    std::atomic<int> callbacks{0};               // completions of attempts or of the timer still running
     clock_type::time_point last_start{};
     ex::inplace_stop_source timer_stop;
     op_slot<timer_state> timer;
@@ -656,22 +659,34 @@ struct initiate_impl {
     // ---- completions: record, then settle on a fresh completion of the io_context
 
     void resolve_done(ip::resolve_results<Protocol>* results, std::error_code ec, bool was_stopped) noexcept {
-        std::lock_guard lock(mutex);
-        resolved = true;
-        resolve_error = ec;
-        resolve_stopped = was_stopped;
-        if (results) {
-            try {
-                candidates = interleave(std::move(*results));
-            } catch (...) {
-                candidates = std::move(*results); // the resolver's order
+        callbacks.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard lock(mutex);
+            resolved = true;
+            resolve_error = ec;
+            resolve_stopped = was_stopped;
+            if (results) {
+                try {
+                    candidates = interleave(std::move(*results));
+                } catch (...) {
+                    candidates = std::move(*results); // the resolver's order
+                }
             }
+            post_settle();
         }
-        post_settle();
+        callbacks.fetch_sub(1, std::memory_order_release); // the last access to *this
     }
 
     void attempt_done(attempt& a, std::error_code ec) noexcept {
-        std::lock_guard lock(mutex);
+        callbacks.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard lock(mutex);
+            record_attempt(a, ec);
+        }
+        callbacks.fetch_sub(1, std::memory_order_release); // the last access to *this
+    }
+
+    void record_attempt(attempt& a, std::error_code ec) noexcept { // under the mutex
         a.running = false;
         --running;
         if (!ec && !winner && !stopped) {
@@ -687,10 +702,14 @@ struct initiate_impl {
     }
 
     void timer_done() noexcept {
-        std::lock_guard lock(mutex);
-        timer_running = false;
-        timer_due = true;
-        post_settle();
+        callbacks.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard lock(mutex);
+            timer_running = false;
+            timer_due = true;
+            post_settle();
+        }
+        callbacks.fetch_sub(1, std::memory_order_release); // the last access to *this
     }
 
     void stop_all() noexcept {
@@ -714,6 +733,18 @@ struct initiate_impl {
         std::unique_lock lock(mutex);
         settle_posted = false;
         if (finished || !resolved) return;
+        // Another settle is starting operations outside the mutex: it settles again when done.
+        if (starting) {
+            settle_again = true;
+            return;
+        }
+        // A completion of an attempt or of the timer has posted this settle but has not returned
+        // yet (several threads run the io_context): nothing it may still touch is destroyed or
+        // reused until it has.
+        if (callbacks.load(std::memory_order_acquire) != 0) {
+            post_settle();
+            return;
+        }
         const bool quiet = running == 0 && !timer_running;
         if (resolve_stopped || resolve_error || winner || stopped) {
             if (!quiet) return; // the losers and the timer complete first
@@ -754,11 +785,21 @@ struct initiate_impl {
             arm = true;
         }
         const auto deadline = last_start + delay;
+        if (to_start.empty() && !arm) return;
+        // The operations start outside the mutex (a completion may run inline); until they have,
+        // the other settles wait (starting), so that none can finish and destroy them meanwhile.
+        starting = true;
         lock.unlock();
-        for (attempt* a : to_start) a->op->start(); // outside the mutex: a completion may run inline
+        for (attempt* a : to_start) a->op->start();
         if (arm) {
             timer.emplace(emplacer{[&] { return ex::connect(async_resume_at(ctx->get_scheduler(), deadline), timer_rcvr{this}); }});
             timer->start();
+        }
+        lock.lock();
+        starting = false;
+        if (settle_again) {
+            settle_again = false;
+            post_settle();
         }
     }
 
