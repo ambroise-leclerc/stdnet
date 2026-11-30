@@ -468,8 +468,30 @@ private:
         }
         if (self->web_pki_) {
             const int ok = X509_verify_cert(store);
-            if (ok != 1) self->reason_ = detail::verify_error_alert(X509_STORE_CTX_get_error(store));
-            return ok == 1 ? 1 : 0;
+            if (ok != 1) {
+                self->reason_ = detail::verify_error_alert(X509_STORE_CTX_get_error(store));
+                return 0;
+            }
+            // The platform's explicit distrust of any certificate of the chain (Windows'
+            // Disallowed store), which a root store alone cannot express (#42).
+            if (!self->config_->trust_anchors.empty()) return 1;
+            STACK_OF(X509)* chain = X509_STORE_CTX_get0_chain(store);
+            for (int i = 0; chain && i < sk_X509_num(chain); ++i) {
+                unsigned char* der = nullptr;
+                const int size = i2d_X509(sk_X509_value(chain, i), &der);
+                if (size <= 0) {
+                    self->reason_ = errc::internal_error;
+                    return 0;
+                }
+                const bool distrusted = detail::system_distrusts(std::as_bytes(std::span(der, static_cast<std::size_t>(size))));
+                OPENSSL_free(der);
+                if (distrusted) {
+                    self->reason_ = errc::certificate_revoked;
+                    X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_REJECTED);
+                    return 0;
+                }
+            }
+            return 1;
         }
         if (const auto& pins = self->config_->pinned_certificates; !pins.empty()) {
             const auto leaf = detail::certificate_public_key(

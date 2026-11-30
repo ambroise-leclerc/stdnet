@@ -598,6 +598,16 @@ TEST("tls: system_trust_anchors returns the platform's roots (#42)") {
     });
     std::filesystem::remove(mixed);
 #endif
+    // Explicit distrust (Windows' Disallowed store): not a test certificate; on Windows, every
+    // certificate of the Disallowed store.
+    CHECK(!d::system_distrusts(tls::certificate::from_pem(read_file(fixtures + "/cert.pem")).der()));
+#if defined(_WIN32)
+    const d::store_handle disallowed{CertOpenSystemStoreW(0, L"Disallowed")};
+    if (PCCERT_CONTEXT c = disallowed.handle ? CertEnumCertificatesInStore(disallowed.handle, nullptr) : nullptr) {
+        CHECK(d::system_distrusts(std::as_bytes(std::span(c->pbCertEncoded, c->cbCertEncoded))));
+        CertFreeCertificateContext(c);
+    }
+#endif
 }
 
 namespace {

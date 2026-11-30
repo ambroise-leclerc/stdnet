@@ -23,6 +23,8 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
+#include <new>
 #include <string_view>
 #include <system_error>
 #include <vector>
@@ -96,7 +98,51 @@ struct store_handle {
         if (handle) CertCloseStore(handle, 0);
     }
 };
+
+// Whether a certificate of the store is also in Windows' Disallowed store (explicit distrust).
+inline bool in_disallowed(HCERTSTORE disallowed, PCCERT_CONTEXT c) noexcept {
+    if (!disallowed) return false;
+    PCCERT_CONTEXT found = CertFindCertificateInStore(disallowed, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_EXISTING, c, nullptr);
+    if (!found) return false;
+    CertFreeCertificateContext(found);
+    return true;
+}
+
+// Whether a root of the store may anchor a TLS server's chain: an administrator can restrict a
+// root's usages with a property of the store entry, which the DER does not carry.
+inline bool root_for_server_authentication(PCCERT_CONTEXT c) noexcept {
+    DWORD size = 0;
+    if (!CertGetEnhancedKeyUsage(c, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG, nullptr, &size))
+        return GetLastError() == static_cast<DWORD>(CRYPT_E_NOT_FOUND); // no property: no restriction
+    const std::unique_ptr<unsigned char[]> storage(new (std::nothrow) unsigned char[size]);
+    if (!storage) return false;
+    auto* usage = reinterpret_cast<CERT_ENHKEY_USAGE*>(storage.get());
+    if (!CertGetEnhancedKeyUsage(c, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG, usage, &size)) return false;
+    for (DWORD i = 0; i != usage->cUsageIdentifier; ++i)
+        if (std::string_view(usage->rgpszUsageIdentifier[i]) == szOID_PKIX_KP_SERVER_AUTH) return true;
+    return false; // a property without server authentication (an empty one allows nothing)
+}
 #endif
+
+// Whether the platform explicitly distrusts this certificate (DER), whatever its place in a
+// chain: on Windows, the Disallowed store; elsewhere, distrust is expressed by leaving the root
+// out of the bundle, so nothing more is checked. A Web PKI validation built on
+// system_trust_anchors() checks every certificate of the chain with it (the OpenSSL engine does).
+inline bool system_distrusts(std::span<const std::byte> der) noexcept {
+#if defined(_WIN32)
+    static const HCERTSTORE disallowed = CertOpenSystemStoreW(0, L"Disallowed"); // for the process
+    if (!disallowed || der.empty()) return false;
+    PCCERT_CONTEXT c = CertCreateCertificateContext(X509_ASN_ENCODING, reinterpret_cast<const BYTE*>(der.data()),
+                                                    static_cast<DWORD>(der.size()));
+    if (!c) return false;
+    const bool distrusted = in_disallowed(disallowed, c);
+    CertFreeCertificateContext(c);
+    return distrusted;
+#else
+    (void)der;
+    return false;
+#endif
+}
 
 } // namespace detail
 
@@ -107,18 +153,13 @@ inline std::vector<certificate> system_trust_anchors(std::error_code& ec) {
         ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
         return {};
     }
-    // A root an administrator distrusted stays in ROOT and is also in Disallowed, which Windows'
-    // own verification honours: such roots are left out.
+    // What Windows' own verification honours and the DER does not carry: a root an administrator
+    // distrusted (it stays in ROOT and is also in Disallowed), and a root whose usages exclude
+    // server authentication. Such roots are left out.
     const detail::store_handle disallowed{CertOpenSystemStoreW(0, L"Disallowed")};
     std::vector<certificate> result;
     for (PCCERT_CONTEXT c = nullptr; (c = CertEnumCertificatesInStore(roots.handle, c)) != nullptr;) {
-        if (disallowed.handle) {
-            if (PCCERT_CONTEXT found = CertFindCertificateInStore(disallowed.handle, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
-                                                                  CERT_FIND_EXISTING, c, nullptr)) {
-                CertFreeCertificateContext(found);
-                continue;
-            }
-        }
+        if (detail::in_disallowed(disallowed.handle, c) || !detail::root_for_server_authentication(c)) continue;
         std::error_code skipped;
         auto cert = certificate::from_der(std::as_bytes(std::span(c->pbCertEncoded, c->cbCertEncoded)), skipped);
         if (!skipped) result.push_back(std::move(cert));
