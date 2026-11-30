@@ -62,6 +62,9 @@ find_package(Threads REQUIRED)
 target_link_libraries(stdnet INTERFACE Threads::Threads)
 if(WIN32)
     target_link_libraries(stdnet INTERFACE ws2_32 bcrypt crypt32)
+elseif(APPLE)
+    # tls::system_trust_anchors (#42): the system's anchors through Security.framework.
+    target_link_libraries(stdnet INTERFACE "-framework Security" "-framework CoreFoundation")
 endif()
 if(MSVC)
     # Required by stdexec (and by any std::execution implementation relying on __VA_OPT__):
