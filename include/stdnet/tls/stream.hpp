@@ -371,8 +371,10 @@ struct tls_op final : trust_target, identity_target {
     bool step(Engine& e, std::span<const std::byte>& to_send, std::span<std::byte>& to_receive) noexcept {
         if constexpr (Kind == op_kind::shutdown) e.shutdown(); // queue close_notify before flushing
         // Pending output first (handshake flight, alerts, close_notify), when this operation may
-        // transmit: a receive transmits only an alert, and only when no send is under way.
-        const bool may_transmit = Kind != op_kind::receive || owns_transmission_ || (e.failed() && !state_->sending && !state_->transmitting);
+        // transmit: a receive transmits only when no send is under way (a send flushes the output
+        // itself). What a receive leaves is control output: an alert, or the answer to the peer's
+        // KeyUpdate(update_requested), which the peer may wait for before it sends more (#53).
+        const bool may_transmit = Kind != op_kind::receive || owns_transmission_ || (!state_->sending && !state_->transmitting);
         if (may_transmit && (owns_transmission_ || !state_->transmitting)) {
             auto out = e.send_buffer();
             if (!out.empty()) {

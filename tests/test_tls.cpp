@@ -335,6 +335,52 @@ TEST("tls: P-256 ECDH matches RFC 5903 section 8.1 (#51)") {
     CHECK(!d::p256_ecdh(i, bad, a));
 }
 
+TEST("tls: zero-length Handshake and Alert records are unexpected_message, application data is not refused by its header (#53)") {
+    d::record_header_info info;
+    for (const bool encrypted : {false, true}) {
+        CHECK(d::parse_record_header(hex("1603030000"), encrypted, info) == tls::errc::unexpected_message);
+        CHECK(d::parse_record_header(hex("1503030000"), encrypted, info) == tls::errc::unexpected_message);
+    }
+    CHECK(d::parse_record_header(hex("1703030000"), false, info) == d::no_error); // the engine says unexpected_message
+    CHECK(d::parse_record_header(hex("1703030000"), true, info) == tls::errc::decode_error); // no room for a tag
+}
+
+TEST("tls: signature_algorithms may be left out of a ClientHello that offers a PSK, not otherwise (#53)") {
+    auto h = trace_hello();
+    const auto at = std::ranges::search(h, hex("000d0020001e"));
+    REQUIRE(!at.empty());
+    const auto offset = static_cast<std::size_t>(at.begin() - h.begin());
+    h.erase(h.begin() + static_cast<std::ptrdiff_t>(offset), h.begin() + static_cast<std::ptrdiff_t>(offset + 4 + 0x20));
+    h[1] = static_cast<d::byte>((h.size() - 4) >> 16);
+    h[2] = static_cast<d::byte>((h.size() - 4) >> 8);
+    h[3] = static_cast<d::byte>(h.size() - 4);
+    h[49] = static_cast<d::byte>((h.size() - 51) >> 8);
+    h[50] = static_cast<d::byte>(h.size() - 51);
+    d::client_hello parsed;
+    CHECK(d::parse_client_hello(h, false, parsed) == tls::errc::missing_extension); // no PSK: required
+}
+
+TEST("tls: a ClientHello may carry any number of unknown extensions, but no type twice (#53)") {
+    const auto with = [](const bytes_t& extra) {
+        auto h = trace_hello();
+        h.insert(h.end(), extra.begin(), extra.end());
+        h[1] = static_cast<d::byte>((h.size() - 4) >> 16);
+        h[2] = static_cast<d::byte>((h.size() - 4) >> 8);
+        h[3] = static_cast<d::byte>(h.size() - 4);
+        h[49] = static_cast<d::byte>((h.size() - 51) >> 8);
+        h[50] = static_cast<d::byte>(h.size() - 51);
+        return h;
+    };
+    d::client_hello parsed;
+    bytes_t many;
+    for (unsigned i = 0; i != 200; ++i) // tlsfuzzer's large-number-of-extensions sends a thousand
+        many.insert(many.end(), {static_cast<d::byte>((1000 + i) >> 8), static_cast<d::byte>(1000 + i), 0, 1, 0x42});
+    CHECK(d::parse_client_hello(with(many), false, parsed) == d::no_error);
+    CHECK(d::parse_client_hello(with(hex("03e8000003e80000")), false, parsed) == tls::errc::illegal_parameter); // unknown, twice
+    CHECK(d::parse_client_hello(with(hex("03e8000007e80000")), false, parsed) == d::no_error); // same bucket (mod 1024), distinct
+    CHECK(d::parse_client_hello(with(hex("001c00024001")), false, parsed) == tls::errc::illegal_parameter); // record_size_limit again
+}
+
 TEST("tls: ChaCha20-Poly1305 matches RFC 8439 section 2.8.2") {
     const auto key = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
     const auto nonce = hex("070000004041424344454647");
@@ -440,7 +486,7 @@ TEST("tls: record protection refuses oversized records and corrupted tags, accep
     d::record_header_info info;
     CHECK(d::parse_record_header(hex("1703034101"), true, info) == tls::errc::record_overflow);
     CHECK(d::parse_record_header(hex("1703020011"), true, info) == tls::errc::protocol_version);
-    CHECK(d::parse_record_header(hex("1603030000"), false, info) == tls::errc::decode_error);
+    CHECK(d::parse_record_header(hex("1603030000"), false, info) == tls::errc::unexpected_message); // RFC 8446 §5.1 (#53)
 
     d::traffic sender, receiver;
     sender.install(d::zeros);
@@ -458,8 +504,8 @@ TEST("tls: record protection refuses oversized records and corrupted tags, accep
     CHECK(receiver.open(view(r).first(5), payload, type, plain) == d::no_error);
     CHECK(type == d::application_data && plain == 1 && payload[0] == 0x70);
 
-    // Padding follows the inner type; the content is limited to 2^14 bytes once the padding is
-    // removed, and with a reduced record_size_limit the whole TLSInnerPlaintext is (RFC 8449).
+    // Padding follows the inner type; the whole TLSInnerPlaintext (content, type, padding) is at most
+    // 2^14 + 1 bytes (RFC 8446 §5.4), or the reduced record_size_limit (RFC 8449).
     const auto key = d::expand_label(d::zeros, "key");
     d::nonce iv;
     std::ranges::copy_n(d::expand_label(d::zeros, "iv", {}, 12).begin(), iv.size(), iv.begin());
@@ -480,7 +526,9 @@ TEST("tls: record protection refuses oversized records and corrupted tags, accep
     };
     std::size_t out = 0;
     CHECK(open(d::max_plaintext, 0, out) == d::no_error && out == d::max_plaintext);
-    CHECK(open(d::max_plaintext, 1, out) == d::no_error && out == d::max_plaintext); // padding beyond 2^14 + 1 tolerated
+    CHECK(open(d::max_plaintext, 1, out) == tls::errc::record_overflow); // 2^14 + 2: no padding past 2^14 + 1 (#53)
+    CHECK(open(d::max_plaintext - 8, 8, out) == d::no_error && out == d::max_plaintext - 8);
+    CHECK(open(d::max_plaintext - 8, 9, out) == tls::errc::record_overflow); // tlsfuzzer's record-layer-limits
     CHECK(open(10, 200, out) == d::no_error && out == 10);
     CHECK(open(0, 0, out) == d::no_error && out == 0);
     CHECK(open(d::max_plaintext + 1, 0, out) == tls::errc::record_overflow);

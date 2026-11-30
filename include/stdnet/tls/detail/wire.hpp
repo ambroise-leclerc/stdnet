@@ -135,6 +135,8 @@ struct client_hello {
     // pre_shared_key (RFC 8446 §4.2.11, #46): the identities and the binders, and the offset in
     // the message of the binders list (its length prefix), where the truncated ClientHello that the
     // binders sign ends. psk_dhe: psk_key_exchange_modes offers psk_dhe_ke.
+    bool signature_algorithms = false; // the extension is present (it may not be, with a PSK: #53)
+    bool ecdsa = false;                // it offers ecdsa_secp256r1_sha256, the scheme the server signs with
     view suites;      // cipher_suites, validated (#50)
     view server_name; // server_name (RFC 6066), the host_name entry, empty if absent (#49)
     view psk_identities;
@@ -188,11 +190,21 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
     if (!hello.end()) return errc::decode_error;
 
     bool supports_tls13 = false, signature = false, supported_group = false;
-    std::array<unsigned, 128> seen;
-    std::size_t extension_count = 0;
-    const auto has = [&](unsigned kind) {
-        const auto prior = std::span(seen).first(extension_count);
-        return std::ranges::find(prior, kind) != prior.end();
+    // Any number of extensions (tlsfuzzer sends a thousand, #53), but no type twice, known or not
+    // (RFC 8446 §4.2): a filter of 1024 buckets (type mod 1024, 128 bytes); a bucket already taken
+    // leads to an exact scan of the extensions before this one. The 64-bit mask answers has() for
+    // the types this parser reads (all below 64).
+    std::uint64_t seen = 0;
+    std::array<std::uint64_t, 16> buckets{};
+    const auto has = [&](unsigned kind) { return kind < 64 && ((seen >> kind) & 1) != 0; };
+    const view block = extensions.remaining;
+    const auto repeated = [&](unsigned kind, const byte* here) {
+        reader earlier{view(block.data(), static_cast<std::size_t>(here - block.data()))};
+        while (!earlier.empty()) {
+            if (earlier.number(2) == kind) return true;
+            earlier.vector(2);
+        }
+        return false;
     };
     view shares, groups;
     while (!extensions.empty()) {
@@ -200,9 +212,11 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
         const auto kind = extensions.number(2);
         reader extension{extensions.vector(2)};
         if (!extensions.ok()) return errc::decode_error;
-        if (has(kind)) return errc::illegal_parameter;
-        if (extension_count == seen.size()) return errc::decode_error;
-        seen[extension_count++] = kind;
+        auto& bucket = buckets[(kind & 1023) / 64];
+        const std::uint64_t bit = std::uint64_t{1} << (kind % 64);
+        if ((bucket & bit) && repeated(kind, encoded.data())) return errc::illegal_parameter;
+        bucket |= bit;
+        if (kind < 64) seen |= std::uint64_t{1} << kind;
         int found = 1;
         switch (kind) {
         case 43: // supported_versions
@@ -284,9 +298,13 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
             invariant.update(encoded.first(encoded.size() - extensions.remaining.size()));
     }
     if (!supports_tls13) return errc::protocol_version;
-    if (!has(13) || !has(51)) return errc::missing_extension;
-    if (!offered_suite || !signature || !supported_group) return errc::handshake_failure;
+    // signature_algorithms may be left out when a PSK is offered (RFC 8446 §9.2, tlsfuzzer's
+    // psk_dhe_ke, #53): the engine then requires a PSK it accepts.
     const bool has_psk = has(41);
+    if ((!has(13) && !has_psk) || !has(51)) return errc::missing_extension;
+    if (!offered_suite || (!signature && !has_psk) || !supported_group) return errc::handshake_failure;
+    result.signature_algorithms = has(13);
+    result.ecdsa = signature;
     if (has_psk && !has(45)) return errc::missing_extension;
     if (result.early_data && (retry || !has_psk)) return errc::illegal_parameter;
     reader keys{shares};
@@ -338,10 +356,18 @@ inline errc parse_record_header(view header, bool encrypted, record_header_info&
     out.size = input.number(2);
     if (!input.end()) return errc::decode_error;
     // TLSPlaintext's legacy_record_version is ignored (RFC 8446 §5.1); protected records carry 0x0303.
-    if (out.type == application_data && version != 0x0303) return errc::protocol_version;
+    // An unprotected application_data record is unexpected_message (the engine says so), whatever its
+    // version (tlsfuzzer's zero-length-data, #53).
+    if (encrypted && out.type == application_data && version != 0x0303) return errc::protocol_version;
     const auto limit = encrypted && out.type == application_data ? max_body : std::min(max_plaintext, max_body);
     if (out.size > limit) return errc::record_overflow;
-    if (out.size == 0 || (encrypted && out.type == application_data && out.size < record_overhead)) return errc::decode_error;
+    // RFC 8446 §5.1: no zero-length Handshake or Alert fragment (unexpected_message, as protected
+    // ones are by §5.4, #53). Zero-length application data is allowed: unprotected, the engine
+    // refuses it as unexpected_message (tlsfuzzer's zero-length-data); protected, it cannot hold a
+    // tag (decode_error).
+    if (out.size == 0 && (out.type == handshake_record || out.type == alert)) return errc::unexpected_message;
+    if ((out.size == 0 && encrypted) || (encrypted && out.type == application_data && out.size < record_overhead))
+        return errc::decode_error;
     return no_error;
 }
 
@@ -404,10 +430,10 @@ public:
         auto iv = iv_;
         if (!record_nonce(iv, sequence_)) return errc::sequence_exhausted;
         const auto length = payload.size() - 16;
-        // RFC 8449 §4: an advertised limit bounds the whole TLSInnerPlaintext (content, type and
-        // padding). Without a reduced limit the content is checked once the padding is removed,
-        // as other implementations do (RFC 8446 §5.4 asks senders for 2^14 + 1 at most).
-        if (limit < max_plaintext && length > limit + 1) return errc::record_overflow;
+        // The whole TLSInnerPlaintext (content, type and padding) is at most the limit plus one:
+        // 2^14 + 1 (RFC 8446 §5.4), or an advertised record_size_limit (RFC 8449 §4). tlsfuzzer's
+        // record-layer-limits checks it (#53).
+        if (length > limit + 1) return errc::record_overflow;
         const auto ciphertext = payload.first(length);
         if (suite_ == aes_suite) {
             if (!aes_->open(iv, header, ciphertext, view(payload).subspan(length))) return errc::bad_record_mac;

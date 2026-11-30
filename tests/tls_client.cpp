@@ -32,6 +32,7 @@ struct options {
     std::string host;
     net::ip::port_type port = 0;
     net::tls::certificate pin;
+    bool any = false; // "-" for the pin: any server, accepted by the trust-verification sender (#53)
     std::vector<std::string> alpn;
     std::string path;
     net::tls::credentials identity; // presented through the identity challenge (#47), if set
@@ -54,15 +55,30 @@ ex::task<std::string> exchange(Stream& s, std::string_view alpn, const options& 
     const auto request = std::format("GET {} HTTP/1.0\r\nHost: {}\r\n\r\n", o.path, o.host);
     co_await net::async_send(s, net::buffer(std::string_view(request)));
     char buf[16384];
-    while (std::size_t n = co_await net::async_receive(s, net::buffer(buf))) out.append(buf, n);
+    try {
+        while (std::size_t n = co_await net::async_receive(s, net::buffer(buf))) out.append(buf, n);
+    } catch (const std::system_error& e) {
+        // Public servers and some peers' example servers (bssl server -www) end without close_notify
+        // once they have answered: a truncation after the response is reported in the output, for
+        // the caller to judge (#53), not an error.
+        if (e.code() != net::tls::errc::truncated_stream || out.find("HTTP/") == out.npos) throw;
+        out += "\n[no close_notify]\n";
+    }
     co_return out;
 }
 
+// Any server (the public-servers job, #53): the built-in engine does no Web PKI, so the trust
+// decision accepts every chain; the handshake itself is what is tested.
+bool accept_any(const net::tls::trust_request&) { return true; }
+
 ex::task<std::string> run_taps(net::io_context::scheduler_type sch, const options& o) {
+    net::security_parameters sp;
+    sp.alpn(o.alpn);
+    if (o.any) sp.trust_verification([](const net::tls::trust_request& r) { return ex::just(accept_any(r)); });
+    else sp.pinned_server_certificate({o.pin});
+    if (o.identity) sp.identity_challenge(challenge(o));
     net::preconnection pc(net::remote_endpoint().with_hostname(o.host).with_port(o.port),
-                          net::transport_properties::reliable_stream(),
-                          o.identity ? net::security_parameters{}.pinned_server_certificate({o.pin}).alpn(o.alpn).identity_challenge(challenge(o))
-                                     : net::security_parameters{}.pinned_server_certificate({o.pin}).alpn(o.alpn));
+                          net::transport_properties::reliable_stream(), std::move(sp));
     net::connection c = co_await net::initiate(sch, std::move(pc));
     auto out = co_await exchange(c, c.alpn(), o);
     c.close();
@@ -71,7 +87,8 @@ ex::task<std::string> run_taps(net::io_context::scheduler_type sch, const option
 
 ex::task<std::string> run_stream(net::io_context::scheduler_type sch, const options& o) {
     auto config = std::make_shared<net::tls::engine_config>();
-    config->pinned_certificates = {o.pin};
+    if (!o.any) config->pinned_certificates = {o.pin};
+    else config->verify_trust = [](const net::tls::trust_request& r) { return ex::just(accept_any(r)); };
     config->alpn = o.alpn;
     config->server_name = o.host;
     if (o.identity) config->identity_challenge = challenge(o);
@@ -100,7 +117,8 @@ int main(int argc, char** argv) {
     o.stream = std::string_view(argv[1]) == "stream";
     o.host = argv[2];
     o.port = static_cast<net::ip::port_type>(std::stoi(argv[3]));
-    o.pin = net::tls::certificate::from_pem(read_file(argv[4]));
+    o.any = std::string_view(argv[4]) == "-";
+    if (!o.any) o.pin = net::tls::certificate::from_pem(read_file(argv[4]));
     if (std::string_view(argv[5]) != "-") o.alpn = {argv[5]};
     o.path = argv[6];
     if (argc == 9) o.identity = net::tls::credentials::from_pem(read_file(argv[7]), read_file(argv[8]));

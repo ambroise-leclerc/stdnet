@@ -417,16 +417,9 @@ public:
     // ---- application -> engine: plaintext of one record, sealed in place by commit()
     std::span<std::byte> write_buffer() noexcept {
         if (state_ != state::established || close_queued_ || flight_index_ != flight_count_) return {};
-        if (update_requested_ || write_.needs_update()) {
-            // Answer the peer's KeyUpdate(update_requested), or update a key that reached its usage
-            // limit (AES-128-GCM, #50), before the next application record: KeyUpdate
-            // (update_not_requested), then the next traffic secret.
-            constexpr std::array<detail::byte, 5> key_update{24, 0, 0, 1, 0};
-            if (!seal_record(detail::handshake_record, key_update, true)) return {};
-            write_secret_ = {detail::expand_label(write_secret_, "traffic upd")};
-            write_.install(write_secret_);
-            update_requested_ = false;
-        }
+        // Update a key that reached its usage limit (AES-128-GCM, #50) before the next application
+        // record; the answer to the peer's request normally left already, from fill_output().
+        if ((update_requested_ || write_.needs_update()) && !update_key()) return {};
         const auto free = output_capacity - out_end_;
         constexpr auto overhead = detail::record_header + detail::record_overhead;
         if (free <= overhead) return {};
@@ -602,6 +595,9 @@ private:
         }
         early_skip_ = 0;
         const auto plaintext = payload.first(size);
+        // RFC 8446 §5.4: a protected Handshake or Alert record with empty content is unexpected_message
+        // (tlsfuzzer's empty-alert, #53).
+        if (plaintext.empty() && (inner == detail::handshake_record || inner == detail::alert)) return fail(errc::unexpected_message);
         if (state_ != state::established) {
             if (inner == detail::handshake_record) return on_handshake_fragment(plaintext);
             if (inner == detail::alert) return on_alert(plaintext);
@@ -854,6 +850,8 @@ private:
         }
         if (psk_index < 0 && !id) // a PSK-only server and no PSK agreed, or a name it has no identity for
             return fail(!config_->identities.empty() ? errc::unrecognized_name : errc::handshake_failure); // a name, or none, not served
+        // No PSK agreed: the certificate signs, so the client must have offered its scheme (#53).
+        if (psk_index < 0 && !hello.ecdsa) return fail(hello.signature_algorithms ? errc::handshake_failure : errc::missing_extension);
         resumed_ = psk_index >= 0;
         // Tickets only for the modes the client listed (RFC 8446 §4.2.9), and not when client
         // certificates are asked for (#48).
@@ -1886,6 +1884,11 @@ private:
             flight_offset_ = 0;
         }
         if (flight_index_ == flight_count_) flight_count_ = flight_index_ = 0;
+        // The answer to the peer's KeyUpdate(update_requested) leaves now, not with the next
+        // application record (RFC 8446 §4.6.3 allows either): a peer may wait for it before it
+        // sends more, while this side waits for that data (tlsfuzzer's keyupdate script, #53).
+        if (update_requested_ && state_ == state::established && flight_count_ == 0 && !close_queued_ && !pending_alert_)
+            update_key();
         if (pending_alert_) {
             const std::array<byte, 2> body{static_cast<byte>(*pending_alert_ == 0 ? 1 : 2), *pending_alert_};
             if (seal_record(detail::alert, body, alerts_encrypted_)) {
@@ -1895,6 +1898,17 @@ private:
         } else if (close_queued_ && !close_written_ && state_ != state::failed && flight_count_ == 0) {
             if (seal_record(detail::alert, std::array<byte, 2>{1, 0}, alerts_encrypted_)) close_written_ = true;
         }
+    }
+
+    // KeyUpdate(update_not_requested), then the next sending traffic secret; false if the output
+    // buffer has no room for it yet.
+    bool update_key() noexcept {
+        constexpr std::array<byte, 5> key_update{24, 0, 0, 1, 0};
+        if (!seal_record(detail::handshake_record, key_update, true)) return false;
+        write_secret_ = {detail::expand_label(write_secret_, "traffic upd")};
+        write_.install(write_secret_);
+        update_requested_ = false;
+        return true;
     }
 
     static constexpr std::array<byte, 1> compatibility_ccs{1};
