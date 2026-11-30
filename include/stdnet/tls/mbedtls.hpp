@@ -407,7 +407,10 @@ private:
         if (config_->sessions) {
             if (role_ == tls::role::client) {
                 mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(&conf_, MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
-            } else {
+            } else if (config_->client_auth == client_authentication::none) {
+                // A server that asks for client certificates neither issues nor accepts tickets
+                // (#48): one from a listener of the shared cache without that policy would skip the
+                // client's authentication. Without the callbacks, mbedTLS runs a full handshake.
                 try {
                     tickets_ = detail::mbedtls_tickets(*config_->sessions);
                 } catch (...) {

@@ -448,7 +448,11 @@ private:
         } else {
             SSL_CTX_set_session_cache_mode(ctx_, SSL_SESS_CACHE_OFF);
         }
-        if (config_->sessions && role_ == tls::role::server) {
+        // A server that asks for client certificates neither issues nor accepts tickets (#48): a
+        // ticket of the shared cache may come from a listener without that policy, and a resumed
+        // session skips the client's authentication. Without the cache's keys, OpenSSL cannot
+        // decrypt it and runs a full handshake. (An external PSK still authenticates the client.)
+        if (config_->sessions && role_ == tls::role::server && config_->client_auth == client_authentication::none) {
             SSL_CTX_set_num_tickets(ctx_, 1);
             SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx_, &openssl_engine::ticket_key);
             // The cache's lifetime bounds the sessions (the advertised ticket lifetime and their
