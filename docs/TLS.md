@@ -115,7 +115,7 @@ of the TAPS layer.
 * `connection::close()` sends close_notify without blocking (best effort); `abort()` does not.
 * The role is fixed by the first `async_handshake` of a stream (`engine::set_role`); another role
   afterwards is `error::not_supported`.
-* A peer's `KeyUpdate(update_requested)` is answered before the next application record.
+* Each `KeyUpdate(update_requested)` of the peer is answered at once, by its own KeyUpdate, without waiting for the next application record (#53).
 
 ## The listener
 
@@ -358,7 +358,7 @@ a received alert; there is no public accessor for either, hence the pinned line.
 6) is not supported yet.
 
 The SDKs' mbedTLS is in that range: ESP-IDF 5.4 and 5.5 ship 3.6.7, pico-sdk 2.3.1 ships 3.6.6.
-ESP-IDF's TLS 1.3 is off by default: `tests/embedded/esp-idf/sdkconfig.defaults` turns it on.
+ESP-IDF's TLS 1.3 is off by default, and so are C++ exceptions, which the mbedTLS engine uses to report allocation failures: `tests/embedded/esp-idf/sdkconfig.defaults` turns both on (`CONFIG_MBEDTLS_SSL_PROTO_TLS1_3`, `CONFIG_COMPILER_CXX_EXCEPTIONS`).
 
 ## Identities by name and renewal
 

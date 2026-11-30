@@ -419,7 +419,8 @@ public:
         if (state_ != state::established || close_queued_ || flight_index_ != flight_count_) return {};
         // Update a key that reached its usage limit (AES-128-GCM, #50) before the next application
         // record; the answer to the peer's request normally left already, from fill_output().
-        if ((update_requested_ || write_.needs_update()) && !update_key()) return {};
+        while (update_requests_ != 0 || write_.needs_update())
+            if (!update_key()) return {};
         const auto free = output_capacity - out_end_;
         constexpr auto overhead = detail::record_header + detail::record_overhead;
         if (free <= overhead) return {};
@@ -726,7 +727,8 @@ private:
         }
         read_secret_ = {detail::expand_label(read_secret_, "traffic upd")};
         read_.install(read_secret_);
-        update_requested_ |= request == 1;
+        // One answer per request (tlsfuzzer's keyupdate script expects as many, #53); saturates.
+        if (request == 1 && update_requests_ != 0xffff) ++update_requests_;
         return true;
     }
 
@@ -1884,11 +1886,11 @@ private:
             flight_offset_ = 0;
         }
         if (flight_index_ == flight_count_) flight_count_ = flight_index_ = 0;
-        // The answer to the peer's KeyUpdate(update_requested) leaves now, not with the next
-        // application record (RFC 8446 §4.6.3 allows either): a peer may wait for it before it
+        // The answers to the peer's KeyUpdate(update_requested) leave now, not with the next
+        // application record (RFC 8446 §4.6.3 allows either): a peer may wait for them before it
         // sends more, while this side waits for that data (tlsfuzzer's keyupdate script, #53).
-        if (update_requested_ && state_ == state::established && flight_count_ == 0 && !close_queued_ && !pending_alert_)
-            update_key();
+        while (update_requests_ != 0 && state_ == state::established && flight_count_ == 0 && !close_queued_ && !pending_alert_)
+            if (!update_key()) break;
         if (pending_alert_) {
             const std::array<byte, 2> body{static_cast<byte>(*pending_alert_ == 0 ? 1 : 2), *pending_alert_};
             if (seal_record(detail::alert, body, alerts_encrypted_)) {
@@ -1907,7 +1909,7 @@ private:
         if (!seal_record(detail::handshake_record, key_update, true)) return false;
         write_secret_ = {detail::expand_label(write_secret_, "traffic upd")};
         write_.install(write_secret_);
-        update_requested_ = false;
+        if (update_requests_ != 0) --update_requests_;
         return true;
     }
 
@@ -1926,7 +1928,7 @@ private:
     bool peer_closed_ = false;
     bool close_queued_ = false;
     bool close_written_ = false;
-    bool update_requested_ = false;
+    std::uint16_t update_requests_ = 0; // the peer's KeyUpdate(update_requested) not answered yet
     bool read_encrypted_ = false;   // the peer's records are protected
     bool alerts_encrypted_ = false; // our alerts are protected
     int selected_alpn_ = -1;
