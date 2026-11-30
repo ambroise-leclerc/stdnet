@@ -118,7 +118,12 @@ inline bool root_for_server_authentication(PCCERT_CONTEXT c) noexcept {
     const std::unique_ptr<unsigned char[]> storage(new (std::nothrow) unsigned char[size]);
     if (!storage) return false;
     auto* usage = reinterpret_cast<CERT_ENHKEY_USAGE*>(storage.get());
-    if (!CertGetEnhancedKeyUsage(c, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG, usage, &size)) return false;
+    SetLastError(0);
+    if (!CertGetEnhancedKeyUsage(c, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG, usage, &size))
+        return GetLastError() == static_cast<DWORD>(CRYPT_E_NOT_FOUND);
+    // No usage identifier: valid for every usage if the property is absent (CRYPT_E_NOT_FOUND),
+    // for none if it is present and empty.
+    if (usage->cUsageIdentifier == 0) return GetLastError() == static_cast<DWORD>(CRYPT_E_NOT_FOUND);
     for (DWORD i = 0; i != usage->cUsageIdentifier; ++i)
         if (std::string_view(usage->rgpszUsageIdentifier[i]) == szOID_PKIX_KP_SERVER_AUTH) return true;
     return false; // a property without server authentication (an empty one allows nothing)
