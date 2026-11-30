@@ -190,17 +190,32 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
     if (!hello.end()) return errc::decode_error;
 
     bool supports_tls13 = false, signature = false, supported_group = false;
-    // Duplicates are refused for the types below 64 (every one this parser reads); any number of
-    // other extensions is ignored (RFC 8446 §4.2; tlsfuzzer sends a thousand of them, #53).
+    // Any number of extensions (tlsfuzzer sends a thousand, #53), but no type twice, known or not
+    // (RFC 8446 §4.2): a filter of 1024 buckets (type mod 1024, 128 bytes); a bucket already taken
+    // leads to an exact scan of the extensions before this one. The 64-bit mask answers has() for
+    // the types this parser reads (all below 64).
     std::uint64_t seen = 0;
+    std::array<std::uint64_t, 16> buckets{};
     const auto has = [&](unsigned kind) { return kind < 64 && ((seen >> kind) & 1) != 0; };
+    const view block = extensions.remaining;
+    const auto repeated = [&](unsigned kind, const byte* here) {
+        reader earlier{view(block.data(), static_cast<std::size_t>(here - block.data()))};
+        while (!earlier.empty()) {
+            if (earlier.number(2) == kind) return true;
+            earlier.vector(2);
+        }
+        return false;
+    };
     view shares, groups;
     while (!extensions.empty()) {
         const auto encoded = extensions.remaining;
         const auto kind = extensions.number(2);
         reader extension{extensions.vector(2)};
         if (!extensions.ok()) return errc::decode_error;
-        if (has(kind)) return errc::illegal_parameter;
+        auto& bucket = buckets[(kind & 1023) / 64];
+        const std::uint64_t bit = std::uint64_t{1} << (kind % 64);
+        if ((bucket & bit) && repeated(kind, encoded.data())) return errc::illegal_parameter;
+        bucket |= bit;
         if (kind < 64) seen |= std::uint64_t{1} << kind;
         int found = 1;
         switch (kind) {
