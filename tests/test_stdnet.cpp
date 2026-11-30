@@ -90,7 +90,7 @@ TEST("scheduler: an operation that succeeds at once completes inline from a comp
     // Each send starts the next one from its own completion: a chain that would recurse without limit.
     struct chain {
         struct recv {
-            using receiver_concept = ex::receiver_t;
+            [[maybe_unused]] typedef ex::receiver_t receiver_concept;
             chain* c;
             void set_value(std::size_t) && noexcept { c->next(); }
             void set_error(std::error_code) && noexcept { ++c->failed; }

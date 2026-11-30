@@ -7,6 +7,8 @@
 
 #include <chrono>
 #include <concepts>
+#include <new>
+#include <type_traits>
 #include <optional>
 #include <system_error>
 #include <utility>
@@ -15,6 +17,51 @@ namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 namespace detail {
 
+// Storage for at most one immovable object (an operation state, a stop callback), constructed in
+// place and destroyed explicitly: the subset of std::optional that operation states use.
+// std::optional would do, but GCC 16 at -O2/-O3 reports -Wmaybe-uninitialized through
+// optional::emplace and its destructor: once the operation states are inlined into each other, it
+// cannot prove that the reset path, which destroys the held object, only runs when one was
+// constructed (#32). The storage here is zero-initialised, so no path reads indeterminate bytes.
+template <class T>
+class op_slot {
+public:
+    op_slot() noexcept = default;
+    op_slot(const op_slot&) = delete;
+    op_slot& operator=(const op_slot&) = delete;
+    ~op_slot() { reset(); }
+
+    // Destroys the held object, if any, then constructs one from args (an emplacer, for an
+    // operation state returned by a factory). If the construction throws, the slot is empty.
+    template <class... Args>
+    T& emplace(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
+        reset();
+        T* p = ::new (static_cast<void*>(storage_)) T(std::forward<Args>(args)...);
+        engaged_ = true;
+        return *p;
+    }
+    void reset() noexcept {
+        if (engaged_) {
+            engaged_ = false;
+            get()->~T();
+        }
+    }
+
+    bool has_value() const noexcept { return engaged_; }
+    explicit operator bool() const noexcept { return engaged_; }
+    T& operator*() noexcept { return *get(); }
+    const T& operator*() const noexcept { return *get(); }
+    T* operator->() noexcept { return get(); }
+    const T* operator->() const noexcept { return get(); }
+
+private:
+    T* get() noexcept { return std::launder(reinterpret_cast<T*>(storage_)); }
+    const T* get() const noexcept { return std::launder(reinterpret_cast<const T*>(storage_)); }
+
+    alignas(T) unsigned char storage_[sizeof(T)]{};
+    bool engaged_ = false;
+};
+
 // Manages the stop callback of an operation state. The callback is only instantiated
 // when the receiver's environment provides a stoppable token.
 template <class Rcvr, class OnStop>
@@ -22,7 +69,7 @@ class stop_hook {
     using token_t = ex::stop_token_of_t<ex::env_of_t<Rcvr>>;
     static constexpr bool stoppable = !ex::unstoppable_token<token_t>;
     struct empty {};
-    using callback_t = std::conditional_t<stoppable, std::optional<ex::stop_callback_for_t<token_t, OnStop>>, empty>;
+    using callback_t = std::conditional_t<stoppable, op_slot<ex::stop_callback_for_t<token_t, OnStop>>, empty>;
 
 public:
     // Returns true when a stop was already requested.
