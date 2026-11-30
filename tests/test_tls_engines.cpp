@@ -688,6 +688,35 @@ void ticket_bound_to_name() {
     }
 }
 
+// A renewed certificate (listener::renew, #49) does not let a ticket of the previous one resume:
+// the client authenticates the new certificate in a full handshake.
+template <class C, class S>
+void ticket_after_renewal() {
+    tls::session_cache client_cache, server_cache;
+    auto cc = client_config();
+    cc->sessions = client_cache.native();
+    cc->pinned_certificates.push_back(pem_certificate("/other-cert.pem")); // both certificates are trusted
+    if (!C::supports(*cc)) return;
+    auto before = server_config();
+    before->sessions = server_cache.native();
+    auto after = std::make_shared<tls::engine_config>(*before);
+    after->identity = client_identity(); // the renewed certificate
+    const auto connect = [&](const std::shared_ptr<tls::engine_config>& sc, bool expect_resumed) {
+        C client(cc);
+        S server(sc);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        CHECK(transfer(server, client, "t") == "t");
+        CHECK(server.resumed() == expect_resumed);
+    };
+    connect(before, false);
+    if (client_cache.size() == 0) return; // a client that keeps its sessions itself (Schannel)
+    connect(before, true);
+    connect(after, false);
+}
+
 // A listener with a single identity still reports the client's server_name (#49).
 template <class C, class S>
 void server_name_with_default_identity() {
@@ -753,6 +782,7 @@ bool engine_pair(const char* label) {
     add("a ticket is resumed only under the server_name it was issued for (#49)", &ticket_bound_to_name<C, S>);
     add("a single identity still reports the client's server_name (#49)", &server_name_with_default_identity<C, S>);
     add("an IP literal is not a server_name (#49)", &server_name_ip_literal<C, S>);
+    add("a ticket does not outlive a renewed certificate (#49)", &ticket_after_renewal<C, S>);
     add("a server asking for client certificates without a trust policy is refused (#48)", &client_auth_without_policy<C, S>);
     add("a ticket from a listener without client authentication does not skip it (#48)", &no_ticket_across_client_auth<C, S>);
     return true;

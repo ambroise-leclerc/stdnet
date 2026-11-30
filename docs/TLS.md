@@ -332,11 +332,13 @@ l.renew(new_default_id, {{"api.example.com", new_api_id}});
   an initiated one, empty for an IP literal, which is not sent (RFC 6066 §3). The exception is
   mbedTLS checking an IP address against the certificate (Web PKI): it sends what it checks, and
   the accessor then reports it.
-* A session ticket is bound to the name it was issued for: it is resumed only under that name and
-  while the listener has an identity for it, so a ticket cannot carry a client from one identity
-  to another (or to a name the listener no longer serves) through a shared session cache. The
-  built-in engine keeps the name's digest in the encrypted ticket, OpenSSL in the ticket's
-  application data, mbedTLS in an HMAC appended to its ticket.
+* A session ticket is bound to the name it was issued for and to the certificate that served it:
+  it is resumed only under that name and while the listener presents the same certificate for it,
+  so a ticket cannot carry a client from one identity to another, to a name the listener no longer
+  serves, or past a renewal (`listener::renew`) through a shared session cache. The built-in engine
+  keeps the binding in the encrypted ticket, OpenSSL in the ticket's application data, mbedTLS in
+  an HMAC appended to its ticket. A requested name longer than 255 bytes is refused
+  (`unrecognized_name`).
 * `listener::renew` swaps the identities for the handshakes that start afterwards; the connections
   already accepted or in progress keep theirs. A selection sender (certificates loaded on demand)
   is not provided: renew the listener when the set changes.

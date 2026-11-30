@@ -767,11 +767,12 @@ private:
         mbedtls_ssl_session_free(&session);
     }
 
-    // A ticket is mbedTLS's, followed by HMAC-SHA256(binding key, name digest || ticket) (#49): it
-    // is resumed only under the server_name it was issued for (parsed before the pre_shared_key,
-    // so known here), and only while this listener has an identity for that name.
+    // A ticket is mbedTLS's, followed by HMAC-SHA256(binding key, binding || ticket) (#49): it is
+    // resumed only under the server_name it was issued for (parsed before the pre_shared_key, so
+    // known here) and while the identity this listener presents for that name is unchanged.
     detail::digest ticket_binding(const unsigned char* ticket, std::size_t size) const noexcept {
-        const auto name = detail::name_digest(requested_name_);
+        detail::digest name{}; // zeros without an identity: parse_ticket refuses that case first
+        detail::ticket_binding(*config_, requested_name_, name);
         return detail::hmac(detail::view(reinterpret_cast<const detail::byte*>(tickets_->binding.data()), tickets_->binding.size()),
                             {name, detail::view(reinterpret_cast<const detail::byte*>(ticket), size)});
     }
