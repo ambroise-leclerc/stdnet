@@ -144,6 +144,19 @@ public:
         signatures_ = std::move(v);
         return *this;
     }
+    // RFC 9622 §6.3.1 "Session cache options" (#46): a client keeps the tickets of the servers in
+    // it and resumes their sessions; a listener issues tickets from it. Share one cache between
+    // connections with the same trust policy (<stdnet/tls/session.hpp>).
+    security_parameters& session_cache(tls::session_cache c) {
+        cache_ = std::move(c);
+        return *this;
+    }
+    // RFC 9622 §6.3.1 "Pre-shared key" (#46): an external PSK that authenticates both sides; a
+    // client with one needs no pin, a listener with one needs no local identity.
+    security_parameters& pre_shared_key(tls::pre_shared_key k) {
+        psk_ = std::move(k);
+        return *this;
+    }
 
     bool is_disabled() const noexcept { return disabled_; }
     const tls::credentials& local_identity() const noexcept { return identity_; }
@@ -157,6 +170,8 @@ public:
     const std::vector<tls::cipher_suite>& cipher_suites() const noexcept { return suites_; }
     const std::vector<tls::named_group>& groups() const noexcept { return groups_; }
     const std::vector<tls::signature_scheme>& signature_algorithms() const noexcept { return signatures_; }
+    const std::optional<tls::session_cache>& session_cache() const noexcept { return cache_; }
+    const tls::pre_shared_key& pre_shared_key() const noexcept { return psk_; }
 
 #if defined(STDNET_LIB_TLS)
     // Copies the RFC 9622 restrictions into an engine configuration.
@@ -165,10 +180,12 @@ public:
         c.cipher_suites = suites_;
         c.groups = groups_;
         c.signature_algorithms = signatures_;
+        if (cache_) c.sessions = cache_->native();
+        c.psk = psk_;
     }
     // Whether the engine of the TAPS layer can honour them.
     bool restrictions_supported() const noexcept {
-        if (protocols_.empty() && suites_.empty() && groups_.empty() && signatures_.empty()) return true;
+        if (protocols_.empty() && suites_.empty() && groups_.empty() && signatures_.empty() && !psk_) return true;
         try {
             tls::engine_config c;
             apply_restrictions(c);
@@ -188,6 +205,8 @@ private:
     std::vector<tls::cipher_suite> suites_;
     std::vector<tls::named_group> groups_;
     std::vector<tls::signature_scheme> signatures_;
+    std::optional<tls::session_cache> cache_;
+    tls::pre_shared_key psk_;
     tls::trust_verifier verify_;
     std::vector<tls::certificate> anchors_;
     std::chrono::milliseconds handshake_timeout_{10000};
@@ -383,6 +402,13 @@ public:
         if (auto* t = std::get_if<2>(&sock_)) return t->negotiated_group();
 #endif
         return tls::named_group::none;
+    }
+    // The handshake resumed a session or used an external PSK (#46).
+    bool resumed() const noexcept {
+#if defined(STDNET_LIB_TLS)
+        if (auto* t = std::get_if<2>(&sock_)) return t->resumed();
+#endif
+        return false;
     }
 
     ip::address remote_address() const {
@@ -1340,7 +1366,7 @@ private:
         }
         if (!pc.security().is_disabled()) {
 #if defined(STDNET_LIB_TLS)
-            if (!pc.security().local_identity()) {
+            if (!pc.security().local_identity() && !pc.security().pre_shared_key()) {
                 ec = make_error_code(tls::errc::no_local_identity);
                 return;
             }

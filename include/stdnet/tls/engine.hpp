@@ -11,19 +11,21 @@
 // Built-in engine profile (extracted from WebFront, see docs/TLS.md): TLS 1.3 only,
 // TLS_CHACHA20_POLY1305_SHA256, x25519, ecdsa_secp256r1_sha256, HelloRetryRequest, KeyUpdate,
 // close_notify, middlebox-compatibility change_cipher_spec, ALPN from the configuration, record
-// size limit (RFC 8449, the limit set by STDNET_TLS_MAX_RECORD). Server:
-// SNI ignored, no resumption, no 0-RTT (offered early data is skipped), no client certificates.
-// Client: SNI from the configuration, the server authenticated by a pinned public key and/or the
-// trust-verification sender (no Web PKI path validation), session tickets ignored, an empty
-// Certificate when the server asks for one. Buffers are fixed and part of the engine: the record
+// size limit (RFC 8449, the limit set by STDNET_TLS_MAX_RECORD), resumption with tickets and
+// external PSKs (psk_dhe_ke, #46). Server: SNI ignored, no 0-RTT (offered early data is skipped),
+// no client certificates. Client: SNI from the configuration, the server authenticated by a
+// pinned public key and/or the trust-verification sender (no Web PKI path validation), or by a
+// PSK; an empty Certificate when the server asks for one. Buffers are fixed and part of the engine: the record
 // path does not allocate.
 #pragma once
 
 #include "credentials.hpp"
 #include "parameters.hpp"
+#include "session.hpp"
 #include "trust_verifier.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <concepts>
 #include <cstddef>
 #include <memory>
@@ -97,6 +99,10 @@ struct engine_config {
     std::vector<cipher_suite> cipher_suites;
     std::vector<named_group> groups;
     std::vector<signature_scheme> signature_algorithms;
+    // Session resumption and an external PSK (RFC 9622 §6.3.1, #46): the cache a client keeps its
+    // tickets in and a server issues them from (session_cache::native()), and the PSK.
+    std::shared_ptr<detail::session_store> sessions;
+    pre_shared_key psk;
 };
 
 namespace detail {
@@ -154,6 +160,8 @@ concept engine = std::constructible_from<E, std::shared_ptr<const engine_config>
     { ce.negotiated_version() } noexcept -> std::same_as<protocol_version>;
     { ce.negotiated_cipher_suite() } noexcept -> std::same_as<cipher_suite>;
     { ce.negotiated_group() } noexcept -> std::same_as<named_group>;
+    // the handshake resumed a session or used an external PSK (#46)
+    { ce.resumed() } noexcept -> std::same_as<bool>;
 };
 
 // [net.tls.builtin_engine]
@@ -187,7 +195,7 @@ public:
     // The built-in engine does no Web PKI validation: a client needs a pinned certificate or a
     // trust-verification sender.
     static bool can_authenticate_server(const engine_config& c) noexcept {
-        return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust);
+        return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || static_cast<bool>(c.psk);
     }
 
     // Its only protocol, suite, group and signature scheme must be allowed (#45).
@@ -210,8 +218,8 @@ public:
         }
         if (r == tls::role::server) {
             state_ = state::wait_hello;
-            if (!config_ || !config_->identity) fail(errc::no_local_identity, false);
-        } else if (!config_ || (config_->pinned_certificates.empty() && !config_->verify_trust)) {
+            if (!config_ || (!config_->identity && !config_->psk)) fail(errc::no_local_identity, false);
+        } else if (!config_ || !can_authenticate_server(*config_)) {
             // Secure by default: with no way to authenticate the server, no handshake.
             fail(errc::no_trust_policy, false);
         } else {
@@ -319,6 +327,7 @@ public:
     named_group negotiated_group() const noexcept {
         return handshake_complete() ? static_cast<named_group>(detail::group) : named_group::none;
     }
+    bool resumed() const noexcept { return resumed_ && handshake_complete(); }
     // The engine needs bytes from the peer to make progress (and has room for them).
     bool wants_input() const noexcept {
         return state_ != state::idle && state_ != state::failed && state_ != state::wait_trust && !eof_ &&
@@ -527,7 +536,10 @@ private:
     }
 
     bool on_post_handshake(view message) noexcept {
-        if (message[0] == 4 && role_ == tls::role::client) return false; // NewSessionTicket: no resumption
+        if (message[0] == 4 && role_ == tls::role::client) { // NewSessionTicket
+            keep_ticket(message);
+            return false;
+        }
         auto body = body_of(message, 24);                                  // KeyUpdate
         if (failed()) return true;
         const auto request = body.number(1);
@@ -582,7 +594,7 @@ private:
     }
 
     void respond(view message, const detail::client_hello& hello, bool retry) noexcept {
-        const auto& id = *config_->identity.native();
+        const detail::identity* id = config_->identity ? config_->identity.native().get() : nullptr;
         // RFC 8449: the client's limit applies to every protected record of this server, from
         // EncryptedExtensions on; this server's own limit is answered only to a client that offered.
         if (hello.record_size_limit != 0) peer_limit_ = std::min<std::size_t>(hello.record_size_limit - 1, detail::max_plaintext);
@@ -590,6 +602,36 @@ private:
             selected_alpn_ = detail::select_alpn(hello.alpn, config_->alpn);
             if (selected_alpn_ < 0) return fail(errc::no_application_protocol);
         }
+        // A pre-shared key (#46): the first identity this server knows, its binder checked over
+        // the transcript and the ClientHello truncated before the binders (RFC 8446 §4.2.11.2).
+        int psk_index = -1;
+        detail::secret<> psk{};
+        bool external = false;
+        if (hello.psk_count != 0 && hello.psk_dhe) {
+            for (unsigned i = 0; i != hello.psk_count && psk_index < 0; ++i) {
+                detail::offered_psk offer;
+                if (!detail::psk_at(hello, i, offer)) return fail(errc::decode_error);
+                if (config_->psk && std::ranges::equal(offer.identity, detail::bytes(config_->psk.identity))) {
+                    external = true;
+                    psk_index = static_cast<int>(i);
+                } else if (config_->sessions && open_ticket(offer.identity, psk)) {
+                    psk_index = static_cast<int>(i);
+                }
+                if (psk_index < 0) continue;
+                const auto key = external ? std::as_bytes(std::span(config_->psk.key)) : std::as_bytes(std::span(psk));
+                const auto early = early_secret({reinterpret_cast<const byte*>(key.data()), key.size()});
+                const detail::secret<> binder_key{detail::expand_label(early, external ? "ext binder" : "res binder", detail::hash())};
+                const detail::secret<> finished_key{detail::expand_label(binder_key, "finished")};
+                auto truncated = transcript_;
+                truncated.update(message.first(hello.binders_offset));
+                const detail::secret<> expected{detail::hmac(finished_key, {truncated.result()})};
+                if (offer.binder.size() != 32 || !detail::equal_secret(expected, offer.binder)) return fail(errc::decrypt_error);
+                early_ = early;
+            }
+        }
+        if (psk_index < 0 && !id) return fail(errc::handshake_failure); // a PSK-only server, no PSK agreed
+        resumed_ = psk_index >= 0;
+        if (!resumed_) early_ = early_secret(detail::zeros);
         transcript_.update(message);
         detail::digest random{}, public_key{};
         detail::secret<> scalar{}, shared{};
@@ -602,11 +644,11 @@ private:
 
         scratch_.clear();
         const auto hello_at = scratch_.size();
-        if (!server_hello(hello.session, random, public_key)) return fail(errc::internal_error);
+        if (!server_hello(hello.session, random, public_key, psk_index)) return fail(errc::internal_error);
         const auto hello_size = scratch_.size() - hello_at;
         transcript_.update(view(scratch_.data() + hello_at, hello_size));
 
-        const auto handshake_secret = derive_handshake_secret(shared);
+        const auto handshake_secret = derive_handshake_secret(early_, shared);
         const auto after_hello = transcript_.result();
         const detail::secret<> client_handshake{detail::expand_label(handshake_secret, "c hs traffic", after_hello)};
         const detail::secret<> server_handshake{detail::expand_label(handshake_secret, "s hs traffic", after_hello)};
@@ -637,19 +679,19 @@ private:
         }
         const auto extensions_size = scratch_.size() - extensions_at;
         transcript_.update(view(scratch_.data() + extensions_at, extensions_size));
-        transcript_.update(id.certificate_message);
 
-        // CertificateVerify (RFC 8446 §4.4.3)
+        // Certificate and CertificateVerify (RFC 8446 §4.4.3), unless a PSK authenticates.
         const auto verify_at = scratch_.size();
-        {
-            const auto signature = detail::sign(id.key, verify_content(server_context, transcript_.result()));
+        if (!resumed_) {
+            transcript_.update(id->certificate_message);
+            const auto signature = detail::sign(id->key, verify_content(server_context, transcript_.result()));
             scratch_.put(15, 1);
             scratch_.put(4 + signature.size, 3);
             scratch_.put(detail::signature_scheme, 2);
             scratch_.vector(signature.span(), 2);
         }
         const auto verify_size = scratch_.size() - verify_at;
-        transcript_.update(view(scratch_.data() + verify_at, verify_size));
+        if (!resumed_) transcript_.update(view(scratch_.data() + verify_at, verify_size));
 
         // Finished
         const auto finished_at = scratch_.size();
@@ -662,26 +704,29 @@ private:
         transcript_.update(view(scratch_.data() + finished_at, 4 + 32));
         if (!scratch_.ok()) return fail(errc::internal_error);
 
-        const auto master = derive_master_secret(handshake_secret);
+        master_ = derive_master_secret(handshake_secret);
         const auto after_finished = transcript_.result();
-        read_secret_ = {detail::expand_label(master, "c ap traffic", after_finished)};
-        write_secret_ = {detail::expand_label(master, "s ap traffic", after_finished)};
+        read_secret_ = {detail::expand_label(master_, "c ap traffic", after_finished)};
+        write_secret_ = {detail::expand_label(master_, "s ap traffic", after_finished)};
         const detail::secret<> client_finished_key{detail::expand_label(client_handshake, "finished")};
         expected_finished_ = {detail::hmac(client_finished_key, {after_finished})};
 
         queue({scratch_.data() + hello_at, hello_size, detail::handshake_record, false, false});
         if (!retry && !hello.session.empty()) queue({compatibility_ccs.data(), 1, detail::change_cipher_spec, false, false});
         queue({scratch_.data() + extensions_at, extensions_size, detail::handshake_record, true, false});
-        queue({id.certificate_message.data(), id.certificate_message.size(), detail::handshake_record, true, false});
-        queue({scratch_.data() + verify_at, verify_size, detail::handshake_record, true, false});
+        if (!resumed_) {
+            queue({id->certificate_message.data(), id->certificate_message.size(), detail::handshake_record, true, false});
+            queue({scratch_.data() + verify_at, verify_size, detail::handshake_record, true, false});
+        }
         queue({scratch_.data() + finished_at, 4 + 32, detail::handshake_record, true, true});
         state_ = state::wait_finished;
     }
 
-    bool server_hello(view session, view random, view public_key) noexcept {
+    bool server_hello(view session, view random, view public_key, int psk_index = -1) noexcept {
         // ServerHello, or a HelloRetryRequest when public_key is empty (RFC 8446 §4.1.3, §4.1.4).
         const std::size_t key_share = public_key.empty() ? 2 : 2 + 2 + public_key.size();
-        const std::size_t extensions = 4 + 2 + 4 + key_share;
+        const std::size_t psk = psk_index >= 0 ? 4 + 2 : 0;
+        const std::size_t extensions = 4 + 2 + 4 + key_share + psk;
         const std::size_t body = 2 + 32 + 1 + session.size() + 2 + 1 + 2 + extensions;
         scratch_.put(2, 1);
         scratch_.put(body, 3);
@@ -698,6 +743,11 @@ private:
         scratch_.put(key_share, 2);
         scratch_.put(detail::group, 2);
         if (!public_key.empty()) scratch_.vector(public_key, 2);
+        if (psk_index >= 0) { // pre_shared_key: the selected identity
+            scratch_.put(41, 2);
+            scratch_.put(2, 2);
+            scratch_.put(static_cast<std::size_t>(psk_index), 2);
+        }
         return scratch_.ok();
     }
 
@@ -709,12 +759,91 @@ private:
         if (!detail::equal_secret(expected_finished_, verification)) return fail(errc::decrypt_error);
         read_.install(read_secret_);
         state_ = state::established;
+        // A ticket for the next connection (#46): the resumption secret covers the client's Finished.
+        if (config_->sessions) {
+            transcript_.update(message);
+            const detail::secret<> resumption{detail::expand_label(master_, "res master", transcript_.result())};
+            issue_ticket(resumption);
+        }
+    }
+
+    // ---- tickets (server, #46): name(16) || nonce(12) || ChaCha20-Poly1305(payload) || tag(16), the
+    // payload being version(1) || issued_ms(8) || age_add(4) || psk(32). The key is the cache's.
+
+    static constexpr std::size_t ticket_payload = 1 + 8 + 4 + 32;
+    static constexpr std::size_t ticket_size = 16 + 12 + ticket_payload + 16;
+
+    void issue_ticket(view resumption) noexcept {
+        detail::session_store::ticket_key key;
+        const auto random = [this](auto out) { return config_->random(std::as_writable_bytes(out)); };
+        std::array<byte, 4> age_add{};
+        detail::nonce iv{};
+        if (!config_->sessions->encryption_key(random, key) || !random(std::span(age_add)) || !random(std::span(iv))) return;
+        constexpr std::array<byte, 1> ticket_nonce{0};
+        const detail::secret<> psk{detail::expand_label(resumption, "resumption", ticket_nonce)};
+        std::array<byte, ticket_size> ticket{};
+        std::memcpy(ticket.data(), key.name.data(), key.name.size());
+        std::ranges::copy(iv, ticket.begin() + 16);
+        auto payload = std::span(ticket).subspan(28, ticket_payload);
+        payload[0] = 1;
+        const auto issued = detail::now_ms();
+        for (unsigned i = 0; i != 8; ++i) payload[1 + i] = static_cast<byte>(issued >> (56 - 8 * i));
+        std::ranges::copy(age_add, payload.begin() + 9);
+        std::ranges::copy(psk, payload.begin() + 13);
+        detail::digest cipher_key{};
+        std::memcpy(cipher_key.data(), key.secret.data(), cipher_key.size());
+        detail::chacha_xor(cipher_key, iv, payload);
+        const auto t = detail::poly_tag(cipher_key, iv, view(ticket).first(16), payload);
+        std::ranges::copy(t, ticket.begin() + 28 + ticket_payload);
+        detail::wipe(cipher_key.data(), cipher_key.size());
+        // NewSessionTicket (RFC 8446 §4.6.1).
+        const auto lifetime = static_cast<std::size_t>(config_->sessions->lifetime.count());
+        ticket_message_.clear();
+        ticket_message_.put(4, 1);
+        ticket_message_.put(4 + 4 + 1 + ticket_nonce.size() + 2 + ticket.size() + 2, 3);
+        ticket_message_.put(lifetime, 4);
+        ticket_message_.append(age_add);
+        ticket_message_.vector(ticket_nonce, 1);
+        ticket_message_.vector(ticket, 2);
+        ticket_message_.put(0, 2); // no extension (no early data)
+        if (!ticket_message_.ok()) return;
+        queue({ticket_message_.data(), ticket_message_.size(), detail::handshake_record, true, false});
+    }
+
+    // Decrypts and checks a ticket of this cache; true with its PSK.
+    bool open_ticket(view identity, detail::secret<>& psk) noexcept {
+        if (identity.size() != ticket_size) return false;
+        detail::session_store::ticket_key key;
+        if (!config_->sessions->decryption_key(std::as_bytes(identity.first(16)), key)) return false;
+        std::array<byte, ticket_payload> payload{};
+        std::ranges::copy(identity.subspan(28, ticket_payload), payload.begin());
+        detail::nonce iv{};
+        std::ranges::copy(identity.subspan(16, 12), iv.begin());
+        detail::digest cipher_key{};
+        std::memcpy(cipher_key.data(), key.secret.data(), cipher_key.size());
+        const auto expected = detail::poly_tag(cipher_key, iv, identity.first(16), payload);
+        bool authentic = detail::equal_secret(expected, identity.subspan(28 + ticket_payload, 16));
+        STDNET_TLS_DECLASSIFY(&authentic, sizeof(authentic));
+        if (!authentic) {
+            detail::wipe(cipher_key.data(), cipher_key.size());
+            return false;
+        }
+        detail::chacha_xor(cipher_key, iv, payload);
+        detail::wipe(cipher_key.data(), cipher_key.size());
+        std::uint64_t issued = 0;
+        for (unsigned i = 0; i != 8; ++i) issued = issued << 8 | payload[1 + i];
+        const auto lifetime_ms = static_cast<std::uint64_t>(config_->sessions->lifetime.count()) * 1000;
+        const auto now = detail::now_ms();
+        const bool fresh = payload[0] == 1 && issued <= now + 60'000 && now - issued < lifetime_ms;
+        if (fresh) std::ranges::copy(view(payload).subspan(13, 32), psk.begin());
+        detail::wipe(payload.data(), payload.size());
+        return fresh;
     }
 
     // ---- shared key schedule (RFC 8446 §7.1)
 
-    static detail::secret<> derive_handshake_secret(view shared) noexcept {
-        const detail::secret<> early{detail::hmac(detail::zeros, {detail::zeros})};
+    static detail::secret<> early_secret(view psk) noexcept { return {detail::hmac(detail::zeros, {psk})}; }
+    static detail::secret<> derive_handshake_secret(view early, view shared) noexcept {
         const detail::secret<> derived{detail::expand_label(early, "derived", detail::hash())};
         return {detail::hmac(derived, {shared})};
     }
@@ -739,6 +868,44 @@ private:
 
     // ---- client handshake
 
+    // Keeps a ticket in the session cache (#46): blob = psk || age_add || received_ms || ticket.
+    void keep_ticket(view message) noexcept {
+        detail::reader header{message};
+        header.number(1);
+        detail::reader body{header.vector(3)};
+        const auto lifetime = body.number(4);
+        const auto age_add = body.number(4);
+        const auto nonce = body.vector(1);
+        const auto ticket = body.vector(2);
+        body.vector(2); // extensions (early_data: 0-RTT is not supported)
+        if (!header.end() || !body.end() || ticket.empty()) return fail(errc::decode_error);
+        if (!config_->sessions || !have_resumption_ || lifetime == 0 || nonce.size() > 32) return;
+        const auto name = sni_name(config_->server_name);
+        if (name.empty() || ticket.size() > psk_identity_.size()) return;
+        const detail::secret<> psk{detail::expand_label(resumption_, "resumption", nonce)};
+        const auto now = detail::now_ms();
+        const auto keep_for = std::min<std::uint64_t>(lifetime, static_cast<std::uint64_t>(config_->sessions->lifetime.count()));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        try {
+#endif
+            detail::cached_session s;
+            s.server_name.assign(name);
+            s.engine = 1;
+            s.expires_ms = now + keep_for * 1000;
+            s.blob.resize(44 + ticket.size());
+            auto* out = reinterpret_cast<byte*>(s.blob.data());
+            std::ranges::copy(psk, out);
+            for (unsigned i = 0; i != 4; ++i) out[32 + i] = static_cast<byte>(age_add >> (24 - 8 * i));
+            for (unsigned i = 0; i != 8; ++i) out[36 + i] = static_cast<byte>(now >> (56 - 8 * i));
+            std::ranges::copy(ticket, out + 44);
+            if (chain_count_ != 0) s.leaf.assign(chain_[0].begin(), chain_[0].end());
+            config_->sessions->put(std::move(s));
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        } catch (...) {
+        }
+#endif
+    }
+
     // SNI carries a DNS name: not an IP literal (RFC 6066 §3), without the trailing dot.
     static std::string_view sni_name(std::string_view name) noexcept {
         if (!name.empty() && name.back() == '.') name.remove_suffix(1);
@@ -754,6 +921,7 @@ private:
             !config_->random(std::as_writable_bytes(std::span(scalar_))))
             return fail(errc::entropy_unavailable, false);
         key_share_ = detail::x25519(scalar_, detail::digest{9});
+        choose_psk();
         scratch_.clear();
         if (!client_hello({})) return fail(errc::internal_error, false);
         transcript_.update(scratch_.span());
@@ -761,7 +929,57 @@ private:
         state_ = state::wait_server_hello;
     }
 
-    // Writes a ClientHello into scratch_ (with the HelloRetryRequest's cookie, if any).
+    // The PSK this client offers (#46): its external PSK, else a ticket of its session cache for
+    // this server, whose certificate still satisfies the pins.
+    void choose_psk() noexcept {
+        offer_ = psk_offer::none;
+        if (config_->psk) {
+            if (config_->psk.identity.size() > psk_identity_.size() || config_->psk.identity.empty()) return;
+            std::ranges::copy(detail::bytes(config_->psk.identity), psk_identity_.begin());
+            psk_identity_size_ = config_->psk.identity.size();
+            const auto key = std::as_bytes(std::span(config_->psk.key));
+            early_ = early_secret({reinterpret_cast<const byte*>(key.data()), key.size()});
+            offer_ = psk_offer::external;
+            return;
+        }
+        if (!config_->sessions || sni_name(config_->server_name).empty()) return;
+        detail::cached_session cached;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        try {
+#endif
+            if (!config_->sessions->take(sni_name(config_->server_name), 1, cached)) return;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+        } catch (...) {
+            return;
+        }
+#endif
+        // blob: psk(32) || age_add(4) || received_ms(8) || ticket
+        if (cached.blob.size() <= 44 || cached.blob.size() - 44 > psk_identity_.size()) return;
+        if (const auto& pins = config_->pinned_certificates; !pins.empty()) {
+            const auto key = std::as_bytes(detail::certificate_public_key({reinterpret_cast<const byte*>(cached.leaf.data()), cached.leaf.size()}));
+            if (key.empty() || !std::ranges::any_of(pins, [&](const certificate& c) { return std::ranges::equal(c.public_key_info(), key); }))
+                return;
+        }
+        const auto* blob = reinterpret_cast<const byte*>(cached.blob.data());
+        std::uint32_t age_add = 0;
+        std::uint64_t received = 0;
+        for (unsigned i = 0; i != 4; ++i) age_add = age_add << 8 | blob[32 + i];
+        for (unsigned i = 0; i != 8; ++i) received = received << 8 | blob[36 + i];
+        ticket_age_ = static_cast<std::uint32_t>(detail::now_ms() - received) + age_add;
+        psk_identity_size_ = cached.blob.size() - 44;
+        std::copy_n(blob + 44, psk_identity_size_, psk_identity_.begin());
+        early_ = early_secret(view(blob, 32));
+        detail::wipe(reinterpret_cast<byte*>(cached.blob.data()), cached.blob.size());
+        // The session's certificate, for peer_certificates() if the server resumes it.
+        if (cached.leaf.size() <= certificate_.size()) {
+            std::copy_n(reinterpret_cast<const byte*>(cached.leaf.data()), cached.leaf.size(), certificate_.begin());
+            resumed_leaf_size_ = cached.leaf.size();
+        }
+        offer_ = psk_offer::ticket;
+    }
+
+    // Writes a ClientHello into scratch_ (with the HelloRetryRequest's cookie, if any), and the
+    // PSK binder last, over the transcript so far and the ClientHello truncated before the binders.
     bool client_hello(view cookie) noexcept {
         const auto name = sni_name(config_->server_name);
         std::size_t alpn_list = 0;
@@ -774,6 +992,12 @@ private:
         if (!name.empty()) extensions += 4 + 2 + 1 + 2 + name.size();
         if (alpn_list != 0) extensions += 4 + 2 + alpn_list;
         if (!cookie.empty()) extensions += 4 + 2 + cookie.size();
+        const std::size_t binders = 2 + 1 + 32;
+        // psk_key_exchange_modes whenever a PSK is offered or tickets are wanted: a server sends
+        // tickets only for the modes a client lists (RFC 8446 §4.2.9).
+        const bool modes = offer_ != psk_offer::none || config_->sessions;
+        if (modes) extensions += 6;
+        if (offer_ != psk_offer::none) extensions += 4 + 2 + 2 + psk_identity_size_ + 4 + binders;
         if (extensions > 0xffff) return false;
         scratch_.put(1, 1);
         scratch_.put(2 + 32 + 1 + session_.size() + 2 + 2 + 1 + 1 + 2 + extensions, 3);
@@ -823,6 +1047,31 @@ private:
             scratch_.put(2 + cookie.size(), 2);
             scratch_.vector(cookie, 2);
         }
+        if (modes) {
+            scratch_.put(45, 2); // psk_key_exchange_modes: psk_dhe_ke only (forward secrecy)
+            scratch_.put(2, 2);
+            scratch_.put(1, 1);
+            scratch_.put(1, 1);
+        }
+        if (offer_ != psk_offer::none) {
+            scratch_.put(41, 2); // pre_shared_key: last (RFC 8446 §4.2.11)
+            scratch_.put(2 + 2 + psk_identity_size_ + 4 + binders, 2);
+            scratch_.put(2 + psk_identity_size_ + 4, 2);
+            scratch_.vector(view(psk_identity_.data(), psk_identity_size_), 2);
+            scratch_.put(offer_ == psk_offer::ticket ? ticket_age_ : 0, 4);
+            const auto truncated_size = scratch_.size();
+            scratch_.put(binders - 2, 2);
+            scratch_.put(32, 1);
+            scratch_.append(detail::zeros);
+            if (!scratch_.ok()) return false;
+            const detail::secret<> binder_key{
+                detail::expand_label(early_, offer_ == psk_offer::external ? "ext binder" : "res binder", detail::hash())};
+            const detail::secret<> finished_key{detail::expand_label(binder_key, "finished")};
+            auto truncated = transcript_;
+            truncated.update(view(scratch_.data(), truncated_size));
+            const auto binder = detail::hmac(finished_key, {truncated.result()});
+            std::ranges::copy(binder, scratch_.data() + scratch_.size() - 32);
+        }
         sent_sni_ = !name.empty();
         return scratch_.ok();
     }
@@ -848,14 +1097,18 @@ private:
         const bool retry = std::ranges::equal(random, detail::retry_random);
 
         bool version = false, unknown = false;
-        unsigned seen = 0; // bit 0: supported_versions, 1: key_share, 2: cookie
-        unsigned selected_group = 0;
+        unsigned seen = 0; // bit 0: supported_versions, 1: key_share, 2: cookie, 3: pre_shared_key
+        unsigned selected_group = 0, selected_psk = 0;
         view share, cookie;
         while (!extensions.empty()) {
             const auto kind = extensions.number(2);
             detail::reader data{extensions.vector(2)};
             if (!extensions.ok()) return fail(errc::decode_error);
-            const unsigned bit = kind == 43 ? 1u : kind == 51 ? 2u : kind == 44 && retry ? 4u : 0u;
+            const unsigned bit = kind == 43                                          ? 1u
+                                 : kind == 51                                        ? 2u
+                                 : kind == 44 && retry                               ? 4u
+                                 : kind == 41 && !retry && offer_ != psk_offer::none ? 8u
+                                                                                     : 0u;
             if (bit == 0) {
                 unknown = true;
                 continue;
@@ -867,6 +1120,8 @@ private:
             } else if (kind == 51) {
                 selected_group = data.number(2);
                 if (!retry) share = data.vector(2);
+            } else if (kind == 41) {
+                selected_psk = data.number(2);
             } else {
                 cookie = data.vector(2);
                 if (cookie.empty()) return fail(errc::decode_error);
@@ -900,6 +1155,14 @@ private:
             return;
         }
         if (!(seen & 2)) return fail(errc::missing_extension);
+        // The server resumed the offered session or accepted the external PSK (#46).
+        if (seen & 8) {
+            if (selected_psk != 0) return fail(errc::illegal_parameter); // one identity offered
+            resumed_ = true;
+        } else {
+            early_ = early_secret(detail::zeros);
+            resumed_leaf_size_ = 0;
+        }
         if (selected_group != detail::group || share.size() != 32) return fail(errc::illegal_parameter);
         detail::secret<> shared{};
         shared = {detail::x25519(scalar_, share.first<32>())};
@@ -907,7 +1170,7 @@ private:
         if (detail::equal_secret(shared, detail::zeros)) return fail(errc::illegal_parameter);
         transcript_.update(message);
 
-        handshake_secret_ = derive_handshake_secret(shared);
+        handshake_secret_ = derive_handshake_secret(early_, shared);
         const auto after_hello = transcript_.result();
         client_handshake_ = {detail::expand_label(handshake_secret_, "c hs traffic", after_hello)};
         const detail::secret<> server_handshake{detail::expand_label(handshake_secret_, "s hs traffic", after_hello)};
@@ -960,7 +1223,8 @@ private:
             if (!data.end()) return fail(errc::decode_error);
         }
         transcript_.update(message);
-        state_ = state::wait_certificate_or_request;
+        // A PSK authenticates the server: its Finished follows (#46).
+        state_ = resumed_ ? state::wait_server_finished : state::wait_certificate_or_request;
     }
 
     void on_certificate_request(view message) noexcept {
@@ -977,6 +1241,8 @@ private:
     }
 
     void on_certificate(view message) noexcept {
+        // The server declined the PSK of a client that has no other way to authenticate it.
+        if (config_->pinned_certificates.empty() && !config_->verify_trust) return fail(errc::no_trust_policy, false);
         // Kept for peer_certificates() and the trust-verification sender: copied out of hs_.
         std::ranges::copy(message, certificate_.begin());
         const view stored(certificate_.data(), message.size());
@@ -1029,11 +1295,21 @@ private:
         if (!detail::equal_secret(expected, verification)) return fail(errc::decrypt_error);
         transcript_.update(message);
 
-        const auto master = derive_master_secret(handshake_secret_);
+        master_ = derive_master_secret(handshake_secret_);
         const auto after_finished = transcript_.result();
-        read_secret_ = {detail::expand_label(master, "s ap traffic", after_finished)};
-        write_secret_ = {detail::expand_label(master, "c ap traffic", after_finished)};
+        read_secret_ = {detail::expand_label(master_, "s ap traffic", after_finished)};
+        write_secret_ = {detail::expand_label(master_, "c ap traffic", after_finished)};
         read_.install(read_secret_);
+
+        // A resumed session or an external PSK is authenticated by the key (the pins were
+        // checked against the session's certificate before offering it): no pin, no sender.
+        if (resumed_) {
+            if (resumed_leaf_size_ != 0) {
+                chain_[0] = std::as_bytes(std::span(certificate_.data(), resumed_leaf_size_));
+                chain_count_ = 1;
+            }
+            return finish_client_handshake();
+        }
 
         // Pinning: the server proved it holds the key of its leaf certificate (CertificateVerify).
         if (const auto& pins = config_->pinned_certificates; !pins.empty()) {
@@ -1073,6 +1349,12 @@ private:
             scratch_.append(detail::hmac(finished_key, {transcript_.result()}));
         }
         if (!scratch_.ok()) return fail(errc::internal_error);
+        // The resumption secret covers the client's Finished (#46): kept for the tickets to come.
+        if (config_->sessions) {
+            transcript_.update(view(scratch_.data() + finished_at, 4 + 32));
+            resumption_ = {detail::expand_label(master_, "res master", transcript_.result())};
+            have_resumption_ = true;
+        }
         if (!ccs_sent_) queue({compatibility_ccs.data(), 1, detail::change_cipher_spec, false, false});
         ccs_sent_ = true;
         if (certificate_requested_) queue({scratch_.data() + certificate_at, certificate_size, detail::handshake_record, true, false});
@@ -1161,6 +1443,16 @@ private:
     // server
     detail::digest first_invariant_{};
     detail::secret<> expected_finished_{};
+
+    // PSK and resumption (#46)
+    enum class psk_offer : unsigned char { none, external, ticket };
+    psk_offer offer_ = psk_offer::none;
+    bool resumed_ = false, have_resumption_ = false;
+    detail::secret<> early_{}, master_{}, resumption_{};
+    std::array<byte, 1024> psk_identity_{}; // the identity offered: the external one, or a ticket
+    std::size_t psk_identity_size_ = 0, resumed_leaf_size_ = 0;
+    std::uint32_t ticket_age_ = 0;
+    detail::bounded_buffer<192> ticket_message_; // server: the NewSessionTicket being sent
 
     // client
     detail::digest client_random_{}, session_{}, key_share_{};

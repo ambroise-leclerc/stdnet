@@ -119,6 +119,11 @@ public:
         std::lock_guard lk(state_->mutex);
         return state_->engine.negotiated_group();
     }
+    // The handshake resumed a session or used an external PSK (#46).
+    bool resumed() const noexcept {
+        std::lock_guard lk(state_->mutex);
+        return state_->engine.resumed();
+    }
     // DER certificate of the peer (empty if none: a server does not ask the client for one).
     // Valid until the stream is destroyed.
     std::span<const std::byte> peer_certificate() const noexcept {

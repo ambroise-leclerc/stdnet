@@ -27,7 +27,10 @@
 #include "engine.hpp"
 #include "system_trust.hpp"
 
+#include <openssl/core_names.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
@@ -242,7 +245,8 @@ public:
     }
 
     static bool can_authenticate_server(const engine_config& c) noexcept {
-        return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || !detail::web_pki_name(c.server_name).empty();
+        return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || !detail::web_pki_name(c.server_name).empty() ||
+               static_cast<bool>(c.psk);
     }
 
     bool set_role(tls::role r) noexcept {
@@ -250,7 +254,7 @@ public:
         role_chosen_ = true;
         role_ = r;
         state_ = state::handshake;
-        if (r == tls::role::server && (!config_ || !config_->identity)) return fail(errc::no_local_identity), true;
+        if (r == tls::role::server && (!config_ || (!config_->identity && !config_->psk))) return fail(errc::no_local_identity), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
         if (!supports(*config_)) return fail(errc::unsupported_parameters), true;
         if (!setup()) {
@@ -372,6 +376,7 @@ public:
         if (!handshake_complete()) return named_group::none;
         return detail::openssl_group(SSL_get_negotiated_group(ssl_));
     }
+    bool resumed() const noexcept { return handshake_complete() && SSL_session_reused(ssl_) == 1; }
 
     SSL* native_handle() const noexcept { return ssl_; }
 
@@ -411,8 +416,23 @@ private:
         if (!ctx_) return false;
         // TLS 1.3 only, unless TLS 1.2 is allowed explicitly (#45): set on the SSL object below.
         SSL_CTX_set_options(ctx_, SSL_OP_NO_RENEGOTIATION); // TLS 1.2: no renegotiation
-        SSL_CTX_set_session_cache_mode(ctx_, SSL_SESS_CACHE_OFF);
-        SSL_CTX_set_num_tickets(ctx_, 0); // no resumption
+        // Resumption (#46): a client keeps its sessions in the cache (not OpenSSL's), a server issues
+        // one ticket per handshake with the cache's keys; without a cache, none.
+        if (config_->sessions && role_ == tls::role::client) {
+            SSL_CTX_set_session_cache_mode(ctx_, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
+            SSL_CTX_sess_set_new_cb(ctx_, &openssl_engine::new_session);
+        } else {
+            SSL_CTX_set_session_cache_mode(ctx_, SSL_SESS_CACHE_OFF);
+        }
+        if (config_->sessions && role_ == tls::role::server) {
+            SSL_CTX_set_num_tickets(ctx_, 1);
+            SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx_, &openssl_engine::ticket_key);
+            constexpr unsigned char context[] = "stdnet";
+            SSL_CTX_set_session_id_context(ctx_, context, sizeof(context) - 1);
+        } else {
+            SSL_CTX_set_num_tickets(ctx_, 0);
+            SSL_CTX_set_options(ctx_, SSL_OP_NO_TICKET);
+        }
         ssl_ = SSL_new(ctx_);
         if (!ssl_) return false;
         if (!detail::openssl_restrict(ssl_, *config_)) return fail(errc::unsupported_parameters), false;
@@ -429,8 +449,15 @@ private:
         SSL_set_bio(ssl_, rbio_, wbio_);
         SSL_set_app_data(ssl_, this);
         SSL_set_info_callback(ssl_, &openssl_engine::on_info);
+        if (config_->psk) { // an external PSK (#46): a SHA-256 key, so SHA-256 suites unless restricted
+            if (config_->cipher_suites.empty() &&
+                SSL_set_ciphersuites(ssl_, "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_CCM_SHA256") != 1)
+                return false;
+            if (role_ == tls::role::server) SSL_set_psk_find_session_callback(ssl_, &openssl_engine::find_psk);
+            else SSL_set_psk_use_session_callback(ssl_, &openssl_engine::use_psk);
+        }
         if (role_ == tls::role::server) {
-            if (!use_identity(*config_->identity.native())) {
+            if (config_->identity && !use_identity(*config_->identity.native())) {
                 fail(errc::invalid_credentials);
                 return false;
             }
@@ -453,7 +480,7 @@ private:
             if (SSL_set_alpn_protos(ssl_, reinterpret_cast<const unsigned char*>(wire.data()), static_cast<unsigned>(wire.size())) != 0)
                 return false;
         }
-        web_pki_ = config_->pinned_certificates.empty() && !config_->verify_trust;
+        web_pki_ = config_->pinned_certificates.empty() && !config_->verify_trust && !detail::web_pki_name(name).empty();
         if (web_pki_) {
             if (config_->trust_anchors.empty()) {
                 X509_STORE* store = detail::openssl_default_store();
@@ -475,8 +502,120 @@ private:
         }
         SSL_set_verify(ssl_, SSL_VERIFY_PEER, nullptr);
         SSL_CTX_set_cert_verify_callback(ctx_, &openssl_engine::verify_certificate, nullptr);
+        offer_cached_session();
         SSL_set_connect_state(ssl_);
         return true;
+    }
+
+    // ---- resumption and external PSK (#46)
+
+    // Client: offers a session of the cache for this server, if its certificate satisfies the pins.
+    void offer_cached_session() noexcept {
+        if (!config_->sessions) return;
+        const auto name = detail::web_pki_name(config_->server_name);
+        if (name.empty()) return;
+        detail::cached_session cached;
+        try {
+            if (!config_->sessions->take(name, 2, cached)) return;
+        } catch (...) {
+            return;
+        }
+        if (const auto& pins = config_->pinned_certificates; !pins.empty()) {
+            const auto key = std::as_bytes(detail::certificate_public_key(
+                {reinterpret_cast<const detail::byte*>(cached.leaf.data()), cached.leaf.size()}));
+            if (key.empty() || !std::ranges::any_of(pins, [&](const certificate& c) { return std::ranges::equal(c.public_key_info(), key); }))
+                return;
+        }
+        const auto* p = reinterpret_cast<const unsigned char*>(cached.blob.data());
+        SSL_SESSION* session = d2i_SSL_SESSION(nullptr, &p, static_cast<long>(cached.blob.size()));
+        if (!session) return;
+        SSL_set_session(ssl_, session);
+        SSL_SESSION_free(session);
+    }
+
+    // Client: a new session (a ticket arrived): kept in the cache, with the server's certificate.
+    static int new_session(SSL* ssl, SSL_SESSION* session) {
+        auto* self = static_cast<openssl_engine*>(SSL_get_app_data(ssl));
+        const auto name = detail::web_pki_name(self->config_->server_name);
+        if (name.empty() || !self->config_->sessions) return 0;
+        const int size = i2d_SSL_SESSION(session, nullptr);
+        if (size <= 0) return 0;
+        try {
+            detail::cached_session s;
+            s.server_name.assign(name);
+            s.engine = 2;
+            s.blob.resize(static_cast<std::size_t>(size));
+            auto* out = reinterpret_cast<unsigned char*>(s.blob.data());
+            i2d_SSL_SESSION(session, &out);
+            if (X509* leaf = SSL_SESSION_get0_peer(session)) {
+                const int leaf_size = i2d_X509(leaf, nullptr);
+                if (leaf_size > 0) {
+                    s.leaf.resize(static_cast<std::size_t>(leaf_size));
+                    auto* l = reinterpret_cast<unsigned char*>(s.leaf.data());
+                    i2d_X509(leaf, &l);
+                }
+            }
+            const auto lifetime = std::min<std::uint64_t>(SSL_SESSION_get_ticket_lifetime_hint(session),
+                                                          static_cast<std::uint64_t>(self->config_->sessions->lifetime.count()));
+            s.expires_ms = detail::now_ms() + lifetime * 1000;
+            self->config_->sessions->put(std::move(s));
+        } catch (...) {
+        }
+        return 0; // OpenSSL keeps ownership of the session
+    }
+
+    // Server: the cache's ticket keys (AES-256-CBC and HMAC-SHA256 from the 64-byte secret).
+    static int ticket_key(SSL* ssl, unsigned char name[16], unsigned char* iv, EVP_CIPHER_CTX* cipher, EVP_MAC_CTX* mac, int encrypt) {
+        auto* self = static_cast<openssl_engine*>(SSL_get_app_data(ssl));
+        detail::session_store::ticket_key key;
+        if (encrypt) {
+            const auto random = [](auto out) {
+                return RAND_bytes(reinterpret_cast<unsigned char*>(out.data()), static_cast<int>(out.size())) == 1;
+            };
+            if (!self->config_->sessions->encryption_key(random, key)) return -1;
+            std::memcpy(name, key.name.data(), 16);
+            if (RAND_bytes(iv, 16) != 1) return -1;
+        } else if (!self->config_->sessions->decryption_key(std::as_bytes(std::span(name, 16)), key)) {
+            return 0; // not a ticket of this cache: a full handshake
+        }
+        const auto* secret = reinterpret_cast<const unsigned char*>(key.secret.data());
+        const int ok = encrypt ? EVP_EncryptInit_ex(cipher, EVP_aes_256_cbc(), nullptr, secret, iv)
+                               : EVP_DecryptInit_ex(cipher, EVP_aes_256_cbc(), nullptr, secret, iv);
+        char digest[] = "SHA256";
+        OSSL_PARAM params[] = {OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0), OSSL_PARAM_construct_end()};
+        if (ok != 1 || EVP_MAC_init(mac, secret + 32, 32, params) != 1) return -1;
+        return 1;
+    }
+
+    // A TLS 1.3 session holding the external PSK, with a SHA-256 suite (the PSK's hash).
+    static SSL_SESSION* psk_session(SSL* ssl, const pre_shared_key& psk) {
+        constexpr unsigned char aes_128_gcm_sha256[2] = {0x13, 0x01};
+        const SSL_CIPHER* cipher = SSL_CIPHER_find(ssl, aes_128_gcm_sha256);
+        SSL_SESSION* session = cipher ? SSL_SESSION_new() : nullptr;
+        if (!session) return nullptr;
+        if (SSL_SESSION_set1_master_key(session, reinterpret_cast<const unsigned char*>(psk.key.data()), psk.key.size()) != 1 ||
+            SSL_SESSION_set_cipher(session, cipher) != 1 || SSL_SESSION_set_protocol_version(session, TLS1_3_VERSION) != 1) {
+            SSL_SESSION_free(session);
+            return nullptr;
+        }
+        return session;
+    }
+    static int use_psk(SSL* ssl, const EVP_MD* md, const unsigned char** id, std::size_t* id_size, SSL_SESSION** session) {
+        auto* self = static_cast<openssl_engine*>(SSL_get_app_data(ssl));
+        *session = psk_session(ssl, self->config_->psk);
+        if (*session && md && md != SSL_CIPHER_get_handshake_digest(SSL_SESSION_get0_cipher(*session))) {
+            SSL_SESSION_free(*session); // a HelloRetryRequest chose another hash: no PSK
+            *session = nullptr;
+        }
+        *id = reinterpret_cast<const unsigned char*>(self->config_->psk.identity.data());
+        *id_size = self->config_->psk.identity.size();
+        return 1;
+    }
+    static int find_psk(SSL* ssl, const unsigned char* id, std::size_t id_size, SSL_SESSION** session) {
+        auto* self = static_cast<openssl_engine*>(SSL_get_app_data(ssl));
+        const auto& psk = self->config_->psk;
+        *session = std::string_view(reinterpret_cast<const char*>(id), id_size) == psk.identity ? psk_session(ssl, psk) : nullptr;
+        return 1;
     }
 
     // The certificate chain (from the TLS Certificate message built when the credentials were
@@ -527,7 +666,10 @@ private:
             unsigned size = 0;
             SSL_get0_alpn_selected(ssl_, &protocol, &size);
             alpn_.assign(reinterpret_cast<const char*>(protocol), size);
-            if (role_ == tls::role::client && config_->verify_trust) {
+            // A resumed session or a PSK is authenticated by the key: the sender is not asked again
+            // (#46); the session's certificate stays the peer's.
+            if (role_ == tls::role::client && SSL_session_reused(ssl_) == 1) keep_session_chain();
+            if (role_ == tls::role::client && config_->verify_trust && SSL_session_reused(ssl_) != 1) {
                 state_ = state::wait_trust; // the server proved its key and sent its Finished
                 return;
             }
@@ -632,6 +774,12 @@ private:
             }
             return 1;
         }
+        if (self->config_->pinned_certificates.empty() && !self->config_->verify_trust) {
+            // A client with only an external PSK, which the server declined (#46).
+            self->reason_ = errc::no_trust_policy;
+            X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
+            return 0;
+        }
         if (const auto& pins = self->config_->pinned_certificates; !pins.empty()) {
             const auto leaf = detail::certificate_public_key(
                 {reinterpret_cast<const detail::byte*>(self->chain_[0].data()), self->chain_[0].size()});
@@ -648,6 +796,20 @@ private:
     }
 
     // The chain as the server sent it (DER, leaf first), for peer_certificates().
+    void keep_session_chain() noexcept {
+        X509* leaf = SSL_get0_peer_certificate(ssl_);
+        if (!leaf) return;
+        try {
+            const int size = i2d_X509(leaf, nullptr);
+            if (size <= 0) return;
+            chain_der_.assign(1, std::vector<std::byte>(static_cast<std::size_t>(size)));
+            auto* p = reinterpret_cast<unsigned char*>(chain_der_[0].data());
+            i2d_X509(leaf, &p);
+            chain_.assign(1, chain_der_[0]);
+        } catch (...) {
+        }
+    }
+
     bool keep_chain(X509_STORE_CTX* store) noexcept {
         try {
             chain_der_.clear();

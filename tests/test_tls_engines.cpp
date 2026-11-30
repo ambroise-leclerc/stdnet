@@ -287,6 +287,85 @@ void restricted() {
     CHECK(transfer(client, server, "restricted") == "restricted");
 }
 
+// Session resumption (#46): a first full handshake leaves a ticket in the client's cache, the
+// second handshake resumes it (no certificate), and the data flows; the ticket is used once.
+template <class C, class S>
+void resumption() {
+    tls::session_cache client_cache, server_cache;
+    auto cc = client_config({"http/1.1"});
+    auto sc = server_config({"http/1.1"});
+    cc->sessions = client_cache.native();
+    sc->sessions = server_cache.native();
+    const auto connect = [&](bool expect_resumed) {
+        C client(cc);
+        S server(sc);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        CHECK(transfer(client, server, "ping") == "ping"); // the tickets arrive with the data
+        CHECK(transfer(server, client, "pong") == "pong");
+        CHECK(client.resumed() == expect_resumed && server.resumed() == expect_resumed);
+        CHECK(client.alpn() == "http/1.1");
+        CHECK(client.peer_certificates().size() <= 1);
+        if (!client.peer_certificates().empty()) {
+            const auto identity = tls::credentials::from_pem(read_file(fixtures + "/cert.pem"), read_file(fixtures + "/key.pem"));
+            CHECK(std::ranges::equal(client.peer_certificates()[0], identity.leaf_certificate()));
+        }
+    };
+    connect(false);
+    REQUIRE(client_cache.size() >= 1);
+    connect(true);
+    // A cache emptied: a full handshake again.
+    client_cache.clear();
+    connect(false);
+}
+
+// An external PSK (#46): no certificate needed on either side, a wrong key fails.
+template <class C, class S>
+void external_psk() {
+    tls::pre_shared_key psk{"device-17", std::vector<std::byte>(32, std::byte{0x5a})};
+    auto cc = std::make_shared<tls::engine_config>();
+    cc->psk = psk;
+    cc->server_name = "localhost";
+    auto sc = std::make_shared<tls::engine_config>();
+    sc->psk = psk;
+    CHECK(C::can_authenticate_server(*cc));
+    {
+        C client(cc);
+        S server(sc);
+        REQUIRE(client.set_role(tls::role::client) && server.set_role(tls::role::server));
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        CHECK(client.resumed() && server.resumed());
+        CHECK(client.peer_certificates().empty());
+        CHECK(transfer(client, server, "psk") == "psk");
+    }
+    {
+        auto wrong = std::make_shared<tls::engine_config>(*cc);
+        wrong->psk.key = std::vector<std::byte>(32, std::byte{0xa5});
+        C client(wrong);
+        S server(sc);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        CHECK(client.failed() && server.failed());
+        if (!mbedtls_server<S>) CHECK(server.error() == tls::errc::decrypt_error); // the binder does not verify
+    }
+    {
+        // An unknown identity: the server, which has no certificate, cannot go on.
+        auto other = std::make_shared<tls::engine_config>(*cc);
+        other->psk.identity = "device-18";
+        C client(other);
+        S server(sc);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        CHECK(client.failed() && server.failed());
+        CHECK(server.error() == tls::errc::handshake_failure);
+    }
+}
+
 template <class C, class S>
 void truncation() {
     C client(client_config());
@@ -420,6 +499,57 @@ bool engine_pair(const char* label) {
 #define STDNET_ENGINE_PAIR(C, S, label) [[maybe_unused]] static const bool CHECK_CAT(pair_, __LINE__) = engine_pair<C, S>(label);
 
 STDNET_ENGINE_PAIR(tls::builtin_engine, tls::builtin_engine, "builtin -> builtin")
+TEST("tls engines builtin -> builtin: session resumption with a session cache (#46)") { resumption<tls::builtin_engine, tls::builtin_engine>(); }
+TEST("tls engines builtin -> builtin: an external PSK (#46)") { external_psk<tls::builtin_engine, tls::builtin_engine>(); }
+TEST("tls engines builtin: a resumed session is checked against the current pins (#46)") {
+    tls::session_cache cache, server_cache;
+    auto cc = client_config();
+    auto sc = server_config();
+    cc->sessions = cache.native();
+    sc->sessions = server_cache.native();
+    {
+        tls::builtin_engine client(cc);
+        tls::builtin_engine server(sc);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        CHECK(transfer(server, client, "t") == "t");
+    }
+    REQUIRE(cache.size() >= 1);
+    auto other_pin = client_config({}, "/other-cert.pem"); // the pin changed since
+    other_pin->sessions = cache.native();
+    tls::builtin_engine client(other_pin);
+    tls::builtin_engine server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(!client.resumed());
+    CHECK(client.failed() && client.error() == tls::errc::unknown_ca); // a full handshake, and the new pin
+}
+TEST("tls engines builtin: a ticket from another cache is not accepted (#46)") {
+    tls::session_cache client_cache, cache_a, cache_b;
+    auto cc = client_config();
+    cc->sessions = client_cache.native();
+    auto sa = server_config();
+    sa->sessions = cache_a.native();
+    auto sb = server_config();
+    sb->sessions = cache_b.native();
+    {
+        tls::builtin_engine client(cc);
+        tls::builtin_engine server(sa);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        CHECK(transfer(server, client, "t") == "t");
+    }
+    tls::builtin_engine client(cc);
+    tls::builtin_engine server(sb); // other ticket keys: a full handshake
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete());
+    CHECK(!client.resumed() && !server.resumed());
+}
 TEST("tls engines builtin: no trust policy without a pin or a verifier") { no_trust_policy<tls::builtin_engine>(); }
 TEST("tls engines builtin: restrictions it cannot honour are refused (#45)") {
     const auto refused = [](auto&& set) {
@@ -470,6 +600,12 @@ STDNET_ENGINE_PAIR(tls::builtin_engine, tls::openssl_engine, "builtin -> openssl
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::builtin_engine, "openssl -> builtin")
 TEST("tls engines openssl: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::openssl_engine>(); }
 TEST("tls engines openssl -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::openssl_engine, tls::builtin_engine>(); }
+TEST("tls engines openssl -> openssl: session resumption (#46)") { resumption<tls::openssl_engine, tls::openssl_engine>(); }
+TEST("tls engines builtin -> openssl: session resumption (#46)") { resumption<tls::builtin_engine, tls::openssl_engine>(); }
+TEST("tls engines openssl -> builtin: session resumption (#46)") { resumption<tls::openssl_engine, tls::builtin_engine>(); }
+TEST("tls engines openssl -> openssl: an external PSK (#46)") { external_psk<tls::openssl_engine, tls::openssl_engine>(); }
+TEST("tls engines builtin -> openssl: an external PSK (#46)") { external_psk<tls::builtin_engine, tls::openssl_engine>(); }
+TEST("tls engines openssl -> builtin: an external PSK (#46)") { external_psk<tls::openssl_engine, tls::builtin_engine>(); }
 TEST("tls engines builtin -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::builtin_engine>(); }
 TEST("tls engines openssl -> openssl: TLS 1.2 when both allow only it, suites and groups as restricted (#45)") {
     auto cc = client_config({"http/1.1"});
@@ -562,6 +698,12 @@ TEST("tls engines mbedtls: no trust policy without a pin, a verifier or trust an
     auto c = client_config({}, nullptr); // a name but no anchors: mbedTLS has no system store
     CHECK(!tls::mbedtls_engine::can_authenticate_server(*c));
 }
+TEST("tls engines mbedtls -> mbedtls: session resumption (#46)") { resumption<tls::mbedtls_engine, tls::mbedtls_engine>(); }
+TEST("tls engines builtin -> mbedtls: session resumption (#46)") { resumption<tls::builtin_engine, tls::mbedtls_engine>(); }
+TEST("tls engines mbedtls -> builtin: session resumption (#46)") { resumption<tls::mbedtls_engine, tls::builtin_engine>(); }
+TEST("tls engines mbedtls -> mbedtls: an external PSK (#46)") { external_psk<tls::mbedtls_engine, tls::mbedtls_engine>(); }
+TEST("tls engines builtin -> mbedtls: an external PSK (#46)") { external_psk<tls::builtin_engine, tls::mbedtls_engine>(); }
+TEST("tls engines mbedtls -> builtin: an external PSK (#46)") { external_psk<tls::mbedtls_engine, tls::builtin_engine>(); }
 TEST("tls engines mbedtls -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::mbedtls_engine, tls::builtin_engine>(); }
 #endif
 

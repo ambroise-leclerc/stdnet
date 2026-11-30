@@ -1307,3 +1307,50 @@ TEST("taps: initiate with security connects to a secure listener and authenticat
     owned.reset();
     ctx.run_for(std::chrono::milliseconds(200));
 }
+
+TEST("taps: session resumption and an external PSK through the security parameters (#46)") {
+    stdnet::io_context ctx;
+    using namespace std::chrono_literals;
+    const auto loopback = stdnet::local_endpoint().with_address(stdnet::ip::address_v4::loopback());
+    const auto pin = tls::certificate::from_pem(read_file(fixtures + "/cert.pem"));
+    // A server that issues tickets, a client that keeps them: the second connection resumes.
+    tls::session_cache server_cache, client_cache;
+    auto owned = std::make_unique<stdnet::listener>(
+        ctx, stdnet::preconnection(loopback, {}, stdnet::security_parameters{}.local_identity(test_identity()).session_cache(server_cache)));
+    const auto remote = stdnet::remote_endpoint().with_hostname("localhost").with_port(owned->local_port());
+    for (int round = 0; round != 2; ++round) {
+        test::running accepted(stdnet::async_accept(*owned));
+        auto sp = stdnet::security_parameters{}.pinned_server_certificate({pin}).session_cache(client_cache);
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(), stdnet::preconnection(remote, {}, sp)));
+        REQUIRE(r.value);
+        auto& c = std::get<0>(*r.value);
+        REQUIRE(test::drive_until(ctx, [&] { return accepted.out.done; }));
+        REQUIRE(accepted.out.value);
+        auto& s = std::get<0>(*accepted.out.value);
+        CHECK(c.resumed() == (round == 1) && s.resumed() == (round == 1));
+        // The ticket travels after the handshake: the client reads it with the data.
+        char buf[8] = {};
+        test::running receive(stdnet::async_receive(c, stdnet::buffer(buf)));
+        CHECK(test::run(ctx, stdnet::async_send(s, stdnet::buffer(std::string_view("t")))).value.has_value());
+        REQUIRE(test::drive_until(ctx, [&] { return receive.out.done; }));
+        CHECK(receive.out.value && std::get<0>(*receive.out.value) == 1);
+        if (round == 0) CHECK(client_cache.size() >= 1);
+    }
+    // An external PSK: a listener without a certificate, a client without a pin.
+    const tls::pre_shared_key psk{"sensor-3", std::vector<std::byte>(32, std::byte{0x42})};
+    auto psk_listener = std::make_unique<stdnet::listener>(
+        ctx, stdnet::preconnection(loopback, {}, stdnet::security_parameters{}.pre_shared_key(psk)));
+    {
+        test::running accepted(stdnet::async_accept(*psk_listener));
+        const auto to = stdnet::remote_endpoint().with_hostname("localhost").with_port(psk_listener->local_port());
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(),
+                                                 stdnet::preconnection(to, {}, stdnet::security_parameters{}.pre_shared_key(psk))));
+        REQUIRE(r.value);
+        CHECK(std::get<0>(*r.value).resumed() && std::get<0>(*r.value).peer_certificate().empty());
+        REQUIRE(test::drive_until(ctx, [&] { return accepted.out.done; }));
+        CHECK(accepted.out.value.has_value());
+    }
+    owned.reset();
+    psk_listener.reset();
+    ctx.run_for(std::chrono::milliseconds(200));
+}
