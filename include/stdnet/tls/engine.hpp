@@ -317,8 +317,10 @@ public:
         return detail::allows(c.protocols, protocol_version::tls1_3) &&
                (c.cipher_suites.empty() || std::ranges::any_of(c.cipher_suites, [](cipher_suite s) { return supported_suite(s); })) &&
                (c.groups.empty() || std::ranges::any_of(c.groups, [](named_group g) { return supported_group(static_cast<unsigned>(g)); })) &&
-               (c.signature_algorithms.empty() ||
-                std::ranges::any_of(c.signature_algorithms, [](signature_scheme s) { return supported_scheme(static_cast<unsigned>(s)); })) &&
+               // At least one scheme that signs a TLS 1.3 CertificateVerify (rsa_pkcs1_sha256 alone
+               // covers certificates only, RFC 8446 §4.2.3).
+               (c.signature_algorithms.empty() || detail::allows(c.signature_algorithms, signature_scheme::ecdsa_secp256r1_sha256) ||
+                detail::allows(c.signature_algorithms, signature_scheme::rsa_pss_rsae_sha256)) &&
                // It signs with ECDSA P-256 only: an identity to present needs that scheme allowed.
                (!detail::has_identity(c) || detail::allows(c.signature_algorithms, signature_scheme::ecdsa_secp256r1_sha256));
     }

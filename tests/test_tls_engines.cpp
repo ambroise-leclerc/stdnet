@@ -890,6 +890,12 @@ TEST("tls engines builtin: an identity with ECDSA excluded from the signature sc
     CHECK(tls::builtin_engine::supports(*cc)); // a client without a certificate verifies only
     cc->identity = client_identity();
     CHECK(!tls::builtin_engine::supports(*cc));
+    // rsa_pkcs1_sha256 alone signs no TLS 1.3 CertificateVerify: no peer could be authenticated.
+    auto pkcs1 = client_config();
+    pkcs1->signature_algorithms = {tls::signature_scheme::rsa_pkcs1_sha256};
+    CHECK(!tls::builtin_engine::supports(*pkcs1));
+    pkcs1->signature_algorithms.push_back(tls::signature_scheme::rsa_pss_rsae_sha256);
+    CHECK(tls::builtin_engine::supports(*pkcs1));
 }
 TEST("tls engines builtin -> builtin: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::builtin_engine, tls::builtin_engine>(); }
 // A built-in server that asks for client certificates neither issues nor accepts tickets: the
