@@ -587,6 +587,8 @@ private:
         if (!read_encrypted_) {
             if (type == detail::application_data && early_skip_ != 0) return skip_early(payload.size());
             early_skip_ = 0; // rejected early data can only precede a ClientHello
+            // RFC 8446 §5.1: no zero-length Handshake or Alert fragment, as protected (§5.4).
+            if (payload.empty() && (type == detail::handshake_record || type == detail::alert)) return fail(errc::unexpected_message);
             if (type == detail::alert) return on_alert(payload);
             if (type != detail::handshake_record) return fail(errc::unexpected_message);
             return on_handshake_fragment(payload);
@@ -602,6 +604,9 @@ private:
         }
         early_skip_ = 0;
         const auto plaintext = payload.first(size);
+        // RFC 8446 §5.4: a protected Handshake or Alert record with empty content is unexpected_message
+        // (tlsfuzzer's empty-alert, #53).
+        if (plaintext.empty() && (inner == detail::handshake_record || inner == detail::alert)) return fail(errc::unexpected_message);
         if (state_ != state::established) {
             if (inner == detail::handshake_record) return on_handshake_fragment(plaintext);
             if (inner == detail::alert) return on_alert(plaintext);

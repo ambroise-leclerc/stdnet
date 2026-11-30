@@ -188,12 +188,10 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
     if (!hello.end()) return errc::decode_error;
 
     bool supports_tls13 = false, signature = false, supported_group = false;
-    std::array<unsigned, 128> seen;
-    std::size_t extension_count = 0;
-    const auto has = [&](unsigned kind) {
-        const auto prior = std::span(seen).first(extension_count);
-        return std::ranges::find(prior, kind) != prior.end();
-    };
+    // Duplicates are refused for the types below 64 (every one this parser reads); any number of
+    // other extensions is ignored (RFC 8446 §4.2; tlsfuzzer sends a thousand of them, #53).
+    std::uint64_t seen = 0;
+    const auto has = [&](unsigned kind) { return kind < 64 && ((seen >> kind) & 1) != 0; };
     view shares, groups;
     while (!extensions.empty()) {
         const auto encoded = extensions.remaining;
@@ -201,8 +199,7 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
         reader extension{extensions.vector(2)};
         if (!extensions.ok()) return errc::decode_error;
         if (has(kind)) return errc::illegal_parameter;
-        if (extension_count == seen.size()) return errc::decode_error;
-        seen[extension_count++] = kind;
+        if (kind < 64) seen |= std::uint64_t{1} << kind;
         int found = 1;
         switch (kind) {
         case 43: // supported_versions
@@ -338,10 +335,16 @@ inline errc parse_record_header(view header, bool encrypted, record_header_info&
     out.size = input.number(2);
     if (!input.end()) return errc::decode_error;
     // TLSPlaintext's legacy_record_version is ignored (RFC 8446 §5.1); protected records carry 0x0303.
-    if (out.type == application_data && version != 0x0303) return errc::protocol_version;
+    // An unprotected application_data record is unexpected_message (the engine says so), whatever its
+    // version (tlsfuzzer's zero-length-data, #53).
+    if (encrypted && out.type == application_data && version != 0x0303) return errc::protocol_version;
     const auto limit = encrypted && out.type == application_data ? max_body : std::min(max_plaintext, max_body);
     if (out.size > limit) return errc::record_overflow;
-    if (out.size == 0 || (encrypted && out.type == application_data && out.size < record_overhead)) return errc::decode_error;
+    // Zero-length application data is allowed (RFC 8446 §5.1): unprotected, the engine refuses it
+    // as unexpected_message (tlsfuzzer's zero-length-data, #53); protected, it cannot hold a tag.
+    if ((out.size == 0 && (encrypted || out.type != application_data)) ||
+        (encrypted && out.type == application_data && out.size < record_overhead))
+        return errc::decode_error;
     return no_error;
 }
 
@@ -404,10 +407,10 @@ public:
         auto iv = iv_;
         if (!record_nonce(iv, sequence_)) return errc::sequence_exhausted;
         const auto length = payload.size() - 16;
-        // RFC 8449 §4: an advertised limit bounds the whole TLSInnerPlaintext (content, type and
-        // padding). Without a reduced limit the content is checked once the padding is removed,
-        // as other implementations do (RFC 8446 §5.4 asks senders for 2^14 + 1 at most).
-        if (limit < max_plaintext && length > limit + 1) return errc::record_overflow;
+        // The whole TLSInnerPlaintext (content, type and padding) is at most the limit plus one:
+        // 2^14 + 1 (RFC 8446 §5.4), or an advertised record_size_limit (RFC 8449 §4). tlsfuzzer's
+        // record-layer-limits checks it (#53).
+        if (length > limit + 1) return errc::record_overflow;
         const auto ciphertext = payload.first(length);
         if (suite_ == aes_suite) {
             if (!aes_->open(iv, header, ciphertext, view(payload).subspan(length))) return errc::bad_record_mac;

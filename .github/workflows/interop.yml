@@ -1,0 +1,155 @@
+# TLS interoperability, conformance and long fuzzing of the built-in engine (#53).
+#
+# On pull requests that touch TLS and on every push to develop: the interoperability matrix
+# (Go, GnuTLS, BoringSSL, wolfSSL, rustls, NSS) and tlsfuzzer. Nightly, besides: the built-in client
+# against public HTTPS servers, and a one-hour libFuzzer campaign (CI's own fuzzing runs 60 s).
+name: TLS interop
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    paths:
+      - "include/stdnet/tls/**"
+      - "include/stdnet/tls.hpp"
+      - "include/stdnet/preconnection.hpp"
+      - "tests/interop/**"
+      - "tests/tls_*.cpp"
+      - "tests/fuzz/**"
+      - ".github/workflows/interop.yml"
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: interop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BORINGSSL_COMMIT: "a003590712db258f80de823b660ee788589c98cf"
+  WOLFSSL_TAG: "v5.9.4-stable"
+  RUSTLS_TAG: "v/0.23.46"
+  TLSFUZZER_COMMIT: "51aad6e9ae42f5b045fa9b76129fe0746631784d"
+  TLSLITE_COMMIT: "7e95ea1"
+
+jobs:
+  matrix:
+    name: interop-matrix
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build gnutls-bin
+      - name: Build the built-in engine's test programs
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DSTDNET_TLS_ENGINE=builtin
+          cmake --build build --target stdnet_tls_server stdnet_tls_client
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - run: go build -o go-peer tests/interop/go/peer.go
+      - name: Cache the peers built from source
+        id: peers
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/peers
+          key: peers-${{ env.BORINGSSL_COMMIT }}-${{ env.WOLFSSL_TAG }}-${{ env.RUSTLS_TAG }}-ubuntu-24.04
+      - name: Build BoringSSL, wolfSSL and rustls' example programs
+        if: steps.peers.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/peers/bin
+          git clone -q https://github.com/google/boringssl ~/src-boringssl
+          git -C ~/src-boringssl checkout -q "$BORINGSSL_COMMIT"
+          cmake -S ~/src-boringssl -B ~/build-boringssl -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build ~/build-boringssl --target bssl
+          cp ~/build-boringssl/bssl ~/peers/bin/
+          git clone -q --depth 1 --branch "$WOLFSSL_TAG" https://github.com/wolfSSL/wolfssl ~/peers/wolfssl
+          cd ~/peers/wolfssl && ./autogen.sh && ./configure --enable-tls13 --enable-curve25519 --enable-chacha --enable-poly1305 --enable-aesgcm --enable-sni --enable-alpn --disable-shared && make -j4 examples/client/client examples/server/server && cd -
+          git clone -q --depth 1 --branch "$RUSTLS_TAG" https://github.com/rustls/rustls ~/src-rustls
+          cargo build --release --manifest-path ~/src-rustls/Cargo.toml -p rustls-examples --bin tlsclient-mio --bin tlsserver-mio
+          cp ~/src-rustls/target/release/tlsclient-mio ~/src-rustls/target/release/tlsserver-mio ~/peers/bin/
+      - name: Interoperability matrix
+        run: |
+          python3 tests/interop/matrix.py --server build/tests/stdnet_tls_server --client build/tests/stdnet_tls_client \
+            --fixtures tests/fixtures/tls --peers go,gnutls,boringssl,wolfssl,rustls --require go,gnutls,boringssl,wolfssl,rustls \
+            --go-peer ./go-peer --bssl ~/peers/bin/bssl --wolfssl ~/peers/wolfssl --rustls ~/peers/bin --markdown matrix.md
+      - if: always()
+        run: cat matrix.md >> "$GITHUB_STEP_SUMMARY" || true
+
+  nss:
+    name: interop-nss
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - run: dnf install -y nss-tools openssl gcc-c++ cmake ninja-build python3 git
+      - uses: actions/checkout@v7
+      - name: Build the built-in engine's test programs
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTDNET_TLS_ENGINE=builtin
+          cmake --build build --target stdnet_tls_server stdnet_tls_client
+      - name: Interoperability with NSS (tstclnt, selfserv)
+        run: |
+          python3 tests/interop/matrix.py --server build/tests/stdnet_tls_server --client build/tests/stdnet_tls_client \
+            --fixtures tests/fixtures/tls --peers nss --require nss --markdown nss.md
+      - if: always()
+        run: cat nss.md >> "$GITHUB_STEP_SUMMARY" || true
+
+  tlsfuzzer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+      - name: Build the built-in server
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DSTDNET_TLS_ENGINE=builtin
+          cmake --build build --target stdnet_tls_server
+      - name: tlsfuzzer and tlslite-ng (pinned)
+        run: |
+          git clone -q https://github.com/tlsfuzzer/tlsfuzzer.git ~/tlsfuzzer && git -C ~/tlsfuzzer checkout -q "$TLSFUZZER_COMMIT"
+          git clone -q https://github.com/tlsfuzzer/tlslite-ng.git ~/tlslite-ng && git -C ~/tlslite-ng checkout -q "$TLSLITE_COMMIT"
+          python3 -m venv ~/venv && ~/venv/bin/pip install -q ~/tlslite-ng ecdsa
+      - name: TLS 1.3 conformance
+        run: |
+          ~/venv/bin/python tests/interop/tlsfuzzer.py --server build/tests/stdnet_tls_server --fixtures tests/fixtures/tls \
+            --tlsfuzzer ~/tlsfuzzer --markdown tlsfuzzer.md
+      - if: always()
+        run: cat tlsfuzzer.md >> "$GITHUB_STEP_SUMMARY" || true
+
+  public-servers:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+      - run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DSTDNET_TLS_ENGINE=builtin
+          cmake --build build --target stdnet_tls_client
+      - run: python3 tests/interop/public_servers.py --client build/tests/stdnet_tls_client --markdown public.md
+      - if: always()
+        run: cat public.md >> "$GITHUB_STEP_SUMMARY" || true
+
+  fuzz-long:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+      - run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++-18 -DSTDNET_BUILD_FUZZ=ON -DSTDNET_BUILD_EXAMPLES=OFF
+          cmake --build build --target stdnet_fuzz_tls
+      - name: Corpus kept between runs
+        uses: actions/cache@v6
+        with:
+          path: corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: One hour of libFuzzer
+        run: |
+          mkdir -p corpus artifacts && cp -n tests/fuzz/corpus/* corpus/
+          build/tests/stdnet_fuzz_tls corpus -max_total_time=3600 -artifact_prefix=artifacts/ -print_final_stats=1
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crashes
+          path: artifacts/
