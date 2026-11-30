@@ -430,6 +430,15 @@ public:
         return no_error;
     }
 
+    // RFC 8446 §5.5: AES-GCM keeps its confidentiality bound for about 2^24.5 full-size records per
+    // key; the sender updates its keys (KeyUpdate) after 2^24. ChaCha20-Poly1305's bound is beyond
+    // the 64-bit sequence number.
+    static constexpr std::uint64_t aes_record_limit = std::uint64_t{1} << 24;
+    bool needs_update() const noexcept { return suite_ == aes_suite && sequence_ >= aes_record_limit; }
+    // The records protected with the current key (tests skip ahead with advance()).
+    std::uint64_t sequence() const noexcept { return sequence_; }
+    void advance(std::uint64_t records) noexcept { sequence_ += records; }
+
 private:
     unsigned suite_ = suite;
     secret<> key_{};

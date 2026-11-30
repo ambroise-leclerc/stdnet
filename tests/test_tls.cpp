@@ -130,6 +130,29 @@ TEST("tls: bitsliced AES-128 matches FIPS 197 appendix C.1 (#50)") {
     CHECK(eq(b, hex("c6a13b37878f5b826f4f8162a1c8d879")));
 }
 
+TEST("tls: an AES-128-GCM key asks for an update after 2^24 records, ChaCha20-Poly1305 does not (#50)") {
+    const auto secret = hex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+    for (const unsigned suite : {d::aes_suite, d::suite}) {
+        d::traffic sender, receiver;
+        sender.use_suite(suite);
+        receiver.use_suite(suite);
+        sender.install(secret);
+        receiver.install(secret);
+        sender.advance(d::traffic::aes_record_limit - 1);
+        receiver.advance(d::traffic::aes_record_limit - 1);
+        CHECK(!sender.needs_update());
+        std::array<d::byte, 5 + 4 + 17> record{};
+        std::size_t size = 0;
+        REQUIRE(sender.seal(d::application_data, record, 4, size) == d::no_error); // the last record of this key
+        d::byte type = 0;
+        std::size_t plain = 0;
+        CHECK(receiver.open(d::view(record).first(5), std::span(record).subspan(5, size - 5), type, plain) == d::no_error);
+        CHECK(sender.needs_update() == (suite == d::aes_suite));
+        sender.install(secret); // a new key: its own count
+        CHECK(!sender.needs_update() && sender.sequence() == 0);
+    }
+}
+
 TEST("tls: AES-128-GCM matches the GCM specification's test cases 2, 3 and 4 (#50)") {
     struct vector {
         const char *key, *iv, *plaintext, *aad, *ciphertext, *tag;

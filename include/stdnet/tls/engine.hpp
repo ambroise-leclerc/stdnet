@@ -357,8 +357,10 @@ public:
     // ---- application -> engine: plaintext of one record, sealed in place by commit()
     std::span<std::byte> write_buffer() noexcept {
         if (state_ != state::established || close_queued_ || flight_index_ != flight_count_) return {};
-        if (update_requested_) {
-            // Answer the peer's KeyUpdate(update_requested) before the next application record.
+        if (update_requested_ || write_.needs_update()) {
+            // Answer the peer's KeyUpdate(update_requested), or update a key that reached its usage
+            // limit (AES-128-GCM, #50), before the next application record: KeyUpdate
+            // (update_not_requested), then the next traffic secret.
             constexpr std::array<detail::byte, 5> key_update{24, 0, 0, 1, 0};
             if (!seal_record(detail::handshake_record, key_update, true)) return {};
             write_secret_ = {detail::expand_label(write_secret_, "traffic upd")};
