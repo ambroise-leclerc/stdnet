@@ -8,8 +8,9 @@
 //
 //  * Windows: the ROOT system store (CertOpenSystemStoreW), which includes the roots an
 //    administrator installed and the ones Windows Update downloads on demand once used;
-//  * macOS: /etc/ssl/cert.pem, the bundle Apple maintains for OpenSSL-style libraries (the roots
-//    added to the keychain by an administrator are not in it);
+//  * macOS: the system's anchors (SecTrustCopyAnchorCertificates, Security.framework), the roots
+//    Apple's own verification uses, which /etc/ssl/cert.pem lags behind (a root of 2022 missing
+//    there failed public servers); SSL_CERT_FILE, if it names a file, replaces them as elsewhere;
 //  * Linux and the BSDs: the file named by SSL_CERT_FILE, else the first CA bundle found among the
 //    usual locations of the distributions (the list of Go's crypto/x509).
 //
@@ -44,6 +45,19 @@
 #undef PKCS7_ISSUER_AND_SERIAL
 #undef OCSP_REQUEST
 #undef OCSP_RESPONSE
+#endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+// <AssertMacros.h>, included by these headers, would define check(), verify() and require() as
+// macros (breaking tls::detail::verify and user code): only the __-prefixed versions.
+#ifndef __ASSERT_MACROS_DEFINE_VERSIONS_WITHOUT_UNDERSCORES
+#define __ASSERT_MACROS_DEFINE_VERSIONS_WITHOUT_UNDERSCORES 0
+#endif
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+#define STDNET_DETAIL_APPLE_ANCHORS 1 // links Security and CoreFoundation (CMake does)
+#endif
 #endif
 
 namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls {
@@ -289,6 +303,28 @@ inline std::vector<certificate> system_trust_anchors(std::error_code& ec) {
         std::error_code exists;
         if (fs::is_regular_file(file, exists)) return detail::system_bundle(file, ec);
     }
+#if defined(STDNET_DETAIL_APPLE_ANCHORS)
+    // The system's anchors, as Security.framework's own verification sees them.
+    CFArrayRef anchors = nullptr;
+    if (SecTrustCopyAnchorCertificates(&anchors) == errSecSuccess && anchors) {
+        std::vector<certificate> result;
+        const CFIndex count = CFArrayGetCount(anchors);
+        for (CFIndex i = 0; i != count; ++i) {
+            auto cert = static_cast<SecCertificateRef>(const_cast<void*>(CFArrayGetValueAtIndex(anchors, i)));
+            CFDataRef data = SecCertificateCopyData(cert);
+            if (!data) continue;
+            std::error_code skipped;
+            auto c = certificate::from_der(std::as_bytes(std::span(CFDataGetBytePtr(data), static_cast<std::size_t>(CFDataGetLength(data)))), skipped);
+            CFRelease(data);
+            if (!skipped) result.push_back(std::move(c));
+        }
+        CFRelease(anchors);
+        if (!result.empty()) {
+            ec.clear();
+            return result;
+        }
+    }
+#endif
     for (const auto bundle : detail::system_bundles) {
         std::error_code exists;
         if (fs::is_regular_file(fs::path(bundle), exists)) return detail::system_bundle(fs::path(bundle), ec);
