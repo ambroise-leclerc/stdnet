@@ -321,7 +321,9 @@ auto device = net::security_parameters{}.pre_shared_key(psk);
   at most 7 days; a ticket of the previous key stays valid); the servers sharing a cache accept
   each other's tickets. A client given a cache keeps the tickets per server name, each used once,
   and offers the most recent in its next handshake with that server; it sends
-  `psk_key_exchange_modes` whenever it has a cache, so that servers issue tickets.
+  `psk_key_exchange_modes` whenever it has a cache, so that servers issue tickets. Ticket ages and
+  lifetimes follow `std::chrono::system_clock`: on bare metal, back it with an RTC or SNTP (newlib:
+  `_gettimeofday`), or a cache cannot expire its tickets.
 * **psk_dhe_ke only**: a resumed handshake still runs an (EC)DHE exchange (forward secrecy).
   0-RTT is not supported.
 * **Trust**: a resumed session is authenticated by the session it resumes. Before offering a
