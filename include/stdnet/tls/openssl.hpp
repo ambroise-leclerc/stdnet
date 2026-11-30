@@ -453,9 +453,14 @@ private:
         } else {
             SSL_CTX_set_session_cache_mode(ctx_, SSL_SESS_CACHE_OFF);
         }
-        if (config_->sessions && role_ == tls::role::server) {
+        // A server that asks for client certificates neither issues nor accepts tickets (#48): a
+        // ticket of the shared cache may come from a listener without that policy, and a resumed
+        // session skips the client's authentication. Without the cache's keys, OpenSSL cannot
+        // decrypt it and runs a full handshake. (An external PSK still authenticates the client.)
+        if (config_->sessions && role_ == tls::role::server && config_->client_auth == client_authentication::none) {
             SSL_CTX_set_num_tickets(ctx_, 1);
             SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx_, &openssl_engine::ticket_key);
+            SSL_CTX_set_session_ticket_cb(ctx_, &openssl_engine::bind_ticket, &openssl_engine::check_ticket, this); // #49
             // The cache's lifetime bounds the sessions (the advertised ticket lifetime and their
             // acceptance), whatever the key rotation allows.
             SSL_CTX_set_timeout(ctx_, static_cast<long>(config_->sessions->lifetime.count()));
@@ -493,11 +498,11 @@ private:
                 fail(errc::invalid_credentials);
                 return false;
             }
-            // Identities by name (#49): chosen when the ClientHello's server_name is known.
-            if (!config_->identities.empty()) {
-                SSL_CTX_set_tlsext_servername_callback(ctx_, &openssl_engine::server_name);
-                SSL_CTX_set_tlsext_servername_arg(ctx_, this);
-            }
+            // Identities by name (#49): chosen when the ClientHello's server_name is known. The
+            // callback also keeps the name for requested_server_name() with a single identity.
+            SSL_CTX_set_tlsext_servername_callback(ctx_, &openssl_engine::server_name);
+            SSL_CTX_set_tlsext_servername_arg(ctx_, this);
+            SSL_CTX_set_client_hello_cb(ctx_, &openssl_engine::client_hello, this);
             if (config_->client_auth == client_authentication::none) {
                 SSL_set_verify(ssl_, SSL_VERIFY_NONE, nullptr);
             } else { // a client certificate (#48), authenticated as a server's would be
@@ -687,6 +692,51 @@ private:
         } catch (...) {
         }
         return 0; // OpenSSL keeps ownership of the session
+    }
+
+    // Server: the ClientHello's server_name, kept before its extensions are processed (#49): the
+    // ticket callback runs while the pre_shared_key is parsed, when SSL_get_servername does not
+    // return it yet.
+    static int client_hello(SSL* ssl, int*, void* arg) {
+        auto* self = static_cast<openssl_engine*>(arg);
+        const unsigned char* data = nullptr;
+        std::size_t size = 0;
+        self->requested_name_.clear();
+        if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &data, &size) != 1) return SSL_CLIENT_HELLO_SUCCESS;
+        detail::reader extension{detail::view(reinterpret_cast<const detail::byte*>(data), size)};
+        detail::reader names{extension.vector(2)};
+        while (names.ok() && !names.empty()) {
+            const auto type = names.number(1);
+            const auto name = names.vector(2);
+            if (!names.ok() || type != 0) continue;
+            try {
+                self->requested_name_.assign(reinterpret_cast<const char*>(name.data()), name.size());
+            } catch (...) {
+                return SSL_CLIENT_HELLO_ERROR;
+            }
+            break;
+        }
+        return SSL_CLIENT_HELLO_SUCCESS;
+    }
+
+    // Server: a ticket carries the digest of the name it was issued for (#49), checked before it
+    // is resumed: another name, or one this listener has no identity for, gets a full handshake.
+    static int bind_ticket(SSL* ssl, void* arg) {
+        const auto digest = detail::name_digest(static_cast<openssl_engine*>(arg)->requested_name_);
+        return SSL_SESSION_set1_ticket_appdata(SSL_get0_session(ssl), digest.data(), digest.size());
+    }
+    static SSL_TICKET_RETURN check_ticket(SSL*, SSL_SESSION* session, const unsigned char*, std::size_t, SSL_TICKET_STATUS status,
+                                          void* arg) {
+        if (status != SSL_TICKET_SUCCESS && status != SSL_TICKET_SUCCESS_RENEW)
+            return status == SSL_TICKET_EMPTY || status == SSL_TICKET_NO_DECRYPT ? SSL_TICKET_RETURN_IGNORE_RENEW : SSL_TICKET_RETURN_IGNORE;
+        auto* self = static_cast<openssl_engine*>(arg);
+        void* data = nullptr;
+        std::size_t size = 0;
+        const auto digest = detail::name_digest(self->requested_name_);
+        if (SSL_SESSION_get0_ticket_appdata(session, &data, &size) != 1 || size != digest.size() ||
+            std::memcmp(data, digest.data(), size) != 0 || !detail::select_identity(*self->config_, self->requested_name_))
+            return SSL_TICKET_RETURN_IGNORE_RENEW;
+        return status == SSL_TICKET_SUCCESS_RENEW ? SSL_TICKET_RETURN_USE_RENEW : SSL_TICKET_RETURN_USE;
     }
 
     // Server: the cache's ticket keys (AES-256-CBC and HMAC-SHA256 from the 64-byte secret).
