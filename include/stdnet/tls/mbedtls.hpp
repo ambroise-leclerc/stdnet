@@ -220,6 +220,8 @@ public:
         state_ = state::handshake;
         if (r == tls::role::server && (!config_ || (!detail::has_identity(*config_) && !config_->psk)))
             return fail(errc::no_local_identity), true;
+        // Secure by default (#48): client certificates asked for, and no way to authenticate them.
+        if (r == tls::role::server && !can_authenticate_client(*config_)) return fail(errc::no_trust_policy), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
         if (!supports(*config_)) return fail(errc::unsupported_parameters), true;
         if (const int e = setup(); e != 0) {
@@ -343,7 +345,10 @@ public:
     // mbedTLS 3.6 has no public accessor for the negotiated group.
     named_group negotiated_group() const noexcept { return named_group::none; }
     bool resumed() const noexcept { return handshake_complete() && resumed_; }
-    std::string_view requested_server_name() const noexcept { return role_ == tls::role::client ? std::string_view(host_) : requested_name_; }
+    std::string_view requested_server_name() const noexcept {
+        if (role_ == tls::role::client) return sends_name_ ? std::string_view(host_) : std::string_view{}; // as sent
+        return requested_name_;
+    }
     // A client certificate is the local identity, given before the handshake (#47): no challenge.
     bool identity_pending() const noexcept { return false; }
     identity_request pending_identity_request() const noexcept { return {}; }
@@ -514,9 +519,12 @@ private:
             } catch (...) {
                 return MBEDTLS_ERR_SSL_ALLOC_FAILED;
             }
-            // The name to verify (Web PKI) and, for a DNS name, SNI.
-            if (!host_.empty())
-                if (int e = mbedtls_ssl_set_hostname(&ssl_, host_.c_str())) return e;
+            // The name to verify (Web PKI) and SNI. mbedTLS sends whatever name it checks, an IP
+            // literal included (RFC 6066 §3 excludes it): set only when Web PKI checks it, as an IP
+            // SAN cannot be checked otherwise; with pins or a verifier an IP literal, like no name,
+            // is explicitly not set (mbedTLS 3.6 fails a handshake whose name was never set).
+            sends_name_ = web_pki_ || !detail::sni_host(host_).empty();
+            if (int e = mbedtls_ssl_set_hostname(&ssl_, sends_name_ ? host_.c_str() : nullptr)) return e;
         }
         if (role_ == tls::role::client) offer_cached_session();
         // A client certificate (#47): presented if the server asks.
@@ -836,6 +844,7 @@ private:
     std::shared_ptr<detail::mbedtls_ticket_keys> tickets_;
     std::vector<std::uint16_t> groups_, signatures_;
     std::string host_;
+    bool sends_name_ = false; // client: host_ is sent as server_name (#49)
     std::unique_ptr<input_buffer> in_;
     std::unique_ptr<plaintext_buffer> plain_;
     std::unique_ptr<application_buffer> app_;

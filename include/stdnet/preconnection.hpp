@@ -1411,6 +1411,7 @@ public:
     ip::port_type local_port() const { return state_->acc.local_endpoint().port(); }
     ip::address local_address() const { return state_->acc.local_endpoint().address(); }
     bool secure() const noexcept { return state_->secure; }
+#if defined(STDNET_LIB_TLS)
     // stdnet extension (#49): new identities for a secure listener (certificate renewal, names
     // added), without closing it: the handshakes that start afterwards present them, the
     // connections already accepted keep theirs. Precondition: secure(). Throws if the identities
@@ -1420,6 +1421,7 @@ public:
             throw std::system_error(make_error_code(tls::errc::no_local_identity), "listener::renew");
         state_->renew(std::move(identity), std::move(identities));
     }
+#endif
 
     // Stops listening. Pending async_accept operations complete with errc::operation_canceled;
     // handshakes in progress are abandoned.

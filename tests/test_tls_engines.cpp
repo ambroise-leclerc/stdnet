@@ -700,6 +700,35 @@ void server_name_with_default_identity() {
     CHECK(!server.requested_server_name().empty());
 }
 
+// An IP literal is not sent as server_name (RFC 6066 §3): both sides report no name (#49).
+template <class C, class S>
+void server_name_ip_literal() {
+    auto cc = client_config();
+    cc->server_name = "127.0.0.1";
+    C client(cc);
+    S server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(client.requested_server_name().empty());
+    CHECK(server.requested_server_name().empty());
+}
+
+// A server engine used directly (#48): client certificates asked for without pins, verifier or
+// anchors is refused when the role is set, as listen() refuses it.
+template <class C, class S>
+void client_auth_without_policy() {
+    for (const auto mode : {tls::client_authentication::request, tls::client_authentication::require}) {
+        auto sc = server_config();
+        sc->client_auth = mode;
+        REQUIRE(!S::can_authenticate_client(*sc));
+        S server(sc);
+        server.set_role(tls::role::server);
+        CHECK(server.failed() && server.error() == tls::errc::no_trust_policy);
+    }
+}
+
 } // namespace
 
 // Registers the tests of one client engine against one server engine.
@@ -721,6 +750,8 @@ bool engine_pair(const char* label) {
     add("the trust decision accepts or rejects the server", &trust_decision<C, S>);
     add("a ticket is resumed only under the server_name it was issued for (#49)", &ticket_bound_to_name<C, S>);
     add("a single identity still reports the client's server_name (#49)", &server_name_with_default_identity<C, S>);
+    add("an IP literal is not a server_name (#49)", &server_name_ip_literal<C, S>);
+    add("a server asking for client certificates without a trust policy is refused (#48)", &client_auth_without_policy<C, S>);
     add("a ticket from a listener without client authentication does not skip it (#48)", &no_ticket_across_client_auth<C, S>);
     return true;
 }

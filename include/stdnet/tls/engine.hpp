@@ -144,6 +144,13 @@ inline std::string_view without_root(std::string_view name) noexcept {
     if (name.ends_with('.')) name.remove_suffix(1);
     return name;
 }
+// The name a client sends as server_name: without its trailing dot, nothing for an IP literal
+// (RFC 6066 §3).
+inline std::string_view sni_host(std::string_view name) noexcept {
+    name = without_root(name);
+    if (!name.empty() && (name.find(':') != name.npos || name.find_first_not_of("0123456789.") == name.npos)) return {};
+    return name;
+}
 inline const credentials* select_identity(const engine_config& c, std::string_view requested) noexcept {
     requested = without_root(requested);
     if (!requested.empty()) {
