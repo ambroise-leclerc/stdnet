@@ -104,22 +104,63 @@ public:
     // handshake states); the TLS 1.3 suites, the groups and the signature schemes mbedTLS 3.6
     // implements (#45).
     static bool supports(const engine_config& c) noexcept {
+        // What this mbedTLS build implements (#45): a suite it knows, a group whose curve is
+        // compiled in, a scheme whose algorithm and hash are.
         const auto suite = [](cipher_suite s) {
-            const auto v = static_cast<unsigned>(s);
-            return v >= 0x1301 && v <= 0x1305;
+            const auto v = static_cast<int>(s);
+            return v >= 0x1301 && v <= 0x1305 && mbedtls_ssl_ciphersuite_from_id(v) != nullptr;
         };
         const auto group = [](named_group g) {
             switch (g) {
-            case named_group::secp256r1:
-            case named_group::secp384r1:
-            case named_group::secp521r1:
-            case named_group::x25519:
+#if defined(MBEDTLS_ECP_HAVE_SECP256R1) || defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
+            case named_group::secp256r1: return true;
+#endif
+#if defined(MBEDTLS_ECP_HAVE_SECP384R1) || defined(MBEDTLS_ECP_DP_SECP384R1_ENABLED)
+            case named_group::secp384r1: return true;
+#endif
+#if defined(MBEDTLS_ECP_HAVE_SECP521R1) || defined(MBEDTLS_ECP_DP_SECP521R1_ENABLED)
+            case named_group::secp521r1: return true;
+#endif
+#if defined(MBEDTLS_ECP_HAVE_CURVE25519) || defined(MBEDTLS_ECP_DP_CURVE25519_ENABLED)
+            case named_group::x25519: return true;
+#endif
+#if defined(MBEDTLS_ECP_HAVE_CURVE448) || defined(MBEDTLS_ECP_DP_CURVE448_ENABLED)
             case named_group::x448: return true;
+#endif
             default: return false;
             }
         };
         const auto scheme = [](signature_scheme s) {
-            return s != signature_scheme::ed25519 && s != signature_scheme::ed448 && !name(s).empty();
+            switch (s) {
+#if defined(MBEDTLS_PK_CAN_ECDSA_SOME) || defined(MBEDTLS_ECDSA_C)
+            case signature_scheme::ecdsa_secp256r1_sha256: return true;
+#if defined(MBEDTLS_MD_CAN_SHA384) || defined(MBEDTLS_SHA384_C)
+            case signature_scheme::ecdsa_secp384r1_sha384: return true;
+#endif
+#if defined(MBEDTLS_MD_CAN_SHA512) || defined(MBEDTLS_SHA512_C)
+            case signature_scheme::ecdsa_secp521r1_sha512: return true;
+#endif
+#endif
+#if defined(MBEDTLS_RSA_C) && defined(MBEDTLS_PKCS1_V21)
+            case signature_scheme::rsa_pss_rsae_sha256: return true;
+#if defined(MBEDTLS_MD_CAN_SHA384) || defined(MBEDTLS_SHA384_C)
+            case signature_scheme::rsa_pss_rsae_sha384: return true;
+#endif
+#if defined(MBEDTLS_MD_CAN_SHA512) || defined(MBEDTLS_SHA512_C)
+            case signature_scheme::rsa_pss_rsae_sha512: return true;
+#endif
+#endif
+#if defined(MBEDTLS_RSA_C) && defined(MBEDTLS_PKCS1_V15)
+            case signature_scheme::rsa_pkcs1_sha256: return true;
+#if defined(MBEDTLS_MD_CAN_SHA384) || defined(MBEDTLS_SHA384_C)
+            case signature_scheme::rsa_pkcs1_sha384: return true;
+#endif
+#if defined(MBEDTLS_MD_CAN_SHA512) || defined(MBEDTLS_SHA512_C)
+            case signature_scheme::rsa_pkcs1_sha512: return true;
+#endif
+#endif
+            default: return false;
+            }
         };
         return detail::allows(c.protocols, protocol_version::tls1_3) && std::ranges::all_of(c.cipher_suites, suite) &&
                std::ranges::all_of(c.groups, group) && std::ranges::all_of(c.signature_algorithms, scheme);
