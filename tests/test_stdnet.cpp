@@ -472,6 +472,209 @@ TEST("preconnection: initiate falls back across candidates and reports the last 
     CHECK(*c.error == std::errc::connection_refused);
 }
 
+#if defined(__linux__)
+namespace {
+// A listener on 127.0.0.1 whose accept queue is full: Linux drops further SYNs, so a connect to it
+// hangs (SYN retransmissions) instead of being refused. Raw sockets: backlog 0, one connection
+// that is never accepted.
+struct black_hole {
+    int listener = -1, filler = -1;
+    tcp::endpoint endpoint;
+    bool ready = false;
+    black_hole() {
+        listener = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t size = sizeof(a);
+        if (::bind(listener, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(listener, 0) != 0 ||
+            ::getsockname(listener, reinterpret_cast<sockaddr*>(&a), &size) != 0)
+            return;
+        endpoint = tcp::endpoint(net::ip::address_v4::loopback(), ntohs(a.sin_port));
+        filler = ::socket(AF_INET, SOCK_STREAM, 0);
+        ready = ::connect(filler, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+    }
+    ~black_hole() {
+        if (filler >= 0) ::close(filler);
+        if (listener >= 0) ::close(listener);
+    }
+};
+
+// initiate()'s connection phase with given candidates (as if resolved), so that the test does not
+// depend on what a name resolves to.
+using race_receiver = test::receiver<std::tuple<net::connection>>;
+struct race {
+    test::outcome<std::tuple<net::connection>> out;
+    ex::inplace_stop_source stop;
+    race_receiver rcvr{&out, stop.get_token()};
+    net::preconnection pc;
+    net::detail::initiate_impl<tcp, race_receiver> impl;
+    race(net::io_context& ctx, std::vector<tcp::endpoint> candidates, std::chrono::milliseconds delay)
+        : pc(make_pc(delay)), impl(&ctx, &rcvr, &pc) {
+        impl.candidates = std::move(candidates);
+        impl.outer_cb.emplace(stop.get_token(), decltype(impl)::forward_stop{&impl});
+        {
+            std::lock_guard lock(impl.mutex);
+            impl.resolved = true;
+        }
+        impl.settle();
+    }
+    static net::preconnection make_pc(std::chrono::milliseconds delay) {
+        auto props = net::transport_properties::reliable_stream();
+        props.connection_attempt_delay = delay;
+        return net::preconnection(net::remote_endpoint().with_address(net::ip::address_v4::loopback()).with_port(1), props,
+                                  net::security_parameters::disabled());
+    }
+};
+} // namespace
+
+TEST("preconnection: initiate races the addresses, an unanswered one does not hold it up (#44, RFC 8305)") {
+    net::io_context ctx;
+    black_hole hole;
+    REQUIRE(hole.ready);
+    tcp::acceptor good(ctx, tcp::endpoint(net::ip::address_v4::loopback(), 0));
+    const auto begin = std::chrono::steady_clock::now();
+    auto r = std::make_unique<race>(ctx, std::vector{hole.endpoint, good.local_endpoint()}, 250ms);
+    CHECK(test::drive_until(ctx, [&] { return r->out.done; }, 5s));
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    REQUIRE(r->out.value.has_value());
+    CHECK(std::get<0>(*r->out.value).remote_port() == good.local_endpoint().port());
+    CHECK(elapsed >= 200ms); // the first attempt had its 250 ms head start
+    CHECK(elapsed < 3s);     // and did not hold the second one up
+}
+
+TEST("preconnection: with connection_attempt_delay zero the addresses are tried in turn; a stop ends it (#44)") {
+    net::io_context ctx;
+    black_hole hole;
+    REQUIRE(hole.ready);
+    tcp::acceptor good(ctx, tcp::endpoint(net::ip::address_v4::loopback(), 0));
+    auto r = std::make_unique<race>(ctx, std::vector{hole.endpoint, good.local_endpoint()}, 0ms);
+    CHECK(!test::drive_until(ctx, [&] { return r->out.done; }, 800ms)); // held up by the first address
+    r->stop.request_stop();
+    CHECK(test::drive_until(ctx, [&] { return r->out.done; }));
+    CHECK(r->out.stopped);
+}
+
+TEST("preconnection: a refused address starts the next attempt at once (#44)") {
+    net::io_context ctx;
+    tcp::endpoint dead;
+    {
+        auto acc = make_listener(ctx);
+        dead = acc.local_endpoint();
+    }
+    tcp::acceptor good(ctx, tcp::endpoint(net::ip::address_v4::loopback(), 0));
+    const auto begin = std::chrono::steady_clock::now();
+    auto r = std::make_unique<race>(ctx, std::vector{dead, good.local_endpoint()}, 2000ms);
+    CHECK(test::drive_until(ctx, [&] { return r->out.done; }, 5s));
+    CHECK(r->out.value.has_value());
+    CHECK(std::chrono::steady_clock::now() - begin < 1500ms); // not after the 2 s delay
+}
+
+TEST("preconnection: races on an io_context run by four threads (#44)") {
+    net::io_context ctx;
+    tcp::endpoint dead;
+    {
+        auto acc = make_listener(ctx);
+        dead = acc.local_endpoint();
+    }
+    tcp::acceptor good(ctx, tcp::endpoint(net::ip::address_v4::loopback(), 0));
+    std::vector<std::unique_ptr<race>> races; // started from this thread, before the others run
+    for (int i = 0; i != 64; ++i)
+        races.push_back(std::make_unique<race>(ctx, std::vector{dead, good.local_endpoint(), dead, good.local_endpoint()},
+                                               i % 2 ? 10ms : 0ms));
+    std::vector<std::thread> threads; // run() returns once every race has completed
+    for (int i = 0; i != 4; ++i) threads.emplace_back([&] { ctx.run(); });
+    for (auto& t : threads) t.join();
+    CHECK(std::ranges::all_of(races, [](const auto& r) { return r->out.done && r->out.value.has_value(); }));
+}
+
+TEST("preconnection: when every attempt fails, the last error is reported (#44)") {
+    net::io_context ctx;
+    tcp::endpoint dead;
+    {
+        auto acc = make_listener(ctx);
+        dead = acc.local_endpoint();
+    }
+    auto r = std::make_unique<race>(ctx, std::vector{dead, dead}, 50ms);
+    CHECK(test::drive_until(ctx, [&] { return r->out.done; }, 5s));
+    REQUIRE(r->out.error.has_value());
+    CHECK(*r->out.error == std::errc::connection_refused);
+}
+#endif
+
+TEST("preconnection: a stop request during the race stops every attempt (#44)") {
+    net::io_context ctx;
+    tcp::endpoint dead;
+    {
+        auto acc = make_listener(ctx);
+        dead = acc.local_endpoint();
+    }
+    test::running r(net::initiate(ctx.get_scheduler(),
+                                  net::preconnection(net::remote_endpoint().with_address(dead.address()).with_port(dead.port()),
+                                                     {}, net::security_parameters::disabled())));
+    r.stop.request_stop();
+    CHECK(test::drive_until(ctx, [&] { return r.out.done; }));
+    CHECK(r.out.stopped || (r.out.error && *r.out.error == std::errc::connection_refused));
+}
+
+TEST("preconnection: initiate with a receiver that has no stop token (#44)") {
+    net::io_context ctx;
+    tcp::acceptor good(ctx, tcp::endpoint(net::ip::address_v4::loopback(), 0));
+    struct plain_receiver { // ex::env<>: an unstoppable token
+        [[maybe_unused]] typedef ex::receiver_t receiver_concept;
+        int* state;
+        void set_value(net::connection) && noexcept { *state = 1; }
+        void set_error(std::error_code) && noexcept { *state = 2; }
+        void set_stopped() && noexcept { *state = 3; }
+        ex::env<> get_env() const noexcept { return {}; }
+    };
+    int state = 0;
+    auto op = ex::connect(net::initiate(ctx.get_scheduler(),
+                                        net::preconnection(net::remote_endpoint()
+                                                               .with_address(net::ip::address_v4::loopback())
+                                                               .with_port(good.local_endpoint().port()),
+                                                           {}, net::security_parameters::disabled())),
+                          plain_receiver{&state});
+    ex::start(op);
+    CHECK(test::drive_until(ctx, [&] { return state != 0; }));
+    CHECK(state == 1);
+}
+
+TEST("preconnection: an initiate stopped before it starts completes on the io_context, not inline (#44)") {
+    net::io_context ctx;
+    tcp::acceptor good(ctx, tcp::endpoint(net::ip::address_v4::loopback(), 0));
+    using sender = decltype(net::initiate(ctx.get_scheduler(), net::preconnection(net::remote_endpoint())));
+    using values = test::values_of<sender>;
+    test::outcome<values> out;
+    ex::inplace_stop_source stop;
+    stop.request_stop();
+    auto op = ex::connect(net::initiate(ctx.get_scheduler(),
+                                        net::preconnection(net::remote_endpoint()
+                                                               .with_address(net::ip::address_v4::loopback())
+                                                               .with_port(good.local_endpoint().port()),
+                                                           {}, net::security_parameters::disabled())),
+                          test::receiver<values>{&out, stop.get_token()});
+    ex::start(op);
+    CHECK(!out.done); // not from start()
+    CHECK(test::drive_until(ctx, [&] { return out.done; }));
+    CHECK(out.stopped);
+}
+
+TEST("preconnection: the families of the resolved addresses are interleaved (#44, RFC 8305 section 4)") {
+    using impl = net::detail::initiate_impl<tcp, test::receiver<std::tuple<net::connection>>>;
+    const auto v6 = [](unsigned char last) {
+        net::ip::address_v6::bytes_type b{};
+        b[15] = last;
+        return tcp::endpoint(net::ip::address_v6(b), 1);
+    };
+    const auto v4 = [](unsigned char last) { return tcp::endpoint(net::ip::address_v4({10, 0, 0, last}), 1); };
+    const auto out = impl::interleave({v6(1), v6(2), v6(3), v4(1), v4(2)});
+    REQUIRE(out.size() == 5);
+    CHECK(out[0] == v6(1) && out[1] == v4(1) && out[2] == v6(2) && out[3] == v4(2) && out[4] == v6(3));
+    const auto first_v4 = impl::interleave({v4(1), v4(2), v6(1)});
+    CHECK(first_v4[0] == v4(1) && first_v4[1] == v6(1) && first_v4[2] == v4(2));
+}
+
 TEST("preconnection: UDP connection") {
     net::io_context ctx;
     udp::socket peer(ctx, udp::endpoint(net::ip::address_v4::loopback(), 0));
@@ -701,7 +904,7 @@ namespace {
 // the next one, like a connection whose I/O always succeeds immediately.
 struct spinner {
     struct rcv {
-        using receiver_concept = ex::receiver_t;
+        [[maybe_unused]] typedef ex::receiver_t receiver_concept;
         spinner* s;
         void set_value() && noexcept {
             if (!s->stop) s->kick();

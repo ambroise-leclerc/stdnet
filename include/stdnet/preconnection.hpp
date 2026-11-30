@@ -24,6 +24,7 @@
 #include "socket.hpp"
 #include "tls.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -44,6 +45,12 @@ struct transport_properties {
     preference preserve_msg_boundaries = preference::no_preference;
     preference congestion_control = preference::require;
     preference multistreaming = preference::prefer;
+    // Happy Eyeballs (RFC 8305 §5), stream transports: the delay after which initiate() starts a
+    // connection attempt to the next address while the previous ones are still pending (they are
+    // not cancelled; the first to connect wins). Zero tries the addresses one after another. A
+    // non-zero delay below 10 ms is raised to 10 ms (RFC 8305 §5 minimum). RFC 9622 leaves racing
+    // to the implementation: this is a stdnet extension.
+    std::chrono::milliseconds connection_attempt_delay{250};
 
     // Defaults of RFC 9622: a reliable, ordered, congestion-controlled byte stream.
     static constexpr transport_properties reliable_stream() noexcept { return {}; }
@@ -437,8 +444,16 @@ auto async_receive(connection& c, const Seq& bufs) {
 
 namespace detail {
 
-// Establishes a connection: resolves the remote endpoint if needed, then tries every
-// candidate address in order until one connects.
+// Establishes a connection: resolves the remote endpoint if needed, then races the candidate
+// addresses (Happy Eyeballs, RFC 8305 §5): the families are interleaved, an attempt starts every
+// connection_attempt_delay (or as soon as the previous one fails) without cancelling the pending
+// ones, the first attempt to connect wins and the others are stopped. When every attempt fails,
+// the error of the last one is reported. With a zero delay, and for datagram transports (whose
+// connect does not wait for the peer), the addresses are tried one after another.
+//
+// Completions of the attempts and of the timer may run on several threads of the io_context: they
+// record their outcome under the mutex and post `settle`, which decides (start an attempt, re-arm
+// the timer, finish) once nothing is running inside a completion of an attempt it may destroy.
 template <class Protocol, class Rcvr>
 struct initiate_impl {
     using socket_type = typename Protocol::socket;
@@ -447,37 +462,73 @@ struct initiate_impl {
     struct resolve_rcvr {
         using receiver_concept = ex::receiver_t;
         initiate_impl* self;
-        void set_value(ip::resolve_results<Protocol> r) && noexcept {
-            self->candidates = std::move(r);
-            self->try_next();
-        }
-        void set_error(std::error_code ec) && noexcept { self->finish_error(ec); }
-        void set_stopped() && noexcept { ex::set_stopped(std::move(*self->rcvr)); }
+        void set_value(ip::resolve_results<Protocol> r) && noexcept { self->resolve_done(&r, {}, false); }
+        void set_error(std::error_code ec) && noexcept { self->resolve_done(nullptr, ec, false); }
+        void set_stopped() && noexcept { self->resolve_done(nullptr, {}, true); }
         ex::env_of_t<Rcvr> get_env() const noexcept { return ex::get_env(*self->rcvr); }
     };
+
+    // The environment of an attempt and of the timer: their own stop token, so that the losers of
+    // the race can be stopped without stopping the whole initiate().
+    struct inner_env {
+        ex::inplace_stop_token token;
+        ex::inplace_stop_token query(ex::get_stop_token_t) const noexcept { return token; }
+    };
+
+    struct attempt;
     struct connect_rcvr {
         using receiver_concept = ex::receiver_t;
-        initiate_impl* self;
-        void set_value() && noexcept {
-#if defined(STDNET_LIB_TLS)
-            if constexpr (std::is_same_v<Protocol, ip::tcp>)
-                if (self->tls_config) return self->start_tls();
-#endif
-            try {
-                ex::set_value(std::move(*self->rcvr), connection(std::move(*self->sock)));
-            } catch (...) {
-                ex::set_error(std::move(*self->rcvr), std::make_error_code(std::errc::not_enough_memory));
-            }
-        }
-        void set_error(std::error_code ec) && noexcept {
-            // The failed attempt's state cannot be destroyed from inside its own completion:
-            // the next attempt is started from a fresh completion on the io_context.
-            self->last_error = ec;
-            self->ctx->post(&self->retry);
-        }
-        void set_stopped() && noexcept { ex::set_stopped(std::move(*self->rcvr)); }
-        ex::env_of_t<Rcvr> get_env() const noexcept { return ex::get_env(*self->rcvr); }
+        attempt* a;
+        void set_value() && noexcept { a->self->attempt_done(*a, {}); }
+        void set_error(std::error_code ec) && noexcept { a->self->attempt_done(*a, ec); }
+        void set_stopped() && noexcept { a->self->attempt_done(*a, std::make_error_code(std::errc::operation_canceled)); }
+        inner_env get_env() const noexcept { return {a->stop.get_token()}; }
     };
+    using connect_state = connect_op<socket_type, connect_rcvr>;
+
+    // One connection attempt: its socket and its operation, kept until the end of initiate().
+    struct attempt {
+        initiate_impl* self;
+        std::optional<socket_type> sock;
+        ex::inplace_stop_source stop;
+        op_slot<connect_state> op;
+        bool running = false;
+    };
+
+    struct timer_rcvr {
+        using receiver_concept = ex::receiver_t;
+        initiate_impl* self;
+        void set_value() && noexcept { self->timer_done(); }
+        void set_stopped() && noexcept { self->timer_done(); }
+        inner_env get_env() const noexcept { return {self->timer_stop.get_token()}; }
+    };
+    using timer_state = decltype(ex::connect(std::declval<timer_sender>(), std::declval<timer_rcvr>()));
+
+    // The receiver's stop request stops every attempt and the timer.
+    struct forward_stop {
+        initiate_impl* self;
+        void operator()() const noexcept { self->stop_all(); }
+    };
+    using outer_token = ex::stop_token_of_t<ex::env_of_t<Rcvr>>;
+    static constexpr bool stoppable = !ex::unstoppable_token<outer_token>;
+    struct no_callback {
+        void reset() noexcept {}
+    };
+    using outer_callback = std::conditional_t<stoppable, op_slot<ex::stop_callback_for_t<outer_token, forward_stop>>, no_callback>;
+
+    // RFC 8305 §4: the families alternate, starting with the first one the resolver returned.
+    static ip::resolve_results<Protocol> interleave(const ip::resolve_results<Protocol>& results) {
+        if (results.size() < 3) return results;
+        std::vector<endpoint_type> first, second;
+        const bool v6_first = results[0].address().is_v6();
+        for (const auto& e : results) (e.address().is_v6() == v6_first ? first : second).push_back(e);
+        ip::resolve_results<Protocol> out;
+        for (std::size_t i = 0; i != std::max(first.size(), second.size()); ++i) {
+            if (i < first.size()) out.push_back(first[i]);
+            if (i < second.size()) out.push_back(second[i]);
+        }
+        return out;
+    }
 
 #if defined(STDNET_LIB_TLS)
     // A secure connection: the TLS handshake (client) once TCP is connected.
@@ -496,9 +547,9 @@ struct initiate_impl {
     std::optional<tls_connection_stream> secure;
     op_slot<handshake_state> handshaking;
 
-    void start_tls() noexcept {
+    void start_tls(socket_type& s) noexcept {
         try {
-            secure.emplace(std::move(*sock), tls_config);
+            secure.emplace(std::move(s), tls_config);
         } catch (...) {
             finish_error(std::make_error_code(std::errc::not_enough_memory));
             return;
@@ -510,14 +561,13 @@ struct initiate_impl {
 
     using resolve_state = decltype(ex::connect(std::declval<ip::detail_resolve::resolve_sender<Protocol>>(),
                                                std::declval<resolve_rcvr>()));
-    using connect_state = connect_op<socket_type, connect_rcvr>;
 
     struct resolving_slot {
         op_slot<resolve_state> state;
     };
-    struct retry_node : op_base {
+    struct settle_node : op_base {
         initiate_impl* self;
-        static void run(op_base* b) noexcept { static_cast<retry_node*>(b)->self->try_next(); }
+        static void run(op_base* b) noexcept { static_cast<settle_node*>(b)->self->settle(); }
     };
 
     io_context* ctx;
@@ -526,10 +576,28 @@ struct initiate_impl {
     ip::resolve_results<Protocol> candidates;
     std::size_t next = 0;
     std::error_code last_error = make_error_code(error::host_not_found);
-    std::optional<socket_type> sock;
     resolving_slot resolving;
-    op_slot<connect_state> connecting;
-    retry_node retry;
+
+    // Race state, under `mutex`.
+    std::mutex mutex;
+    std::vector<std::unique_ptr<attempt>> attempts;
+    attempt* winner = nullptr;
+    std::size_t running = 0;         // attempts started and not completed
+    bool resolved = false;           // candidates known (or resolution failed: resolve_error)
+    std::error_code resolve_error;
+    bool resolve_stopped = false;
+    bool stopped = false;            // the receiver asked for a stop
+    bool finished = false;           // the completion is delivered (or the TLS handshake started)
+    bool start_next = false;         // an attempt failed, or the delay elapsed: start the next one
+    bool timer_running = false, timer_due = false;
+    bool settle_posted = false;
+    bool dirty = false;                          // an event arrived while a settle was posted or running
+    std::atomic<int> callbacks{0};               // completions of attempts or of the timer still running
+    clock_type::time_point last_start{};
+    ex::inplace_stop_source timer_stop;
+    op_slot<timer_state> timer;
+    outer_callback outer_cb;
+    settle_node settler;
 
     template <class F>
     struct emplacer {
@@ -538,60 +606,269 @@ struct initiate_impl {
     };
 
     initiate_impl(io_context* c, Rcvr* r, const preconnection* p) : ctx(c), rcvr(r), pc(p) {
-        retry.self = this;
-        retry.complete_fn_ = &retry_node::run;
+        settler.self = this;
+        settler.complete_fn_ = &settle_node::run;
+    }
+
+    // The delay between attempts; zero: one after another.
+    std::chrono::milliseconds attempt_delay() const noexcept {
+        if constexpr (!std::is_same_v<Protocol, ip::tcp>) {
+            return {};
+        } else {
+            const auto d = pc->transport().connection_attempt_delay;
+            if (d <= std::chrono::milliseconds::zero()) return {};
+            return std::max(d, std::chrono::milliseconds(10));
+        }
     }
 
     void start() noexcept {
+        if constexpr (stoppable) outer_cb.emplace(ex::get_stop_token(ex::get_env(*rcvr)), forward_stop{this});
         const auto& remote = *pc->remote();
         ip::port_type port = remote.port().value_or(0);
         if (remote.address()) {
-            candidates.push_back(endpoint_type(*remote.address(), port));
-            try_next();
+            try {
+                candidates.push_back(endpoint_type(*remote.address(), port));
+            } catch (...) {
+                resolve_error = std::make_error_code(std::errc::not_enough_memory);
+            }
+            // The first decision runs on the io_context, never inline from start() (the receiver may
+            // already be stopped).
+            std::lock_guard lock(mutex);
+            resolved = true;
+            post_settle();
             return;
         }
-        std::string service = remote.service().value_or(remote.port() ? std::to_string(port) : std::string());
+        std::string service;
         try {
+            service = remote.service().value_or(remote.port() ? std::to_string(port) : std::string());
             resolving.state.emplace(emplacer{[&] {
                 return ex::connect(ip::async_resolve<Protocol>(ctx->get_scheduler(), remote.hostname().value_or(""),
                                                                service),
                                    resolve_rcvr{this});
             }});
         } catch (...) {
-            finish_error(std::make_error_code(std::errc::not_enough_memory));
+            std::lock_guard lock(mutex);
+            resolved = true;
+            resolve_error = std::make_error_code(std::errc::not_enough_memory);
+            post_settle();
             return;
         }
         ex::start(*resolving.state);
     }
 
-    void try_next() noexcept {
-        // Each candidate gets a fresh socket; the previous attempt's state is destroyed first.
-        connecting.reset();
-        if (next >= candidates.size()) {
-            finish_error(last_error);
+    // ---- completions: record, then settle on a fresh completion of the io_context
+
+    void resolve_done(ip::resolve_results<Protocol>* results, std::error_code ec, bool was_stopped) noexcept {
+        callbacks.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard lock(mutex);
+            resolved = true;
+            resolve_error = ec;
+            resolve_stopped = was_stopped;
+            if (results) {
+                try {
+                    candidates = interleave(*results); // the results stay intact if it throws
+                } catch (...) {
+                    candidates = std::move(*results); // the resolver's order
+                }
+            }
+            post_settle();
+        }
+        callbacks.fetch_sub(1, std::memory_order_release); // the last access to *this
+    }
+
+    void attempt_done(attempt& a, std::error_code ec) noexcept {
+        callbacks.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard lock(mutex);
+            record_attempt(a, ec);
+        }
+        callbacks.fetch_sub(1, std::memory_order_release); // the last access to *this
+    }
+
+    void record_attempt(attempt& a, std::error_code ec) noexcept { // under the mutex
+        a.running = false;
+        --running;
+        if (!ec && !winner && !stopped) {
+            winner = &a; // the first to connect: the others and the timer are stopped
+            for (auto& other : attempts)
+                if (other->running) other->stop.request_stop();
+            timer_stop.request_stop();
+        } else if (ec && !winner && !stopped) {
+            last_error = ec;
+            start_next = true; // RFC 8305 §5: a failure starts the next attempt at once
+        }
+        post_settle();
+    }
+
+    void timer_done() noexcept {
+        callbacks.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard lock(mutex);
+            timer_running = false;
+            timer_due = true;
+            post_settle();
+        }
+        callbacks.fetch_sub(1, std::memory_order_release); // the last access to *this
+    }
+
+    void stop_all() noexcept {
+        std::lock_guard lock(mutex);
+        stopped = true;
+        for (auto& a : attempts)
+            if (a->running) a->stop.request_stop();
+        timer_stop.request_stop();
+        if (resolved) post_settle(); // a resolution in progress completes with set_stopped by itself
+    }
+
+    // One settle at a time: while one is posted or running, an event only marks the state dirty,
+    // and that settle runs its decisions again before it ends (several threads may run the
+    // io_context: two settles could otherwise overlap, one finishing while the other still uses
+    // the state).
+    void post_settle() noexcept { // under the mutex
+        if (finished) return;
+        if (settle_posted) {
+            dirty = true;
             return;
         }
+        settle_posted = true;
+        ctx->post(&settler);
+    }
+
+    // ---- decisions
+
+    void settle() noexcept {
+        std::unique_lock lock(mutex);
+        for (;;) {
+            dirty = false;
+            if (finished) return;
+            if (!resolved) { // resolve_done settles again
+                settle_posted = false;
+                return;
+            }
+            // A completion of an attempt or of the timer has posted this settle but has not
+            // returned yet: nothing it may still touch is destroyed or reused until it has. The
+            // settle runs again later (settle_posted stays set: no other one starts meanwhile).
+            if (callbacks.load(std::memory_order_acquire) != 0) {
+                ctx->post(&settler);
+                return;
+            }
+            // The attempts that failed or lost are done (their completions have returned): their
+            // sockets close now, not at the end of the race (descriptors, a configured local port).
+            for (auto& a : attempts)
+                if (!a->running && a.get() != winner && a->sock) {
+                    a->op.reset();
+                    a->sock.reset();
+                }
+            const bool quiet = running == 0 && !timer_running;
+            if (resolve_stopped || resolve_error || winner || stopped) {
+                if (!quiet) { // the losers and the timer complete first, then settle again
+                    settle_posted = false;
+                    return;
+                }
+                finished = true;
+                lock.unlock();
+                outer_cb.reset();
+                if (resolve_stopped || stopped) return ex::set_stopped(std::move(*rcvr)); // a winner's socket closes
+                if (resolve_error) return finish_error(resolve_error);
+                return deliver(*winner->sock);
+            }
+            const auto delay = attempt_delay();
+            if (timer_due) {
+                timer_due = false;
+                if (delay != std::chrono::milliseconds::zero() && clock_type::now() - last_start >= delay) start_next = true;
+            }
+            if (running == 0) start_next = true; // nothing in flight: the first attempt, or the next one
+            attempt* to_start = nullptr;         // at most one per pass: a prepared attempt clears start_next
+            while (start_next && next < candidates.size() && !to_start) {
+                start_next = false;
+                to_start = prepare_attempt(); // nullptr: bind failed or out of memory; start_next is set again
+            }
+            start_next = false;
+            if (running == 0 && !to_start && next >= candidates.size()) {
+                if (timer_running) { // completes, then settles again
+                    timer_stop.request_stop();
+                    settle_posted = false;
+                    return;
+                }
+                finished = true;
+                lock.unlock();
+                outer_cb.reset();
+                return finish_error(last_error);
+            }
+            // The next attempt after the delay, if addresses remain.
+            bool arm = false;
+            if (delay != std::chrono::milliseconds::zero() && next < candidates.size() && !timer_running && !stopped) {
+                timer_running = true;
+                arm = true;
+            }
+            const auto deadline = last_start + delay;
+            if (to_start || arm) {
+                // The operations start outside the mutex (a completion may run inline); no other
+                // settle can run meanwhile (settle_posted is set), so none finishes under them.
+                lock.unlock();
+                if (to_start) to_start->op->start();
+                if (arm) {
+                    timer.emplace(emplacer{[&] { return ex::connect(async_resume_at(ctx->get_scheduler(), deadline), timer_rcvr{this}); }});
+                    timer->start();
+                }
+                lock.lock();
+            }
+            if (!dirty) {
+                settle_posted = false;
+                return;
+            }
+        }
+    }
+
+    // Creates the next attempt (under the mutex); nullptr if it could not be created, in which case
+    // its error is recorded and start_next is set for the address after it.
+    attempt* prepare_attempt() noexcept {
         endpoint_type ep = candidates[next++];
         if (pc->remote()->port() && !pc->remote()->address()) ep.port(*pc->remote()->port());
-        sock.emplace(*ctx);
+        attempt* a = nullptr;
+        try {
+            a = attempts.emplace_back(std::make_unique<attempt>()).get();
+        } catch (...) {
+            last_error = std::make_error_code(std::errc::not_enough_memory);
+            start_next = true;
+            return nullptr;
+        }
+        a->self = this;
+        a->sock.emplace(*ctx);
         if (pc->local()) {
             std::error_code ec;
-            sock->open(ep.protocol(), ec);
-            if (!ec) sock->set_option(socket_base::reuse_address(true), ec);
+            a->sock->open(ep.protocol(), ec);
+            if (!ec) a->sock->set_option(socket_base::reuse_address(true), ec);
             if (!ec) {
                 const auto& l = *pc->local();
                 ip::address la = l.address().value_or(ep.protocol() == Protocol::v6() ? ip::address(ip::address_v6::any())
                                                                                      : ip::address(ip::address_v4::any()));
-                sock->bind(endpoint_type(la, l.port().value_or(0)), ec);
+                a->sock->bind(endpoint_type(la, l.port().value_or(0)), ec);
             }
             if (ec) {
                 last_error = ec;
-                ctx->post(&retry);
-                return;
+                start_next = true;
+                return nullptr;
             }
         }
-        connecting.emplace(*sock, ep, connect_rcvr{this});
-        connecting->start();
+        a->running = true;
+        ++running;
+        last_start = clock_type::now();
+        a->op.emplace(*a->sock, ep, connect_rcvr{a});
+        return a;
+    }
+
+    void deliver(socket_type& s) noexcept {
+#if defined(STDNET_LIB_TLS)
+        if constexpr (std::is_same_v<Protocol, ip::tcp>)
+            if (tls_config) return start_tls(s);
+#endif
+        try {
+            ex::set_value(std::move(*rcvr), connection(std::move(s)));
+        } catch (...) {
+            ex::set_error(std::move(*rcvr), std::make_error_code(std::errc::not_enough_memory));
+        }
     }
 
     void finish_error(std::error_code ec) noexcept { ex::set_error(std::move(*rcvr), ec); }
