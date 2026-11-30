@@ -13,6 +13,10 @@
 #if defined(STDNET_TEST_MBEDTLS)
 #include <stdnet/tls/mbedtls.hpp>
 #endif
+#if defined(_WIN32)
+#define STDNET_TEST_SCHANNEL 1 // Schannel is part of the system (#43)
+#include <stdnet/tls/schannel.hpp>
+#endif
 
 #include <cstring>
 #include <deque>
@@ -88,6 +92,22 @@ void pump(C& client, S& server) {
         }
         if (auto out = drain(server); !out.empty()) {
             feed(client, out);
+            moved = true;
+        }
+    }
+}
+
+// Moves bytes both ways, one byte at a time: every message and record arrives in fragments.
+template <class C, class S>
+void pump_bytewise(C& client, S& server) {
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (auto out = drain(client); const auto b : out) {
+            feed(server, std::span(&b, 1));
+            moved = true;
+        }
+        for (auto out = drain(server); const auto b : out) {
+            feed(client, std::span(&b, 1));
             moved = true;
         }
     }
@@ -210,6 +230,30 @@ void back_pressure() {
     CHECK(!sent.empty());
 }
 
+// The handshake and the data, every byte delivered on its own.
+template <class C, class S>
+void fragmented() {
+    C client(client_config({"http/1.1"}));
+    S server(server_config({"http/1.1"}));
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump_bytewise(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    auto room = client.write_buffer();
+    REQUIRE(room.size() >= 5);
+    std::memcpy(room.data(), "hello", 5);
+    client.commit(5);
+    pump_bytewise(client, server);
+    CHECK(receive_text(server) == "hello");
+    room = server.write_buffer();
+    REQUIRE(room.size() >= 5);
+    std::memcpy(room.data(), "world", 5);
+    server.commit(5);
+    pump_bytewise(client, server);
+    CHECK(receive_text(client) == "world");
+    CHECK(!client.failed() && !server.failed());
+}
+
 template <class C, class S>
 void truncation() {
     C client(client_config());
@@ -306,6 +350,19 @@ void web_pki() {
     CHECK(run("localhost", "/cert.pem") == tls::errc::unknown_ca);            // another root
 }
 
+// A client with a name but neither pin, verifier nor anchors: Web PKI with the system's roots.
+template <class C, class S>
+void system_store_default() {
+    auto c = client_config({}, nullptr);
+    CHECK(C::can_authenticate_server(*c));
+    C client(c);
+    S server(server_config()); // self-signed: not in the system store
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(client.failed() && client.error() == tls::errc::unknown_ca);
+}
+
 } // namespace
 
 // Registers the tests of one client engine against one server engine.
@@ -318,6 +375,7 @@ bool engine_pair(const char* label) {
     };
     add("handshake, ALPN, data both ways and close_notify", &handshake_data_close<C, S>);
     add("the end of the transport without close_notify is a truncation", &truncation<C, S>);
+    add("the handshake and the data delivered one byte at a time", &fragmented<C, S>);
     add("records committed without draining the output: back pressure, nothing lost", &back_pressure<C, S>);
     add("a pin that does not match is unknown_ca", &wrong_pin<C, S>);
     add("no common ALPN protocol", &no_common_alpn<C, S>);
@@ -331,21 +389,35 @@ STDNET_ENGINE_PAIR(tls::builtin_engine, tls::builtin_engine, "builtin -> builtin
 TEST("tls engines builtin: no trust policy without a pin or a verifier") { no_trust_policy<tls::builtin_engine>(); }
 
 #if defined(STDNET_TEST_OPENSSL)
+// A KeyUpdate(update_requested) from an OpenSSL server, delivered one byte at a time: the client
+// installs the new keys, answers with its own KeyUpdate, and the data flows both ways after it.
+template <class C>
+void key_update_from_openssl() {
+    C client(client_config());
+    tls::openssl_engine server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    REQUIRE(SSL_key_update(server.native_handle(), SSL_KEY_UPDATE_REQUESTED) == 1);
+    auto room = server.write_buffer();
+    REQUIRE(room.size() >= 6);
+    std::memcpy(room.data(), "update", 6);
+    server.commit(6); // the KeyUpdate goes before this record
+    pump_bytewise(client, server);
+    CHECK(receive_text(client) == "update");
+    CHECK(transfer(client, server, "after") == "after"); // with the client's new keys
+    CHECK(transfer(server, client, "again") == "again");
+    CHECK(!client.failed() && !server.failed());
+}
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::openssl_engine, "openssl -> openssl")
 STDNET_ENGINE_PAIR(tls::builtin_engine, tls::openssl_engine, "builtin -> openssl")
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::builtin_engine, "openssl -> builtin")
 TEST("tls engines openssl: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::openssl_engine>(); }
 TEST("tls engines openssl -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::openssl_engine, tls::builtin_engine>(); }
-TEST("tls engines openssl: the system trust store is the default") {
-    auto c = client_config({}, nullptr);
-    CHECK(tls::openssl_engine::can_authenticate_server(*c)); // a name: Web PKI with the system's roots
-    tls::openssl_engine client(c);
-    tls::builtin_engine server(server_config()); // self-signed: not in the system store
-    client.set_role(tls::role::client);
-    server.set_role(tls::role::server);
-    pump(client, server);
-    CHECK(client.failed() && client.error() == tls::errc::unknown_ca);
-}
+TEST("tls engines builtin -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::builtin_engine>(); }
+TEST("tls engines openssl -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::openssl_engine>(); }
+TEST("tls engines openssl: the system trust store is the default") { system_store_default<tls::openssl_engine, tls::builtin_engine>(); }
 #endif
 
 #if defined(STDNET_TEST_MBEDTLS)
@@ -363,6 +435,23 @@ TEST("tls engines mbedtls -> builtin: Web PKI with trust anchors and the server'
 #if defined(STDNET_TEST_OPENSSL) && defined(STDNET_TEST_MBEDTLS)
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::mbedtls_engine, "openssl -> mbedtls")
 STDNET_ENGINE_PAIR(tls::mbedtls_engine, tls::openssl_engine, "mbedtls -> openssl")
+#endif
+
+#if defined(STDNET_TEST_SCHANNEL)
+// Schannel: client role only (#43). Schannel offers AES-GCM suites only, which the built-in engine
+// does not have yet (#50): its server is OpenSSL's here.
+TEST("tls engines schannel: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::schannel_engine>(); }
+TEST("tls engines schannel: the server role is not supported") {
+    tls::schannel_engine server(server_config());
+    CHECK(!server.set_role(tls::role::server));
+    CHECK(!server.failed() && !server.handshake_complete());
+}
+#if defined(STDNET_TEST_OPENSSL)
+STDNET_ENGINE_PAIR(tls::schannel_engine, tls::openssl_engine, "schannel -> openssl")
+TEST("tls engines schannel -> openssl: Web PKI with trust anchors and the server's name") { web_pki<tls::schannel_engine, tls::openssl_engine>(); }
+TEST("tls engines schannel: the system trust store is the default") { system_store_default<tls::schannel_engine, tls::openssl_engine>(); }
+TEST("tls engines schannel -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::schannel_engine>(); }
+#endif
 #endif
 
 int main(int argc, char** argv) { return check::run_all(argc, argv); }

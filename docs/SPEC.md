@@ -115,6 +115,7 @@ namespace std::net {
     using builtin_engine = basic_builtin_engine</* STDNET_TLS_MAX_RECORD, STDNET_TLS_MAX_HANDSHAKE */>;
     class openssl_engine;            // <stdnet/tls/openssl.hpp>, OpenSSL 3
     class mbedtls_engine;            // <stdnet/tls/mbedtls.hpp>, mbedTLS 3.6
+    class schannel_engine;           // <stdnet/tls/schannel.hpp>, Windows, client role
     using default_engine = /* the engine selected by STDNET_TLS_ENGINE */;
   }
 

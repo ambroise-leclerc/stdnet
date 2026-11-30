@@ -50,7 +50,8 @@
 
 // TLS engine (#33): the engine of the TAPS layer and the default of tls::stream.
 // 0: none (security_parameters{} then reports error::not_supported and the TLS types fail to
-// compile when used), 1: the built-in TLS 1.3 engine, 2: OpenSSL, 3: mbedTLS. The built-in engine
+// compile when used), 1: the built-in TLS 1.3 engine, 2: OpenSSL, 3: mbedTLS, 4: Schannel (Windows,
+// client role; #43). The built-in engine
 // is available whenever TLS is. STDNET_TLS_BUILTIN=0 (the phase 1 macro) still means none.
 #if !defined(STDNET_TLS_ENGINE_ID)
 #if defined(STDNET_TLS_BUILTIN) && !STDNET_TLS_BUILTIN
