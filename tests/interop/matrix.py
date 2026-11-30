@@ -302,6 +302,11 @@ def main():
     parser.add_argument("--openssl", default="openssl")
     parser.add_argument("--markdown")
     args = parser.parse_args()
+    # Absolute paths: some peers run in their own directory (wolfSSL's examples, in their tree).
+    args.fixtures = str(Path(args.fixtures).resolve())
+    args.server, args.client = str(Path(args.server).resolve()), str(Path(args.client).resolve())
+    if args.go_peer:
+        args.go_peer = str(Path(args.go_peer).resolve())
     with tempfile.TemporaryDirectory() as work:
         args.work = work
         results, skipped = [], []
