@@ -122,6 +122,7 @@ namespace std::net {
     struct identity_request;         // what a server's CertificateRequest asks (#47)
     class identity_challenge;        // identity_request -> sender of credentials (RFC 9622 identity challenge)
     enum class client_authentication { none, request, require };     // a listener asking for client certificates (#48)
+    struct named_identity;           // a server identity for a name (SNI) (#49)
     using default_engine = /* the engine selected by STDNET_TLS_ENGINE */;
   }
 
@@ -329,7 +330,9 @@ tickets (psk_dhe_ke, no 0-RTT) and external PSKs; `connection::resumed()`. `iden
 (#47): a sender of `tls::credentials` asked when a server requests a client certificate; a client
 `local_identity` is presented otherwise. On a listener, `client_authentication(request | require)`
 with `pinned_client_certificate`, `trust_verification` or `trust_anchors` (#48) asks for and checks
-client certificates; `connection::peer_certificate()` is then the client's. `allowed_protocols`, `cipher_suites`,
+client certificates; `connection::peer_certificate()` is then the client's. `local_identity(name,
+credentials)` (#49) adds identities chosen by the client's SNI (exact names, `*.domain`), and
+`listener::renew(...)` replaces them while the listener runs; `connection::requested_server_name()`. `allowed_protocols`, `cipher_suites`,
 `groups` and `signature_algorithms` (#45) restrict the handshake; one the engine cannot honour is
 `error::not_supported` (from `select()`, so `initiate` and `listen` too); `connection` reports
 `negotiated_version()`, `negotiated_cipher_suite()` and `negotiated_group()`.

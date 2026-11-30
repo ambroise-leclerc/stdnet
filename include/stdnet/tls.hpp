@@ -78,6 +78,11 @@ public:
     explicit operator bool() const noexcept { return false; }
 };
 
+struct named_identity {
+    std::string server_name;
+    credentials identity;
+};
+
 template <class Stream, class Engine = void>
 class stream : detail::unavailable<Stream> {};
 

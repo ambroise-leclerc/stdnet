@@ -261,7 +261,8 @@ public:
         role_chosen_ = true;
         role_ = r;
         state_ = state::handshake;
-        if (r == tls::role::server && (!config_ || (!config_->identity && !config_->psk))) return fail(errc::no_local_identity), true;
+        if (r == tls::role::server && (!config_ || (!detail::has_identity(*config_) && !config_->psk)))
+            return fail(errc::no_local_identity), true;
         // Secure by default (#48): client certificates asked for, and no way to authenticate them.
         if (r == tls::role::server && !can_authenticate_client(*config_)) return fail(errc::no_trust_policy), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
@@ -403,6 +404,10 @@ public:
         return detail::openssl_group(SSL_get_negotiated_group(ssl_));
     }
     bool resumed() const noexcept { return handshake_complete() && SSL_session_reused(ssl_) == 1; }
+    std::string_view requested_server_name() const noexcept {
+        if (role_ == tls::role::client) return config_ ? detail::sni_host(config_->server_name) : std::string_view{}; // as sent
+        return requested_name_;
+    }
 
     SSL* native_handle() const noexcept { return ssl_; }
 
@@ -457,6 +462,7 @@ private:
         if (config_->sessions && role_ == tls::role::server && config_->client_auth == client_authentication::none) {
             SSL_CTX_set_num_tickets(ctx_, 1);
             SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx_, &openssl_engine::ticket_key);
+            SSL_CTX_set_session_ticket_cb(ctx_, &openssl_engine::bind_ticket, &openssl_engine::check_ticket, this); // #49
             // The cache's lifetime bounds the sessions (the advertised ticket lifetime and their
             // acceptance), whatever the key rotation allows.
             SSL_CTX_set_timeout(ctx_, static_cast<long>(config_->sessions->lifetime.count()));
@@ -494,6 +500,11 @@ private:
                 fail(errc::invalid_credentials);
                 return false;
             }
+            // Identities by name (#49): chosen when the ClientHello's server_name is known. The
+            // callback also keeps the name for requested_server_name() with a single identity.
+            SSL_CTX_set_tlsext_servername_callback(ctx_, &openssl_engine::server_name);
+            SSL_CTX_set_tlsext_servername_arg(ctx_, this);
+            SSL_CTX_set_client_hello_cb(ctx_, &openssl_engine::client_hello, this);
             if (config_->client_auth == client_authentication::none) {
                 SSL_set_verify(ssl_, SSL_VERIFY_NONE, nullptr);
             } else { // a client certificate (#48), authenticated as a server's would be
@@ -515,8 +526,8 @@ private:
         }
         // Client: SNI, ALPN, trust.
         const auto name = std::string_view(config_->server_name);
-        std::string sni(name.ends_with('.') ? name.substr(0, name.size() - 1) : name);
-        if (!sni.empty() && !detail::ip_literal(sni) && SSL_set_tlsext_host_name(ssl_, sni.c_str()) != 1) return false;
+        const std::string sni(detail::sni_host(name)); // what requested_server_name() reports
+        if (!sni.empty() && SSL_set_tlsext_host_name(ssl_, sni.c_str()) != 1) return false;
         if (!config_->alpn.empty()) {
             std::string wire;
             for (const auto& p : config_->alpn) {
@@ -602,6 +613,32 @@ private:
         return -1; // suspended: SSL_ERROR_WANT_X509_LOOKUP
     }
 
+    // Server: the identity for the name the client asked for (#49).
+    static int server_name(SSL* ssl, int* alert, void* arg) {
+        auto* self = static_cast<openssl_engine*>(arg);
+        const char* name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+        try {
+            self->requested_name_ = name ? name : "";
+        } catch (...) {
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+        const auto* chosen = detail::select_identity(*self->config_, self->requested_name_);
+        if (!chosen) {
+            if (self->config_->psk) return SSL_TLSEXT_ERR_OK; // a PSK may still agree
+            *alert = SSL_AD_UNRECOGNIZED_NAME;
+            self->reason_ = errc::unrecognized_name;
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+        if (chosen != &self->config_->identity) {
+            SSL_certs_clear(ssl);
+            if (!self->use_identity(*chosen->native())) {
+                *alert = SSL_AD_INTERNAL_ERROR;
+                return SSL_TLSEXT_ERR_ALERT_FATAL;
+            }
+        }
+        return SSL_TLSEXT_ERR_OK;
+    }
+
     // ---- resumption and external PSK (#46)
 
     // Client: offers a session of the cache for this server, if its certificate satisfies the pins.
@@ -657,6 +694,60 @@ private:
         } catch (...) {
         }
         return 0; // OpenSSL keeps ownership of the session
+    }
+
+    // Server: the ClientHello's server_name, kept before its extensions are processed (#49): the
+    // ticket callback runs while the pre_shared_key is parsed, when SSL_get_servername does not
+    // return it yet.
+    static int client_hello(SSL* ssl, int* alert, void* arg) {
+        auto* self = static_cast<openssl_engine*>(arg);
+        const unsigned char* data = nullptr;
+        std::size_t size = 0;
+        self->requested_name_.clear();
+        if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &data, &size) != 1) return SSL_CLIENT_HELLO_SUCCESS;
+        detail::reader extension{detail::view(reinterpret_cast<const detail::byte*>(data), size)};
+        detail::reader names{extension.vector(2)};
+        while (names.ok() && !names.empty()) {
+            const auto type = names.number(1);
+            const auto name = names.vector(2);
+            if (!names.ok() || type != 0) continue;
+            if (name.size() > 255) { // longer than any DNS name: unrecognized_name, as the built-in engine
+                *alert = SSL_AD_UNRECOGNIZED_NAME;
+                self->reason_ = errc::unrecognized_name;
+                return SSL_CLIENT_HELLO_ERROR;
+            }
+            try {
+                self->requested_name_.assign(reinterpret_cast<const char*>(name.data()), name.size());
+            } catch (...) {
+                return SSL_CLIENT_HELLO_ERROR;
+            }
+            break;
+        }
+        return SSL_CLIENT_HELLO_SUCCESS;
+    }
+
+    // Server: a ticket carries its binding (#49: the name it was issued for and the identity that
+    // served it), checked before it is resumed: another name, one this listener has no identity
+    // for, or a renewed identity gets a full handshake.
+    static int bind_ticket(SSL* ssl, void* arg) {
+        auto* self = static_cast<openssl_engine*>(arg);
+        detail::digest binding{}; // zeros when nothing authenticates the listener: never accepted
+        detail::ticket_binding(*self->config_, self->requested_name_, binding);
+        return SSL_SESSION_set1_ticket_appdata(SSL_get0_session(ssl), binding.data(), binding.size());
+    }
+    static SSL_TICKET_RETURN check_ticket(SSL*, SSL_SESSION* session, const unsigned char*, std::size_t, SSL_TICKET_STATUS status,
+                                          void* arg) {
+        if (status != SSL_TICKET_SUCCESS && status != SSL_TICKET_SUCCESS_RENEW)
+            return status == SSL_TICKET_EMPTY || status == SSL_TICKET_NO_DECRYPT ? SSL_TICKET_RETURN_IGNORE_RENEW : SSL_TICKET_RETURN_IGNORE;
+        auto* self = static_cast<openssl_engine*>(arg);
+        void* data = nullptr;
+        std::size_t size = 0;
+        detail::digest binding{};
+        if (!detail::ticket_binding(*self->config_, self->requested_name_, binding) ||
+            SSL_SESSION_get0_ticket_appdata(session, &data, &size) != 1 || size != binding.size() ||
+            std::memcmp(data, binding.data(), size) != 0)
+            return SSL_TICKET_RETURN_IGNORE_RENEW;
+        return status == SSL_TICKET_SUCCESS_RENEW ? SSL_TICKET_RETURN_USE_RENEW : SSL_TICKET_RETURN_USE;
     }
 
     // Server: the cache's ticket keys (AES-256-CBC and HMAC-SHA256 from the 64-byte secret).
@@ -954,6 +1045,7 @@ private:
     std::vector<std::vector<std::byte>> chain_der_;
     std::vector<std::span<const std::byte>> chain_;
     bool identity_decided_ = false;                     // #47
+    std::string requested_name_;                        // server: the client's server_name (#49)
     bool trusted_ = false;                              // the trust decision accepted the server
     std::vector<signature_scheme> request_schemes_;
     std::vector<std::vector<std::byte>> request_ca_der_;

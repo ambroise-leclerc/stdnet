@@ -87,6 +87,13 @@ public:
         identity_ = std::move(c);
         return *this;
     }
+    // stdnet extension (#49): an identity for the clients asking for `server_name` (SNI): an exact
+    // DNS name, or "*.domain" for one label. A listener may hold several; the one without a name
+    // (above) serves the others, and without it an unknown name fails with unrecognized_name.
+    security_parameters& local_identity(std::string server_name, tls::credentials c) {
+        named_identities_.push_back({std::move(server_name), std::move(c)});
+        return *this;
+    }
     // RFC 9622 §6.3 "Application-Layer Protocol Negotiation": identifiers in preference order.
     security_parameters& alpn(std::vector<std::string> protocols) {
         alpn_ = std::move(protocols);
@@ -180,6 +187,7 @@ public:
 
     bool is_disabled() const noexcept { return disabled_; }
     const tls::credentials& local_identity() const noexcept { return identity_; }
+    const std::vector<tls::named_identity>& named_identities() const noexcept { return named_identities_; }
     const std::vector<std::string>& alpn() const noexcept { return alpn_; }
     const std::vector<tls::certificate>& pinned_server_certificate() const noexcept { return pinned_; }
     const tls::trust_verifier& trust_verification() const noexcept { return verify_; }
@@ -225,6 +233,7 @@ public:
 private:
     bool disabled_ = false;
     tls::credentials identity_;
+    std::vector<tls::named_identity> named_identities_;
     std::vector<std::string> alpn_;
     std::vector<tls::certificate> pinned_;
     std::vector<tls::protocol_version> protocols_;
@@ -438,6 +447,14 @@ public:
         if (auto* t = std::get_if<2>(&sock_)) return t->negotiated_group();
 #endif
         return tls::named_group::none;
+    }
+    // The server name of the handshake (#49): on an accepted connection, the one the client asked
+    // for (SNI, empty if none); on an initiated one, the one sent.
+    std::string_view requested_server_name() const noexcept {
+#if defined(STDNET_LIB_TLS)
+        if (auto* t = std::get_if<2>(&sock_)) return t->requested_server_name();
+#endif
+        return {};
     }
     // The handshake resumed a session or used an external PSK (#46).
     bool resumed() const noexcept {
@@ -1181,6 +1198,7 @@ struct listener_state {
         secure = true;
         auto c = std::make_shared<tls::engine_config>();
         c->identity = sp.local_identity();
+        c->identities = sp.named_identities(); // by SNI (#49)
         c->alpn = sp.alpn();
         sp.apply_restrictions(*c);
         // Client certificates (#48): asked for, and authenticated like a server's.
@@ -1197,6 +1215,16 @@ struct listener_state {
         weak_self = me;
     }
     std::weak_ptr<listener_state> weak_self;
+
+    // Replaces the identities of a running listener (#49): the handshakes that start afterwards use
+    // them, the connections already accepted or in progress keep theirs.
+    void renew(tls::credentials identity, std::vector<tls::named_identity> identities) {
+        std::lock_guard lk(mutex);
+        auto c = std::make_shared<tls::engine_config>(*config);
+        c->identity = std::move(identity);
+        c->identities = std::move(identities);
+        config = std::move(c);
+    }
 
     // Under the mutex. A connection waits in a slot until an async_accept takes it.
     slot* find(slot::phase p) noexcept {
@@ -1390,6 +1418,18 @@ public:
     ip::port_type local_port() const { return state_->acc.local_endpoint().port(); }
     ip::address local_address() const { return state_->acc.local_endpoint().address(); }
     bool secure() const noexcept { return state_->secure; }
+#if defined(STDNET_LIB_TLS)
+    // stdnet extension (#49): new identities for a secure listener (certificate renewal, names
+    // added), without closing it: the handshakes that start afterwards present them, the
+    // connections already accepted keep theirs. Precondition: secure(). Throws if the identities
+    // cannot be copied (out of memory); no_local_identity if none is given.
+    void renew(tls::credentials identity, std::vector<tls::named_identity> identities = {}) {
+        if (!identity && std::ranges::none_of(identities, [](const tls::named_identity& n) { return static_cast<bool>(n.identity); }))
+            throw std::system_error(make_error_code(tls::errc::no_local_identity), "listener::renew");
+        state_->renew(std::move(identity), std::move(identities));
+    }
+#endif
+
     // Stops listening. Pending async_accept operations complete with errc::operation_canceled;
     // handshakes in progress are abandoned.
     void close() noexcept {
@@ -1408,7 +1448,10 @@ private:
         }
         if (!pc.security().is_disabled()) {
 #if defined(STDNET_LIB_TLS)
-            if (!pc.security().local_identity() && !pc.security().pre_shared_key()) {
+            // An identity, a named one that holds credentials (as renew() requires), or a PSK.
+            const auto& named = pc.security().named_identities();
+            if (!pc.security().local_identity() && !pc.security().pre_shared_key() &&
+                std::ranges::none_of(named, [](const tls::named_identity& n) { return static_cast<bool>(n.identity); })) {
                 ec = make_error_code(tls::errc::no_local_identity);
                 return;
             }

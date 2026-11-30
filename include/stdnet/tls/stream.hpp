@@ -119,6 +119,11 @@ public:
         std::lock_guard lk(state_->mutex);
         return state_->engine.negotiated_group();
     }
+    // The server name of the handshake (#49): asked for by the client (server), or sent (client).
+    std::string_view requested_server_name() const noexcept {
+        std::lock_guard lk(state_->mutex);
+        return state_->engine.requested_server_name();
+    }
     // The handshake resumed a session or used an external PSK (#46).
     bool resumed() const noexcept {
         std::lock_guard lk(state_->mutex);

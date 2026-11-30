@@ -80,6 +80,7 @@ inline bool mbedtls_psa_ready() noexcept {
 struct mbedtls_ticket_keys {
     std::mutex mutex;
     mbedtls_ssl_ticket_context context;
+    std::array<unsigned char, 32> binding{}; // the HMAC key that binds a ticket to its server_name (#49)
     bool ready = false;
     mbedtls_ticket_keys() { mbedtls_ssl_ticket_init(&context); }
     ~mbedtls_ticket_keys() { mbedtls_ssl_ticket_free(&context); }
@@ -94,7 +95,8 @@ inline std::shared_ptr<mbedtls_ticket_keys> mbedtls_tickets(session_store& store
     if (!slot) {
         auto keys = std::make_shared<mbedtls_ticket_keys>();
         if (mbedtls_ssl_ticket_setup(&keys->context, &mbedtls_ticket_keys::random, nullptr, MBEDTLS_CIPHER_AES_256_GCM,
-                                     static_cast<std::uint32_t>(store.lifetime.count())) != 0)
+                                     static_cast<std::uint32_t>(store.lifetime.count())) != 0 ||
+            mbedtls_ticket_keys::random(nullptr, keys->binding.data(), keys->binding.size()) != 0)
             return nullptr;
         keys->ready = true;
         slot = keys;
@@ -114,6 +116,8 @@ public:
         mbedtls_ssl_init(&ssl_);
         mbedtls_ssl_config_init(&conf_);
         mbedtls_x509_crt_init(&own_chain_);
+        mbedtls_x509_crt_init(&sni_chain_);
+        mbedtls_pk_init(&sni_key_);
         mbedtls_x509_crt_init(&anchors_);
         mbedtls_pk_init(&own_key_);
     }
@@ -123,6 +127,8 @@ public:
         mbedtls_ssl_free(&ssl_);
         mbedtls_ssl_config_free(&conf_);
         mbedtls_x509_crt_free(&own_chain_);
+        mbedtls_x509_crt_free(&sni_chain_);
+        mbedtls_pk_free(&sni_key_);
         mbedtls_x509_crt_free(&anchors_);
         mbedtls_pk_free(&own_key_);
         if (app_) detail::wipe(app_->data(), app_->size());
@@ -212,7 +218,8 @@ public:
         role_chosen_ = true;
         role_ = r;
         state_ = state::handshake;
-        if (r == tls::role::server && (!config_ || (!config_->identity && !config_->psk))) return fail(errc::no_local_identity), true;
+        if (r == tls::role::server && (!config_ || (!detail::has_identity(*config_) && !config_->psk)))
+            return fail(errc::no_local_identity), true;
         // Secure by default (#48): client certificates asked for, and no way to authenticate them.
         if (r == tls::role::server && !can_authenticate_client(*config_)) return fail(errc::no_trust_policy), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
@@ -338,6 +345,10 @@ public:
     // mbedTLS 3.6 has no public accessor for the negotiated group.
     named_group negotiated_group() const noexcept { return named_group::none; }
     bool resumed() const noexcept { return handshake_complete() && resumed_; }
+    std::string_view requested_server_name() const noexcept {
+        if (role_ == tls::role::client) return sends_name_ ? std::string_view(host_) : std::string_view{}; // as sent
+        return requested_name_;
+    }
     // A client certificate is the local identity, given before the handshake (#47): no challenge.
     bool identity_pending() const noexcept { return false; }
     identity_request pending_identity_request() const noexcept { return {}; }
@@ -448,6 +459,11 @@ private:
             if (int e = mbedtls_ssl_conf_alpn_protocols(&conf_, alpn_list_.data())) return e;
         }
         if (role_ == tls::role::server) {
+            // Identities by name (#49); the callback also keeps the name for requested_server_name().
+            mbedtls_ssl_conf_sni(&conf_, &mbedtls_engine::server_name, this);
+            // Called after every ClientHello, with or without server_name: a client that sends
+            // none gets unrecognized_name from a listener with named identities only.
+            mbedtls_ssl_conf_cert_cb(&conf_, &mbedtls_engine::no_server_name);
             if (int e = config_->identity ? use_identity(*config_->identity.native()) : 0) {
                 fail(errc::invalid_credentials);
                 return e;
@@ -491,6 +507,7 @@ private:
             }
         }
         if (int e = mbedtls_ssl_setup(&ssl_, &conf_)) return e;
+        mbedtls_ssl_set_user_data_p(&ssl_, this); // for the callbacks without their own argument
         if (role_ == tls::role::server && config_->client_auth != client_authentication::none)
             mbedtls_ssl_set_verify(&ssl_, &mbedtls_engine::verify_certificate, this);
         if (role_ == tls::role::client) {
@@ -506,9 +523,12 @@ private:
             } catch (...) {
                 return MBEDTLS_ERR_SSL_ALLOC_FAILED;
             }
-            // The name to verify (Web PKI) and, for a DNS name, SNI.
-            if (!host_.empty())
-                if (int e = mbedtls_ssl_set_hostname(&ssl_, host_.c_str())) return e;
+            // The name to verify (Web PKI) and SNI. mbedTLS sends whatever name it checks, an IP
+            // literal included (RFC 6066 §3 excludes it): set only when Web PKI checks it, as an IP
+            // SAN cannot be checked otherwise; with pins or a verifier an IP literal, like no name,
+            // is explicitly not set (mbedTLS 3.6 fails a handshake whose name was never set).
+            sends_name_ = web_pki_ || !detail::sni_host(host_).empty();
+            if (int e = mbedtls_ssl_set_hostname(&ssl_, sends_name_ ? host_.c_str() : nullptr)) return e;
         }
         if (role_ == tls::role::client) offer_cached_session();
         // A client certificate (#47): presented if the server asks.
@@ -526,6 +546,37 @@ private:
     // The certificate chain (from the TLS Certificate message built when the credentials were
     // loaded) and the P-256 key (as a SEC 1 ECPrivateKey).
     int use_identity(const detail::identity& id) noexcept {
+        if (int e = load_identity(id, own_chain_, own_key_)) return e;
+        return mbedtls_ssl_conf_own_cert(&conf_, &own_chain_, &own_key_);
+    }
+
+    // Server: no server_name (the SNI callback did not run), no identity without a name, and no
+    // PSK agreed (#49): the same unrecognized_name as an unknown name.
+    static int no_server_name(mbedtls_ssl_context* ssl) {
+        auto* self = static_cast<mbedtls_engine*>(mbedtls_ssl_get_user_data_p(ssl));
+        if (!self || !self->requested_name_.empty() || self->config_->identity || self->resumed_) return 0;
+        if (self->config_->identities.empty()) return 0;
+        mbedtls_ssl_send_alert_message(ssl, MBEDTLS_SSL_ALERT_LEVEL_FATAL, MBEDTLS_SSL_ALERT_MSG_UNRECOGNIZED_NAME);
+        return MBEDTLS_ERR_SSL_UNRECOGNIZED_NAME;
+    }
+
+    // Server: the identity for the name the client asked for (#49), loaded for this handshake.
+    static int server_name(void* self_pointer, mbedtls_ssl_context* ssl, const unsigned char* name, std::size_t size) {
+        auto* self = static_cast<mbedtls_engine*>(self_pointer);
+        if (size > 255) return -1; // longer than any DNS name: unrecognized_name, as the built-in engine
+        try {
+            self->requested_name_.assign(reinterpret_cast<const char*>(name), size);
+        } catch (...) {
+            return -1;
+        }
+        const auto* chosen = detail::select_identity(*self->config_, self->requested_name_);
+        if (!chosen) return self->config_->psk ? 0 : -1; // unrecognized_name, unless a PSK may agree
+        if (chosen == &self->config_->identity) return 0; // the configured one
+        if (self->load_identity(*chosen->native(), self->sni_chain_, self->sni_key_) != 0) return -1;
+        return mbedtls_ssl_set_hs_own_cert(ssl, &self->sni_chain_, &self->sni_key_);
+    }
+
+    int load_identity(const detail::identity& id, mbedtls_x509_crt& chain, mbedtls_pk_context& key) noexcept {
         detail::reader message{id.certificate_message};
         message.number(1);
         detail::reader body{message.vector(3)};
@@ -535,7 +586,7 @@ private:
             const auto der = list.vector(3);
             list.vector(2);
             if (!list.ok()) return MBEDTLS_ERR_X509_INVALID_FORMAT;
-            if (int e = mbedtls_x509_crt_parse_der(&own_chain_, der.data(), der.size())) return e;
+            if (int e = mbedtls_x509_crt_parse_der(&chain, der.data(), der.size())) return e;
         }
         // SEC 1 ECPrivateKey with the public key, which mbedTLS's parser requires for P-256.
         std::array<detail::byte, 121> sec1{0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20};
@@ -548,10 +599,9 @@ private:
         if (point.size() != 64) return MBEDTLS_ERR_X509_INVALID_FORMAT;
         sec1[56] = 4;
         std::ranges::copy(point, sec1.begin() + 57);
-        const int e = mbedtls_pk_parse_key(&own_key_, sec1.data(), sec1.size(), nullptr, 0, &mbedtls_engine::random, this);
+        const int e = mbedtls_pk_parse_key(&key, sec1.data(), sec1.size(), nullptr, 0, &mbedtls_engine::random, this);
         detail::wipe(sec1.data(), sec1.size());
-        if (e) return e;
-        return mbedtls_ssl_conf_own_cert(&conf_, &own_chain_, &own_key_);
+        return e;
     }
 
     void drive() noexcept {
@@ -732,16 +782,37 @@ private:
         mbedtls_ssl_session_free(&session);
     }
 
+    // A ticket is mbedTLS's, followed by HMAC-SHA256(binding key, binding || ticket) (#49): it is
+    // resumed only under the server_name it was issued for (parsed before the pre_shared_key, so
+    // known here) and while the identity this listener presents for that name is unchanged.
+    detail::digest ticket_binding(const unsigned char* ticket, std::size_t size) const noexcept {
+        detail::digest name{}; // zeros when nothing authenticates the listener: parse_ticket refuses that case first
+        detail::ticket_binding(*config_, requested_name_, name);
+        return detail::hmac(detail::view(reinterpret_cast<const detail::byte*>(tickets_->binding.data()), tickets_->binding.size()),
+                            {name, detail::view(reinterpret_cast<const detail::byte*>(ticket), size)});
+    }
     static int write_ticket(void* self_pointer, const mbedtls_ssl_session* session, unsigned char* start, const unsigned char* end,
                             std::size_t* size, std::uint32_t* lifetime) {
         auto* self = static_cast<mbedtls_engine*>(self_pointer);
+        constexpr std::size_t tag = 32;
+        if (end - start < static_cast<std::ptrdiff_t>(tag)) return MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL;
         std::lock_guard lock(self->tickets_->mutex);
-        return mbedtls_ssl_ticket_write(&self->tickets_->context, session, start, end, size, lifetime);
+        if (int r = mbedtls_ssl_ticket_write(&self->tickets_->context, session, start, end - tag, size, lifetime)) return r;
+        const auto binding = self->ticket_binding(start, *size);
+        std::memcpy(start + *size, binding.data(), tag);
+        *size += tag;
+        return 0;
     }
     static int parse_ticket(void* self_pointer, mbedtls_ssl_session* session, unsigned char* buffer, std::size_t size) {
         auto* self = static_cast<mbedtls_engine*>(self_pointer);
+        constexpr std::size_t tag = 32;
+        detail::digest unused{};
+        if (size <= tag || !detail::ticket_binding(*self->config_, self->requested_name_, unused)) return MBEDTLS_ERR_SSL_INVALID_MAC;
         std::lock_guard lock(self->tickets_->mutex);
-        const int r = mbedtls_ssl_ticket_parse(&self->tickets_->context, session, buffer, size);
+        const auto binding = self->ticket_binding(buffer, size - tag);
+        if (!detail::equal_secret(binding, detail::view(reinterpret_cast<const detail::byte*>(buffer + size - tag), tag)))
+            return MBEDTLS_ERR_SSL_INVALID_MAC;
+        const int r = mbedtls_ssl_ticket_parse(&self->tickets_->context, session, buffer, size - tag);
         if (r == 0) self->resumed_ = true;
         return r;
     }
@@ -784,9 +855,13 @@ private:
     std::vector<int> suites_;
     bool resumed_ = false, offered_ = false; // a ticket or an external PSK was used / offered (#46)
     std::vector<std::byte> cached_leaf_;     // the certificate of the session offered
+    std::string requested_name_;             // server: the client's server_name (#49)
+    mbedtls_x509_crt sni_chain_;             // the identity chosen for it
+    mbedtls_pk_context sni_key_;
     std::shared_ptr<detail::mbedtls_ticket_keys> tickets_;
     std::vector<std::uint16_t> groups_, signatures_;
     std::string host_;
+    bool sends_name_ = false; // client: host_ is sent as server_name (#49)
     std::unique_ptr<input_buffer> in_;
     std::unique_ptr<plaintext_buffer> plain_;
     std::unique_ptr<application_buffer> app_;

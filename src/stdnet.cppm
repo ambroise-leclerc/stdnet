@@ -125,6 +125,7 @@ using stdnet::tls::identity_challenge;
 using stdnet::tls::make_error_code;
 using stdnet::tls::name;
 using stdnet::tls::named_group;
+using stdnet::tls::named_identity;
 using stdnet::tls::pre_shared_key;
 using stdnet::tls::protocol_version;
 using stdnet::tls::role;
