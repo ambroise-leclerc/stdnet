@@ -670,6 +670,37 @@ void client_certificate_challenge() {
     CHECK(!client.identity_pending() && client.handshake_complete());
 }
 
+// The trust decision comes before the identity challenge, and a rejected server is never offered
+// an identity (#47).
+template <class C>
+void trust_before_identity() {
+    for (const bool accept : {true, false}) {
+        auto cc = client_config({}, nullptr);
+        cc->verify_trust = [](const tls::trust_request&) { return stdnet::ex::just(true); };
+        cc->identity_challenge = [](const tls::identity_request&) { return stdnet::ex::just(client_identity()); };
+        C client(cc);
+        tls::openssl_engine server(server_config());
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        require_client_certificate(server);
+        pump(client, server);
+        REQUIRE(client.trust_pending());
+        CHECK(!client.identity_pending());
+        client.verified(accept);
+        pump(client, server);
+        if (!accept) {
+            CHECK(!client.identity_pending() && client.failed() && client.error() == tls::errc::certificate_unknown);
+            CHECK(openssl_peer_der(server).empty());
+            continue;
+        }
+        REQUIRE(client.identity_pending());
+        client.provide_identity(client_identity());
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        CHECK(std::ranges::equal(openssl_peer_der(server), client_identity().leaf_certificate()));
+    }
+}
+
 // A KeyUpdate(update_requested) from an OpenSSL server, delivered one byte at a time: the client
 // installs the new keys, answers with its own KeyUpdate, and the data flows both ways after it.
 template <class C>
@@ -786,6 +817,8 @@ TEST("tls engines builtin -> openssl: a client certificate, the local identity (
 TEST("tls engines openssl -> openssl: a client certificate, the local identity (#47)") { client_certificate_static<tls::openssl_engine>(); }
 TEST("tls engines builtin -> openssl: the identity challenge chooses the client certificate (#47)") { client_certificate_challenge<tls::builtin_engine>(); }
 TEST("tls engines openssl -> openssl: the identity challenge chooses the client certificate (#47)") { client_certificate_challenge<tls::openssl_engine>(); }
+TEST("tls engines builtin -> openssl: the trust decision before the identity challenge (#47)") { trust_before_identity<tls::builtin_engine>(); }
+TEST("tls engines openssl -> openssl: the trust decision before the identity challenge (#47)") { trust_before_identity<tls::openssl_engine>(); }
 TEST("tls engines openssl: the system trust store is the default") { system_store_default<tls::openssl_engine, tls::builtin_engine>(); }
 #endif
 

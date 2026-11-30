@@ -359,7 +359,10 @@ public:
             out_end_ = alert.size();
             return fail(errc::certificate_unknown);
         }
-        state_ = state::established;
+        trusted_ = true;
+        // Accepted from the certificate callback (the server asked for a certificate): the
+        // handshake goes on; otherwise it is complete.
+        state_ = SSL_is_init_finished(ssl_) ? state::established : state::handshake;
         drive(); // the records the server sent after its Finished
     }
 
@@ -519,9 +522,12 @@ private:
         }
         SSL_set_verify(ssl_, SSL_VERIFY_PEER, nullptr);
         SSL_CTX_set_cert_verify_callback(ctx_, &openssl_engine::verify_certificate, nullptr);
-        // A client certificate (#47): the local identity, presented if the server asks, or the
-        // identity challenge, asked through the certificate callback (which suspends).
-        if (config_->identity_challenge) SSL_set_cert_cb(ssl_, &openssl_engine::client_certificate, this);
+        // A client certificate (#47): presented if the server asks, the identity challenge or the
+        // local identity, through the certificate callback. With a trust-verification sender, the
+        // callback first suspends for the trust decision: nothing is chosen for a server the
+        // application has not accepted.
+        if (config_->identity_challenge || (config_->identity && config_->verify_trust))
+            SSL_set_cert_cb(ssl_, &openssl_engine::client_certificate, this);
         else if (config_->identity && !use_identity(*config_->identity.native())) return fail(errc::invalid_credentials), false;
         offer_cached_session();
         SSL_set_connect_state(ssl_);
@@ -532,6 +538,16 @@ private:
     static int client_certificate(SSL* ssl, void* arg) {
         auto* self = static_cast<openssl_engine*>(arg);
         if (self->identity_decided_) return 1;
+        // The server is authenticated (its CertificateVerify and Finished are checked): the trust
+        // decision comes first.
+        if (self->config_->verify_trust && !self->trusted_) {
+            self->state_ = state::wait_trust;
+            return -1; // suspended: SSL_ERROR_WANT_X509_LOOKUP
+        }
+        if (!self->config_->identity_challenge) { // the local identity, now that the server is trusted
+            self->identity_decided_ = true;
+            return self->use_identity(*self->config_->identity.native()) ? 1 : 0;
+        }
         try {
             self->request_schemes_.clear();
             const int count = SSL_get_sigalgs(ssl, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
@@ -712,7 +728,8 @@ private:
             if (r != 1) {
                 const int code = SSL_get_error(ssl_, r);
                 if (code == SSL_ERROR_WANT_READ) return;
-                if (code == SSL_ERROR_WANT_X509_LOOKUP && state_ == state::wait_identity) return; // the challenge decides
+                if (code == SSL_ERROR_WANT_X509_LOOKUP && (state_ == state::wait_identity || state_ == state::wait_trust))
+                    return; // the trust decision or the identity challenge decides
                 return fail_from(r);
             }
             const unsigned char* protocol = nullptr;
@@ -722,7 +739,7 @@ private:
             // A resumed session or a PSK is authenticated by the key: the sender is not asked again
             // (#46); the session's certificate stays the peer's.
             if (role_ == tls::role::client && SSL_session_reused(ssl_) == 1) keep_session_chain();
-            if (role_ == tls::role::client && config_->verify_trust && SSL_session_reused(ssl_) != 1) {
+            if (role_ == tls::role::client && config_->verify_trust && SSL_session_reused(ssl_) != 1 && !trusted_) {
                 state_ = state::wait_trust; // the server proved its key and sent its Finished
                 return;
             }
@@ -903,6 +920,7 @@ private:
     std::vector<std::vector<std::byte>> chain_der_;
     std::vector<std::span<const std::byte>> chain_;
     bool identity_decided_ = false;                     // #47
+    bool trusted_ = false;                              // the trust decision accepted the server
     std::vector<signature_scheme> request_schemes_;
     std::vector<std::vector<std::byte>> request_ca_der_;
     std::vector<std::span<const std::byte>> request_cas_;
