@@ -381,6 +381,94 @@ TEST("tls: a ClientHello may carry any number of unknown extensions, but no type
     CHECK(d::parse_client_hello(with(hex("001c00024001")), false, parsed) == tls::errc::illegal_parameter); // record_size_limit again
 }
 
+// A reference for the field arithmetic (#55): schoolbook multiplication and bit-by-bit reduction,
+// as plain as possible, to check the Montgomery code of field.hpp on random and edge inputs.
+namespace field_reference {
+using limbs = std::array<std::uint32_t, 9>; // 288 bits: a value below 2p, during the reduction
+bool less(const limbs& a, const d::integer& m) {
+    if (a[8] != 0) return false;
+    for (std::size_t i = 8; i-- != 0;)
+        if (a[i] != m[i]) return a[i] < m[i];
+    return false;
+}
+void subtract(limbs& a, const d::integer& m) {
+    std::int64_t borrow = 0;
+    for (std::size_t i = 0; i != 9; ++i) {
+        const std::int64_t v = std::int64_t{a[i]} - (i < 8 ? m[i] : 0) - borrow;
+        a[i] = static_cast<std::uint32_t>(v);
+        borrow = v < 0;
+    }
+}
+// (a * b) mod m
+d::integer multiply(const d::integer& a, const d::integer& b, const d::integer& m) {
+    std::array<std::uint32_t, 16> product{};
+    for (std::size_t i = 0; i != 8; ++i) {
+        std::uint64_t carry = 0;
+        for (std::size_t j = 0; j != 8; ++j) {
+            carry += std::uint64_t{a[i]} * b[j] + product[i + j];
+            product[i + j] = static_cast<std::uint32_t>(carry);
+            carry >>= 32;
+        }
+        product[i + 8] = static_cast<std::uint32_t>(carry);
+    }
+    limbs r{};
+    for (std::size_t bit = 512; bit-- != 0;) {
+        std::uint32_t carry = (product[bit / 32] >> (bit % 32)) & 1;
+        for (auto& limb : r) {
+            const std::uint32_t next = limb >> 31;
+            limb = limb << 1 | carry;
+            carry = next;
+        }
+        if (!less(r, m)) subtract(r, m);
+    }
+    d::integer out;
+    std::copy_n(r.begin(), 8, out.begin());
+    return out;
+}
+d::integer reduce(d::integer a, const d::integer& m) { return multiply(a, d::integer{1}, m); }
+} // namespace field_reference
+
+template <class F>
+void check_field(const d::integer& modulus) {
+    namespace ref = field_reference;
+    std::uint32_t state = 0x2545f491;
+    const auto next = [&] {
+        d::integer v;
+        for (auto& limb : v) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            limb = state;
+        }
+        return ref::reduce(v, modulus);
+    };
+    auto minus_one = modulus;
+    minus_one[0] -= 1;
+    std::vector<d::integer> values{d::integer{}, d::integer{1}, d::integer{2}, minus_one};
+    for (int i = 0; i != 200; ++i) values.push_back(next());
+    for (std::size_t i = 0; i != values.size(); ++i) {
+        const auto& a = values[i];
+        const auto& b = values[(i * 7 + 3) % values.size()];
+        const auto ma = F::enter(a), mb = F::enter(b);
+        CHECK(F::leave(ma) == a);
+        CHECK(F::leave(F::multiply(ma, mb)) == ref::multiply(a, b, modulus));
+        CHECK(F::leave(F::square(ma)) == ref::multiply(a, a, modulus));
+        // a + b and a - b against the reference through (a + b) * 1 and b + (a - b) = a.
+        const auto sum = F::leave(F::add(ma, mb)), difference = F::leave(F::sub(ma, mb));
+        CHECK(ref::reduce(sum, modulus) == sum);
+        CHECK(F::leave(F::add(F::enter(difference), mb)) == a);
+        CHECK(F::leave(F::sub(F::enter(sum), mb)) == a);
+        if (d::nonzero(a)) CHECK(F::leave(F::multiply(F::invert(ma), ma)) == d::integer{1});
+    }
+}
+
+TEST("tls: field arithmetic matches a schoolbook reference for P-256 (field and order) and Curve25519 (#55)") {
+    check_field<d::p256_field>(d::integer{0xffffffff, 0xffffffff, 0xffffffff, 0, 0, 0, 1, 0xffffffff});
+    check_field<d::p256_order>(d::integer{0xfc632551, 0xf3b9cac2, 0xa7179e84, 0xbce6faad, 0xffffffff, 0xffffffff, 0, 0xffffffff});
+    using curve25519 = d::field<d::integer{0xffffffed, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x7fffffff}>;
+    check_field<curve25519>(d::integer{0xffffffed, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x7fffffff});
+}
+
 TEST("tls: ChaCha20-Poly1305 matches RFC 8439 section 2.8.2") {
     const auto key = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
     const auto nonce = hex("070000004041424344454647");

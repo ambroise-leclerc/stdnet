@@ -7,13 +7,14 @@ library. The same adaptors also drive an **OpenSSL** engine (hosted systems, Web
 **mbedTLS** engine (the TLS library of ESP-IDF and of most Cortex-M SDKs): see [Engines](#engines).
 
 > **Reviewed for timing, not externally audited.** Every operation of the built-in engine on a
-> secret (X25519, P-256 scalar multiplication, ECDSA signing, HKDF, ChaCha20-Poly1305, the MAC
-> and Finished checks, the removal of the record padding, the base64 decoding of a PEM key) is
-> checked for secret-dependent branches and memory addresses with Valgrind on x86-64, and for
-> secret-dependent branches and variable-time instructions in the Thumb code of the Cortex-M0, M3,
-> M4 and M33 under QEMU ([Constant time](#constant-time)). No third party has audited the engine,
-> and power or electromagnetic side channels are out of scope. ECDSA *verification* (client)
-> handles public data only and is not constant time.
+> secret (X25519, P-256 scalar multiplication and ECDH, ECDSA signing, HKDF, ChaCha20-Poly1305,
+> AES-128-GCM, the MAC and Finished checks, the removal of the record padding, the base64
+> decoding of a PEM key) is checked for secret-dependent branches and memory addresses with
+> Valgrind on x86-64, and for secret-dependent branches and variable-time instructions in the
+> Thumb code of the Cortex-M0, M3, M4 and M33 under QEMU ([Constant time](#constant-time)). No
+> third party has audited the engine; the audit is prepared in [TLS-AUDIT.md](TLS-AUDIT.md) (scope,
+> threat model, evidence, questions), not commissioned. Power or electromagnetic side channels are
+> out of scope. ECDSA and RSA *verification* handle public data only and are not constant time.
 
 ## Two surfaces
 
@@ -634,7 +635,8 @@ cleartext.
   mbedTLS. An asynchronous (sender-based) hardware signer.
 * Measurements of the mbedTLS engine on ESP32 and RP2040 hardware with ESP-IDF and pico-sdk, and
   of the built-in engine on Xtensa.
-* An external audit; side channels other than timing (power, electromagnetic, faults).
+* An external audit (prepared in [TLS-AUDIT.md](TLS-AUDIT.md), #55); side channels other than
+  timing (power, electromagnetic, faults).
 
 ## Conformance and interoperability (#53)
 
