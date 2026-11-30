@@ -23,6 +23,7 @@
 // STDNET_TLS_ENGINE=mbedtls it is the engine of the TAPS layer and CMake links mbedTLS.
 #pragma once
 
+#include "detail/mbedtls_key.hpp"
 #include "engine.hpp"
 
 #include <mbedtls/pk.h>
@@ -78,36 +79,8 @@ inline bool mbedtls_psa_ready() noexcept {
 
 // The ticket keys of a session cache for the mbedTLS servers sharing it (#46): one
 // mbedtls_ssl_ticket_context, used under its own mutex (mbedTLS may be built without threading).
-// An encrypted PKCS#8 key (#52, PBES2), decrypted by mbedTLS's parser and written back as SEC 1
-// or PKCS#1; registered for tls::credentials::from_pem when this header is included (unless the
-// OpenSSL engine's header registered its own first).
-inline bool mbedtls_decrypt_key(view encrypted, std::string_view passphrase, std::vector<byte>& out) {
-    mbedtls_pk_context key;
-    mbedtls_pk_init(&key);
-    const auto random = [](void*, unsigned char* data, std::size_t size) {
-        return psa_generate_random(data, size) == PSA_SUCCESS ? 0 : MBEDTLS_ERR_PK_BAD_INPUT_DATA;
-    };
-    if (psa_crypto_init() != PSA_SUCCESS ||
-        mbedtls_pk_parse_key(&key, encrypted.data(), encrypted.size(), reinterpret_cast<const unsigned char*>(passphrase.data()),
-                             passphrase.size(), random, nullptr) != 0) {
-        mbedtls_pk_free(&key);
-        return false;
-    }
-    std::vector<byte> buffer;
-    bool ok = false;
-    try {
-        buffer.resize(8192); // an RSA-8192 key in PKCS#1 fits
-        const int size = mbedtls_pk_write_key_der(&key, buffer.data(), buffer.size());
-        if (size > 0) { // written at the end of the buffer
-            out.assign(buffer.end() - size, buffer.end());
-            ok = true;
-        }
-    } catch (...) {
-    }
-    wipe(buffer.data(), buffer.size());
-    mbedtls_pk_free(&key);
-    return ok;
-}
+// When mbedTLS is not the configured engine (STDNET_TLS_ENGINE), from_pem finds this decryptor by
+// registration, during dynamic initialisation: load encrypted keys once main has started.
 inline const bool mbedtls_key_decryptor_registered = [] {
     auto& decryptor = encrypted_key_decryptor();
     if (!decryptor) decryptor = &mbedtls_decrypt_key;

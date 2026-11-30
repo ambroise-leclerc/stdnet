@@ -24,6 +24,7 @@
 // STDNET_TLS_ENGINE=openssl it is also the engine of the TAPS layer and CMake links OpenSSL.
 #pragma once
 
+#include "detail/openssl_key.hpp"
 #include "engine.hpp"
 #include "system_trust.hpp"
 
@@ -70,32 +71,8 @@ inline errc verify_error_alert(long result) noexcept {
 }
 
 // An IP literal (v4 or v6), checked against the certificate's IP addresses instead of its names.
-// An encrypted PKCS#8 key (#52, PBES2 and the older schemes OpenSSL reads), decrypted into its
-// PrivateKeyInfo; registered for tls::credentials::from_pem when this header is included.
-inline bool openssl_decrypt_key(view encrypted, std::string_view passphrase, std::vector<byte>& out) {
-    if (passphrase.size() > 1024) return false;
-    const auto* p = encrypted.data();
-    X509_SIG* sealed = d2i_X509_SIG(nullptr, &p, static_cast<long>(encrypted.size()));
-    if (!sealed) return false;
-    PKCS8_PRIV_KEY_INFO* info = PKCS8_decrypt(sealed, passphrase.data(), static_cast<int>(passphrase.size()));
-    X509_SIG_free(sealed);
-    if (!info) {
-        ERR_clear_error();
-        return false;
-    }
-    unsigned char* der = nullptr;
-    const int size = i2d_PKCS8_PRIV_KEY_INFO(info, &der);
-    PKCS8_PRIV_KEY_INFO_free(info);
-    if (size <= 0) return false;
-    bool ok = true;
-    try {
-        out.assign(der, der + size);
-    } catch (...) {
-        ok = false;
-    }
-    OPENSSL_clear_free(der, static_cast<std::size_t>(size));
-    return ok;
-}
+// When OpenSSL is not the configured engine (STDNET_TLS_ENGINE), from_pem finds this decryptor by
+// registration, during dynamic initialisation: load encrypted keys once main has started.
 inline const bool openssl_key_decryptor_registered = [] {
     auto& decryptor = encrypted_key_decryptor();
     if (!decryptor) decryptor = &openssl_decrypt_key;

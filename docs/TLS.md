@@ -203,10 +203,12 @@ engine loads it (`SSL_check_private_key`).
 
 **Encrypted keys.** `credentials::from_pem(chain, key, passphrase)` takes an `ENCRYPTED PRIVATE KEY`
 (PKCS#8 with PBES2, as `openssl pkcs8 -topk8 -v2 aes-256-cbc` writes it). The key is decrypted
-once, when the credentials are loaded, by the library of the OpenSSL or mbedTLS engine: including
-`<stdnet/tls/openssl.hpp>` or `<stdnet/tls/mbedtls.hpp>` registers it. The built-in engine has no
-decryption of its own: without one of those headers, or with a wrong passphrase, the result is
-`invalid_credentials`. The decrypted key lives in the credentials (wiped when they are destroyed).
+once, when the credentials are loaded, by the library of the OpenSSL or mbedTLS engine: the
+configured engine's (`STDNET_TLS_ENGINE`) directly, whatever the initialisation order; otherwise
+the one whose header (`<stdnet/tls/openssl.hpp>`, `<stdnet/tls/mbedtls.hpp>`) the program
+includes, which registers it during dynamic initialisation (load such keys once `main` has
+started). The built-in engine has no decryption of its own: without either library, or with a
+wrong passphrase, the result is `invalid_credentials`. The decrypted key lives in the credentials (wiped when they are destroyed).
 
 **Keys in hardware.** `credentials::from_signer(chain_pem, signer)` takes, in place of the private
 key, a `p256_signer`: a callable that signs a SHA-256 digest with the ECDSA P-256 key of a secure

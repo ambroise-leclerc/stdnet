@@ -1028,7 +1028,7 @@ TEST("tls credentials: mbedTLS decrypts PBES2 keys (#52)") { check_decryptor(&d:
 #endif
 
 TEST("tls credentials: an encrypted PKCS#8 key needs its passphrase and a library to decrypt it (#52)") {
-    const bool decryptor = d::encrypted_key_decryptor() != nullptr; // the OpenSSL or mbedTLS engine's header
+    const bool decryptor = d::configured_key_decryptor() != nullptr; // the configured engine's library, or a registered one
     for (const auto& [certificate, key, type] : {std::tuple{"/cert.pem", "/key-encrypted.pem", tls::key_type::ecdsa_p256},
                                                  std::tuple{"/rsa-cert.pem", "/rsa-key-encrypted.pem", tls::key_type::rsa}}) {
         const auto good = identity_of(certificate, key, "stdnet-test");
