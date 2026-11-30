@@ -141,6 +141,8 @@ public:
 
     // No server role: a configuration asking for client certificates is refused (#48).
     static bool can_authenticate_client(const engine_config& c) noexcept { return c.client_auth == client_authentication::none; }
+    // No identity (#47, #52): a client certificate is not supported.
+    static bool supports_credentials(const credentials& c) noexcept { return !c; }
 
     static bool can_authenticate_server(const engine_config& c) noexcept {
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || !detail::web_pki_name(c.server_name).empty();

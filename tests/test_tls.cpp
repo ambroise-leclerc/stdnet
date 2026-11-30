@@ -520,7 +520,9 @@ TEST("tls: credentials load PKCS#8 and SEC 1 keys and refuse mismatches") {
     std::vector<d::byte> leaf;
     REQUIRE(d::pem_block(c, "CERTIFICATE", leaf, found) && found);
     leaf_only.push_back(leaf);
-    CHECK(!d::make_identity(leaf_only, der, false, ec) && ec == tls::errc::invalid_credentials);
+    d::parsed_key parsed;
+    REQUIRE(d::parse_private_key(der, parsed)); // a valid SEC 1 key, of another point
+    CHECK(!d::make_identity(leaf_only, parsed, ec) && ec == tls::errc::invalid_credentials);
     bool threw = false;
     try {
         tls::credentials::from_pem("", "");
@@ -1654,6 +1656,21 @@ TEST("taps: a listener that requires client certificates (#48)") {
     }
     owned.reset();
     ctx.run_for(std::chrono::milliseconds(200));
+}
+
+TEST("taps: a listener refuses at once an identity its engine cannot present (#52)") {
+    stdnet::io_context ctx;
+    const auto loopback = stdnet::local_endpoint().with_address(stdnet::ip::address_v4::loopback());
+    const auto rsa = tls::credentials::from_pem(read_file(fixtures + "/rsa-cert.pem"), read_file(fixtures + "/rsa-key.pem"));
+    REQUIRE(rsa.key() == tls::key_type::rsa);
+    std::error_code ec;
+    try {
+        stdnet::listener l(ctx, stdnet::preconnection(loopback, {}, stdnet::security_parameters{}.local_identity(rsa)));
+    } catch (const std::system_error& e) {
+        ec = e.code();
+    }
+    if (tls::default_engine::supports_credentials(rsa)) CHECK(!ec); // OpenSSL, mbedTLS
+    else CHECK(ec == tls::errc::invalid_credentials);              // the built-in engine
 }
 
 TEST("taps: identities by server name, and a listener renewed while it runs (#49)") {
