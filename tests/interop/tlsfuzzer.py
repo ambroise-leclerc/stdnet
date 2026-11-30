@@ -33,7 +33,7 @@ SCRIPTS = {
     "zero-length-data": {},
     "count-tickets": {"args": ["-t", "1"]},  # one ticket per handshake
     "connection-abort": {"expect": [(r"After NewSessionTicket", NO_MODES)]},
-    "keyupdate": {"args": ["--coalescing"]},  # one KeyUpdate answers several requests (RFC 8446 §4.6.3 allows it)
+    "keyupdate": {},  # one KeyUpdate answers each request, at once (#53)
     "no-unknown-groups": {"args": ["--groups", "x25519,secp256r1"]},  # the server's order of preference
     "session-resumption": {"expect": [(r"TLS 1\.2", TLS12), (r"PSK_ONLY", NO_MODES)]},
     "psk_dhe_ke": {"args": ["--psk", PSK_HEX, "--psk-iden", PSK_IDENTITY],

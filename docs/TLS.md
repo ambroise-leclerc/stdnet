@@ -114,7 +114,7 @@ of the TAPS layer.
 * `connection::close()` sends close_notify without blocking (best effort); `abort()` does not.
 * The role is fixed by the first `async_handshake` of a stream (`engine::set_role`); another role
   afterwards is `error::not_supported`.
-* A peer's `KeyUpdate(update_requested)` is answered before the next application record.
+* Each `KeyUpdate(update_requested)` of the peer is answered at once, by its own KeyUpdate, without waiting for the next application record (#53).
 
 ## The listener
 
@@ -338,20 +338,26 @@ which could, is deprecated and has no TLS 1.3. On Apple platforms the OpenSSL en
 mean a transport of its own behind the TAPS layer (a `connection` whose stack is Network.framework
 end to end), not an engine; that is outside #43.
 
-### mbedTLS engine (spike for RP2040 and ESP32)
+### mbedTLS engine (ESP32, RP2040 and hosted)
 
-`tls::mbedtls_engine` (mbedTLS 3.6 or later with `MBEDTLS_SSL_PROTO_TLS1_3`;
-`STDNET_TLS_ENGINE=mbedtls` links mbedtls, mbedx509 and mbedcrypto): mbedTLS's I/O callbacks only
-move bytes between its staging buffers and the SSL context. TLS 1.3 only, the suites and groups of
-the mbedTLS configuration, Web PKI against `trust_anchors`. `engine_config::random` feeds mbedTLS's
-generator, so an embedded target plugs its TRNG there (`esp_fill_random`, the RP2040's ROSC);
-`psa_crypto_init()` is called once. To pause before its last flight for the trust-verification
-sender, the engine reads mbedTLS's handshake state (a private member, `MBEDTLS_PRIVATE(state)`).
+`tls::mbedtls_engine` (`STDNET_TLS_ENGINE=mbedtls` links mbedtls, mbedx509 and mbedcrypto):
+mbedTLS's I/O callbacks only move bytes between its staging buffers and the SSL context. TLS 1.3
+only, the suites and groups of the mbedTLS configuration, Web PKI against `trust_anchors`.
+`engine_config::random` feeds mbedTLS's generator, so an embedded target plugs its TRNG there
+(`esp_fill_random`, the RP2040's ROSC); `psa_crypto_init()` is called once.
 
-It is tested on Linux with the distribution's mbedTLS (every engine against every engine, and the
-TAPS layer against OpenSSL). On ESP32 it is the path to ESP-TLS and its hardware AES, SHA and
-ECC; its footprint there, and on an RP2040, still has to be measured with the target SDKs (ESP-IDF,
-pico-sdk): the measurements below are those of the built-in engine.
+**Supported versions (#54): mbedTLS 3.6.3 to 3.6.8**, the 3.6 LTS line, tested in CI at both ends
+(`tls-engine-mbedtls-3.6.3`, `-3.6.8`). The header refuses others with `#error` and CMake does not
+find them. 3.6.0 lacks the NewSessionTicket signal that resumption uses (#46); the servers of 3.6.1
+and 3.6.2 fail on a client's ECDSA certificate (`internal_error`); 3.6.3 is also the security
+release of the hostname check (CVE-2025-27809). The engine reads two members that mbedTLS 3.6 keeps
+private (`MBEDTLS_PRIVATE`): the handshake state, to pause the client between the server's Finished
+and its own flight for the trust-verification sender, and the last record, for the description of
+a received alert; there is no public accessor for either, hence the pinned line. mbedTLS 4 (ESP-IDF
+6) is not supported yet.
+
+The SDKs' mbedTLS is in that range: ESP-IDF 5.4 and 5.5 ship 3.6.7, pico-sdk 2.3.1 ships 3.6.6.
+ESP-IDF's TLS 1.3 is off by default, and so are C++ exceptions, which the mbedTLS engine uses to report allocation failures: `tests/embedded/esp-idf/sdkconfig.defaults` turns both on (`CONFIG_MBEDTLS_SSL_PROTO_TLS1_3`, `CONFIG_COMPILER_CXX_EXCEPTIONS`).
 
 ## Identities by name and renewal
 
