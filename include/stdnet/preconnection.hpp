@@ -257,22 +257,29 @@ class endpoint_specifier {
 public:
     endpoint_specifier() = default;
 
-    endpoint_specifier& with_hostname(std::string h) {
+    // On an lvalue the builders return it; on a temporary (local_endpoint().with_port(p)) they
+    // return the specifier by value, moved, so that the chain hands a prvalue to preconnection
+    // rather than a reference to a temporary that would be copied (its strings included).
+    endpoint_specifier& with_hostname(std::string h) & {
         hostname_ = std::move(h);
         return *this;
     }
-    endpoint_specifier& with_address(const ip::address& a) {
+    endpoint_specifier with_hostname(std::string h) && { return std::move(with_hostname(std::move(h))); }
+    endpoint_specifier& with_address(const ip::address& a) & {
         address_ = a;
         return *this;
     }
-    endpoint_specifier& with_port(ip::port_type p) {
+    endpoint_specifier with_address(const ip::address& a) && { return std::move(with_address(a)); }
+    endpoint_specifier& with_port(ip::port_type p) & {
         port_ = p;
         return *this;
     }
-    endpoint_specifier& with_service(std::string s) {
+    endpoint_specifier with_port(ip::port_type p) && { return std::move(with_port(p)); }
+    endpoint_specifier& with_service(std::string s) & {
         service_ = std::move(s);
         return *this;
     }
+    endpoint_specifier with_service(std::string s) && { return std::move(with_service(std::move(s))); }
 
     const std::optional<std::string>& hostname() const noexcept { return hostname_; }
     const std::optional<ip::address>& address() const noexcept { return address_; }
