@@ -133,6 +133,17 @@ TEST("tls: a ticket's binding follows the name and what authenticates the listen
     REQUIRE(d::ticket_binding(psk_only, "device.example", e));
     CHECK(a != e);
     CHECK(!d::ticket_binding(tls::engine_config{}, "device.example", a)); // nothing authenticates it
+    // A certificate and a PSK: rotating either one changes the binding.
+    tls::engine_config both;
+    both.identity = test_identity();
+    both.psk = {"device-17", std::vector<std::byte>(32, std::byte{0x17})};
+    REQUIRE(d::ticket_binding(both, "localhost", a));
+    both.psk.key[0] = std::byte{0x18};
+    REQUIRE(d::ticket_binding(both, "localhost", b));
+    CHECK(a != b);
+    both.identity = tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
+    REQUIRE(d::ticket_binding(both, "localhost", c));
+    CHECK(b != c);
 }
 
 TEST("tls: ChaCha20-Poly1305 matches RFC 8439 section 2.8.2") {
