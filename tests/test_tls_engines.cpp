@@ -573,6 +573,31 @@ bool engine_pair(const char* label) {
 
 STDNET_ENGINE_PAIR(tls::builtin_engine, tls::builtin_engine, "builtin -> builtin")
 TEST("tls engines builtin -> builtin: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::builtin_engine, tls::builtin_engine>(); }
+// A built-in server that asks for client certificates neither issues nor accepts tickets: the
+// client authenticates on every connection, and its certificate is always the peer's.
+template <class C>
+void no_resumption_with_client_certificates() {
+    tls::session_cache client_cache, server_cache;
+    auto sc = server_config();
+    sc->sessions = server_cache.native();
+    sc->client_auth = tls::client_authentication::require;
+    sc->pinned_certificates = {pem_certificate("/other-cert.pem")};
+    auto cc = client_config();
+    cc->sessions = client_cache.native();
+    cc->identity = client_identity();
+    for (int round = 0; round != 2; ++round) {
+        C client(cc);
+        tls::builtin_engine server(sc);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        CHECK(transfer(server, client, "t") == "t");
+        CHECK(!client.resumed() && !server.resumed());
+        CHECK(server.peer_certificates().size() == 1);
+    }
+}
+TEST("tls engines builtin -> builtin: no ticket when client certificates are asked for (#48)") { no_resumption_with_client_certificates<tls::builtin_engine>(); }
 TEST("tls engines builtin: asking for client certificates needs a pin or a sender (#48)") {
     auto sc = server_config();
     sc->client_auth = tls::client_authentication::require;
@@ -797,6 +822,7 @@ TEST("tls engines openssl -> builtin: Web PKI with trust anchors and the server'
 TEST("tls engines openssl -> openssl: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::openssl_engine, tls::openssl_engine>(); }
 TEST("tls engines builtin -> openssl: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::builtin_engine, tls::openssl_engine>(); }
 TEST("tls engines openssl -> builtin: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::openssl_engine, tls::builtin_engine>(); }
+TEST("tls engines openssl -> builtin: no ticket when client certificates are asked for (#48)") { no_resumption_with_client_certificates<tls::openssl_engine>(); }
 TEST("tls engines openssl -> openssl: a client certificate validated against trust anchors (#48)") {
     // The client's self-signed certificate as an anchor (the test CA's key was discarded, and its
     // leaf is a server certificate, refused for client authentication), or another anchor.

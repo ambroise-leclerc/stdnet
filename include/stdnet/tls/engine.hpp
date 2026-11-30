@@ -656,7 +656,10 @@ private:
                 if (config_->psk && std::ranges::equal(offer.identity, detail::bytes(config_->psk.identity))) {
                     external = true;
                     psk_index = static_cast<int>(i);
-                } else if (config_->sessions && open_ticket(offer.identity, psk)) {
+                } else if (config_->sessions && config_->client_auth == client_authentication::none && open_ticket(offer.identity, psk)) {
+                    // A server asking for client certificates neither issues nor accepts tickets
+                    // (#48): every connection authenticates its client, and `peer_certificates()`
+                    // always holds it.
                     psk_index = static_cast<int>(i);
                 }
                 if (psk_index < 0) continue;
@@ -673,7 +676,9 @@ private:
         }
         if (psk_index < 0 && !id) return fail(errc::handshake_failure); // a PSK-only server, no PSK agreed
         resumed_ = psk_index >= 0;
-        tickets_allowed_ = hello.psk_dhe; // tickets only for the modes the client listed (RFC 8446 §4.2.9)
+        // Tickets only for the modes the client listed (RFC 8446 §4.2.9), and not when client
+        // certificates are asked for (#48).
+        tickets_allowed_ = hello.psk_dhe && config_->client_auth == client_authentication::none;
         if (!resumed_) early_ = early_secret(detail::zeros);
         transcript_.update(message);
         detail::digest random{}, public_key{};
