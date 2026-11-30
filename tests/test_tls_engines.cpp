@@ -796,6 +796,23 @@ void p256_key_exchange() {
     }
 }
 
+// The configured group order is a preference (#51): secp256r1 first, then x25519, on both sides.
+template <class C, class S>
+void group_order() {
+    auto cc = client_config();
+    auto sc = server_config();
+    cc->groups = sc->groups = {tls::named_group::secp256r1, tls::named_group::x25519};
+    if (!C::supports(*cc) || !S::supports(*sc)) return;
+    C client(cc);
+    S server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    if (client.negotiated_group() != tls::named_group::none) CHECK(client.negotiated_group() == tls::named_group::secp256r1);
+    if (server.negotiated_group() != tls::named_group::none) CHECK(server.negotiated_group() == tls::named_group::secp256r1);
+}
+
 // A client that allows only RSA-PSS (#51) refuses a server with an ECDSA certificate: a scheme its
 // configuration excludes is not accepted, even if the server uses it.
 template <class C, class S>
@@ -851,6 +868,7 @@ bool engine_pair(const char* label) {
     add("a ticket does not outlive a renewed certificate (#49)", &ticket_after_renewal<C, S>);
     add("secp256r1 key exchange, directly or after a HelloRetryRequest (#51)", &p256_key_exchange<C, S>);
     add("a signature scheme the client excludes is refused (#51)", &excluded_scheme_refused<C, S>);
+    add("the configured group order is a preference (#51)", &group_order<C, S>);
     add("a server asking for client certificates without a trust policy is refused (#48)", &client_auth_without_policy<C, S>);
     add("a ticket from a listener without client authentication does not skip it (#48)", &no_ticket_across_client_auth<C, S>);
     return true;
@@ -859,6 +877,20 @@ bool engine_pair(const char* label) {
 #define STDNET_ENGINE_PAIR(C, S, label) [[maybe_unused]] static const bool CHECK_CAT(pair_, __LINE__) = engine_pair<C, S>(label);
 
 STDNET_ENGINE_PAIR(tls::builtin_engine, tls::builtin_engine, "builtin -> builtin")
+
+TEST("tls engines builtin: an identity with ECDSA excluded from the signature schemes is refused (#51)") {
+    auto sc = server_config();
+    sc->signature_algorithms = {tls::signature_scheme::rsa_pss_rsae_sha256};
+    CHECK(!tls::builtin_engine::supports(*sc)); // it would have to sign with ECDSA anyway
+    tls::builtin_engine server(sc);
+    server.set_role(tls::role::server);
+    CHECK(server.failed() && server.error() == tls::errc::unsupported_parameters);
+    auto cc = client_config();
+    cc->signature_algorithms = {tls::signature_scheme::rsa_pss_rsae_sha256};
+    CHECK(tls::builtin_engine::supports(*cc)); // a client without a certificate verifies only
+    cc->identity = client_identity();
+    CHECK(!tls::builtin_engine::supports(*cc));
+}
 TEST("tls engines builtin -> builtin: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::builtin_engine, tls::builtin_engine>(); }
 // A built-in server that asks for client certificates neither issues nor accepts tickets: the
 // client authenticates on every connection, and its certificate is always the peer's.

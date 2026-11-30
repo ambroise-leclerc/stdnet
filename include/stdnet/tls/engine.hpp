@@ -318,7 +318,9 @@ public:
                (c.cipher_suites.empty() || std::ranges::any_of(c.cipher_suites, [](cipher_suite s) { return supported_suite(s); })) &&
                (c.groups.empty() || std::ranges::any_of(c.groups, [](named_group g) { return supported_group(static_cast<unsigned>(g)); })) &&
                (c.signature_algorithms.empty() ||
-                std::ranges::any_of(c.signature_algorithms, [](signature_scheme s) { return supported_scheme(static_cast<unsigned>(s)); }));
+                std::ranges::any_of(c.signature_algorithms, [](signature_scheme s) { return supported_scheme(static_cast<unsigned>(s)); })) &&
+               // It signs with ECDSA P-256 only: an identity to present needs that scheme allowed.
+               (!detail::has_identity(c) || detail::allows(c.signature_algorithms, signature_scheme::ecdsa_secp256r1_sha256));
     }
 
     // x25519 and secp256r1 (#51).
@@ -1752,19 +1754,32 @@ private:
         std::size_t size() const noexcept { return count; }
         unsigned front() const noexcept { return items[0]; }
     };
-    // The groups in this engine's order (#51): x25519, then secp256r1, those the configuration allows.
-    code_list group_preference() const noexcept {
+    // The configured codes this engine supports, in the configured order, else its defaults (#51).
+    template <class Code, class Supported>
+    static code_list preference(const std::vector<Code>& configured, std::initializer_list<unsigned> defaults, Supported supported) noexcept {
         code_list list;
-        for (const unsigned g : {detail::group, detail::group_p256})
-            if (!config_ || detail::allows(config_->groups, static_cast<named_group>(g))) list.items[list.count++] = g;
+        const auto add = [&](unsigned c) {
+            if (list.count != list.items.size() && std::ranges::find(list, c) == list.end()) list.items[list.count++] = c;
+        };
+        if (configured.empty()) {
+            for (const auto c : defaults) add(c);
+        } else {
+            for (const auto c : configured)
+                if (supported(static_cast<unsigned>(c))) add(static_cast<unsigned>(c));
+        }
         return list;
     }
-    // The signature schemes this engine verifies (#51), those the configuration allows.
+    // The groups in this engine's order (#51): the configured ones, else x25519 then secp256r1.
+    code_list group_preference() const noexcept {
+        static const std::vector<named_group> none;
+        return preference(config_ ? config_->groups : none, {detail::group, detail::group_p256}, supported_group);
+    }
+    // The signature schemes this engine verifies (#51): the configured ones, else ECDSA P-256,
+    // RSA-PSS, PKCS#1 v1.5.
     code_list verify_schemes() const noexcept {
-        code_list list;
-        for (const unsigned s : {detail::signature_scheme, detail::rsa_pss_scheme, detail::rsa_pkcs1_scheme})
-            if (!config_ || detail::allows(config_->signature_algorithms, static_cast<signature_scheme>(s))) list.items[list.count++] = s;
-        return list;
+        static const std::vector<signature_scheme> none;
+        return preference(config_ ? config_->signature_algorithms : none,
+                          {detail::signature_scheme, detail::rsa_pss_scheme, detail::rsa_pkcs1_scheme}, supported_scheme);
     }
     static view share_for(const detail::client_hello& hello, unsigned g) noexcept {
         return g == detail::group ? hello.share : g == detail::group_p256 ? hello.share_p256 : view{};
