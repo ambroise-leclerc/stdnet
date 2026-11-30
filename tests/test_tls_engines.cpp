@@ -774,6 +774,61 @@ void server_name_ip_literal() {
     CHECK(server.requested_server_name().empty());
 }
 
+// secp256r1 key exchange (#51): both sides limited to it, then a server limited to it and a
+// client with its default order (X25519 first): a HelloRetryRequest moves the client to P-256.
+template <class C, class S>
+void p256_key_exchange() {
+    for (const bool both : {true, false}) {
+        auto cc = client_config();
+        auto sc = server_config();
+        sc->groups = {tls::named_group::secp256r1};
+        if (both) cc->groups = {tls::named_group::secp256r1};
+        if (!C::supports(*cc) || !S::supports(*sc)) return; // an engine that refuses restrictions (Schannel)
+        C client(cc);
+        S server(sc);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        if (client.negotiated_group() != tls::named_group::none) CHECK(client.negotiated_group() == tls::named_group::secp256r1);
+        if (server.negotiated_group() != tls::named_group::none) CHECK(server.negotiated_group() == tls::named_group::secp256r1);
+        CHECK(transfer(client, server, "p-256") == "p-256");
+    }
+}
+
+// The configured group order is a preference (#51): secp256r1 first, then x25519, on both sides.
+template <class C, class S>
+void group_order() {
+    auto cc = client_config();
+    auto sc = server_config();
+    cc->groups = sc->groups = {tls::named_group::secp256r1, tls::named_group::x25519};
+    if (!C::supports(*cc) || !S::supports(*sc)) return;
+    C client(cc);
+    S server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    if (client.negotiated_group() != tls::named_group::none) CHECK(client.negotiated_group() == tls::named_group::secp256r1);
+    if (server.negotiated_group() != tls::named_group::none) CHECK(server.negotiated_group() == tls::named_group::secp256r1);
+}
+
+// A client that allows only RSA-PSS (#51) refuses a server with an ECDSA certificate: a scheme its
+// configuration excludes is not accepted, even if the server uses it.
+template <class C, class S>
+void excluded_scheme_refused() {
+    auto cc = client_config();
+    cc->signature_algorithms = {tls::signature_scheme::rsa_pss_rsae_sha256};
+    if (!C::supports(*cc)) return;
+    C client(cc);
+    S server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(!client.handshake_complete());
+    CHECK(client.failed() || server.failed());
+}
+
 // A server engine used directly (#48): client certificates asked for without pins, verifier or
 // anchors is refused when the role is set, as listen() refuses it.
 template <class C, class S>
@@ -811,6 +866,9 @@ bool engine_pair(const char* label) {
     add("a single identity still reports the client's server_name (#49)", &server_name_with_default_identity<C, S>);
     add("an IP literal is not a server_name (#49)", &server_name_ip_literal<C, S>);
     add("a ticket does not outlive a renewed certificate (#49)", &ticket_after_renewal<C, S>);
+    add("secp256r1 key exchange, directly or after a HelloRetryRequest (#51)", &p256_key_exchange<C, S>);
+    add("a signature scheme the client excludes is refused (#51)", &excluded_scheme_refused<C, S>);
+    add("the configured group order is a preference (#51)", &group_order<C, S>);
     add("a server asking for client certificates without a trust policy is refused (#48)", &client_auth_without_policy<C, S>);
     add("a ticket from a listener without client authentication does not skip it (#48)", &no_ticket_across_client_auth<C, S>);
     return true;
@@ -819,6 +877,26 @@ bool engine_pair(const char* label) {
 #define STDNET_ENGINE_PAIR(C, S, label) [[maybe_unused]] static const bool CHECK_CAT(pair_, __LINE__) = engine_pair<C, S>(label);
 
 STDNET_ENGINE_PAIR(tls::builtin_engine, tls::builtin_engine, "builtin -> builtin")
+
+TEST("tls engines builtin: an identity with ECDSA excluded from the signature schemes is refused (#51)") {
+    auto sc = server_config();
+    sc->signature_algorithms = {tls::signature_scheme::rsa_pss_rsae_sha256};
+    CHECK(!tls::builtin_engine::supports(*sc)); // it would have to sign with ECDSA anyway
+    tls::builtin_engine server(sc);
+    server.set_role(tls::role::server);
+    CHECK(server.failed() && server.error() == tls::errc::unsupported_parameters);
+    auto cc = client_config();
+    cc->signature_algorithms = {tls::signature_scheme::rsa_pss_rsae_sha256};
+    CHECK(tls::builtin_engine::supports(*cc)); // a client without a certificate verifies only
+    cc->identity = client_identity();
+    CHECK(!tls::builtin_engine::supports(*cc));
+    // rsa_pkcs1_sha256 alone signs no TLS 1.3 CertificateVerify: no peer could be authenticated.
+    auto pkcs1 = client_config();
+    pkcs1->signature_algorithms = {tls::signature_scheme::rsa_pkcs1_sha256};
+    CHECK(!tls::builtin_engine::supports(*pkcs1));
+    pkcs1->signature_algorithms.push_back(tls::signature_scheme::rsa_pss_rsae_sha256);
+    CHECK(tls::builtin_engine::supports(*pkcs1));
+}
 TEST("tls engines builtin -> builtin: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::builtin_engine, tls::builtin_engine>(); }
 // A built-in server that asks for client certificates neither issues nor accepts tickets: the
 // client authenticates on every connection, and its certificate is always the peer's.
@@ -1230,10 +1308,12 @@ STDNET_ENGINE_PAIR(tls::mbedtls_engine, tls::openssl_engine, "mbedtls -> openssl
 #endif
 
 #if defined(STDNET_TEST_SCHANNEL)
-// Schannel: client role only (#43). Schannel offers AES-GCM suites only, which the built-in
-// engine has since #50; but the Schannel of Windows Server 2025 (the CI runners) does not complete
-// a handshake with a server that has x25519 only (Windows 11's does): the schannel -> builtin pairs
-// come with secp256r1 (#51). Its server here is OpenSSL's.
+// Schannel: client role only (#43). Schannel offers AES-GCM suites only, which the built-in engine
+// has since #50, and the Schannel of Windows Server 2025 (the CI runners) needs secp256r1 from a
+// server (#51); against the built-in engine and against OpenSSL.
+STDNET_ENGINE_PAIR(tls::schannel_engine, tls::builtin_engine, "schannel -> builtin")
+TEST("tls engines schannel -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::schannel_engine, tls::builtin_engine>(); }
+TEST("tls engines schannel -> builtin: the system trust store is the default") { system_store_default<tls::schannel_engine, tls::builtin_engine>(); }
 TEST("tls engines schannel: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::schannel_engine>(); }
 TEST("tls engines schannel: suites, groups and signature schemes cannot be restricted (#45)") {
     auto c = client_config();

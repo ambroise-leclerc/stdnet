@@ -7,6 +7,7 @@
 #include <network>
 
 #include <algorithm>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -212,6 +213,126 @@ TEST("tls: a ticket's binding follows the name and what authenticates the listen
     both.identity = tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
     REQUIRE(d::ticket_binding(both, "localhost", c));
     CHECK(b != c);
+}
+
+TEST("tls: RSA-PSS and PKCS#1 v1.5 verification match Wycheproof's vectors (#51)") {
+    std::istringstream vectors(read_file(fixtures + "/wycheproof_rsa.txt"));
+    std::string line;
+    d::rsa::public_key key;
+    bool key_ok = false;
+    std::size_t checked = 0, keys = 0;
+    while (std::getline(vectors, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream fields(line);
+        std::string kind;
+        fields >> kind;
+        if (kind == "key") {
+            std::string der;
+            fields >> der;
+            const auto spki = hex(der);
+            d::reader outer{spki};
+            key_ok = d::rsa::parse(outer.der(0x30), key); // the contents of the SubjectPublicKeyInfo
+            CHECK(key_ok);
+            ++keys;
+            continue;
+        }
+        std::string id, result, message, signature;
+        fields >> id >> result >> message >> signature;
+        REQUIRE(key_ok);
+        const auto m = message == "-" ? bytes_t{} : hex(message);
+        const auto sig = signature == "-" ? bytes_t{} : hex(signature);
+        const auto h = d::hash(m);
+        const bool ok = kind == "pss" ? d::rsa::verify_pss(key, h, sig) : d::rsa::verify_pkcs1(key, h, sig);
+        if (result != "a" && ok != (result == "v")) {
+            std::printf("  %s tcId %s: expected %s\n", kind.c_str(), id.c_str(), result == "v" ? "valid" : "invalid");
+            CHECK(ok == (result == "v"));
+        }
+        ++checked;
+    }
+    CHECK(keys >= 4);
+    CHECK(checked > 700);
+}
+
+TEST("tls: RSA public keys outside 2048..4096 bits, with an even modulus or exponent, are refused (#51)") {
+    // SubjectPublicKeyInfo { rsaEncryption NULL, BIT STRING { RSAPublicKey { n, e } } }
+    const auto spki = [](const bytes_t& n, const bytes_t& e) {
+        const auto der = [](d::byte tag, const bytes_t& content) {
+            bytes_t out{tag};
+            if (content.size() < 128) {
+                out.push_back(static_cast<d::byte>(content.size()));
+            } else {
+                out.push_back(0x82);
+                out.push_back(static_cast<d::byte>(content.size() >> 8));
+                out.push_back(static_cast<d::byte>(content.size()));
+            }
+            out.insert(out.end(), content.begin(), content.end());
+            return out;
+        };
+        auto integers = der(2, n);
+        const auto exponent = der(2, e);
+        integers.insert(integers.end(), exponent.begin(), exponent.end());
+        auto bits = der(0x30, integers);
+        bits.insert(bits.begin(), 0);
+        bytes_t algorithm = hex("06092a864886f70d0101010500");
+        auto body = der(0x30, algorithm);
+        const auto key = der(3, bits);
+        body.insert(body.end(), key.begin(), key.end());
+        return body; // the contents of the SubjectPublicKeyInfo, as certificate_public_key returns it
+    };
+    const auto modulus = [](std::size_t bits, bool odd) {
+        bytes_t n((bits + 7) / 8 + 1, 0xa5); // a leading zero keeps the INTEGER positive
+        n[0] = 0;
+        n[1] = static_cast<d::byte>(0xff >> ((8 - bits % 8) % 8));
+        n.back() = odd ? 0x01 : 0x02;
+        return n;
+    };
+    d::rsa::public_key key;
+    const bytes_t f4{0x01, 0x00, 0x01};
+    CHECK(d::rsa::parse(spki(modulus(2048, true), f4), key) && key.bits == 2048 && key.e == 65537);
+    CHECK(d::rsa::parse(spki(modulus(4096, true), f4), key) && key.bits == 4096);
+    CHECK(!d::rsa::parse(spki(modulus(2047, true), f4), key));        // too short
+    CHECK(!d::rsa::parse(spki(modulus(4097, true), f4), key));        // too long
+    CHECK(!d::rsa::parse(spki(modulus(2048, false), f4), key));       // even modulus
+    CHECK(!d::rsa::parse(spki(modulus(2048, true), {0x02}), key));    // even exponent
+    CHECK(!d::rsa::parse(spki(modulus(2048, true), {0x01}), key));    // exponent 1
+    CHECK(!d::rsa::parse(spki(modulus(2048, true), hex("0100000001")), key)); // above 2^32 - 1
+    // An ECDSA P-256 key is not an RSA key.
+    const auto identity = test_identity();
+    const auto leaf = identity.leaf_certificate();
+    const auto ec = d::certificate_public_key(view(reinterpret_cast<const d::byte*>(leaf.data()), leaf.size()));
+    REQUIRE(!ec.empty());
+    CHECK(!d::rsa::parse(ec, key));
+}
+
+TEST("tls: P-256 ECDH matches RFC 5903 section 8.1 (#51)") {
+    const auto scalar = [](const char* text) {
+        const auto b = hex(text);
+        return d::decode(std::span<const d::byte, 32>(b.data(), 32));
+    };
+    const auto i = scalar("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433");
+    const auto r = scalar("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53");
+    const auto gi = hex("04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c377258118052"
+                        "71a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3");
+    const auto gr = hex("04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63"
+                        "56fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab");
+    const auto gir = hex("d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de");
+    CHECK(eq(d::p256_share(i), gi));
+    CHECK(eq(d::p256_share(r), gr));
+    d::digest a{}, b{};
+    REQUIRE(d::p256_ecdh(i, gr, a));
+    REQUIRE(d::p256_ecdh(r, gi, b));
+    CHECK(eq(a, gir) && eq(b, gir));
+    // Shares that are not points of the curve are refused: y changed, compressed form, x >= p.
+    auto bad = gr;
+    bad[64] ^= 1;
+    CHECK(!d::p256_ecdh(i, bad, a));
+    bad = gr;
+    bad[0] = 2;
+    CHECK(!d::p256_ecdh(i, view(bad).first(33), a));
+    CHECK(!d::p256_ecdh(i, bad, a));
+    bad.assign(65, 0xff);
+    bad[0] = 4;
+    CHECK(!d::p256_ecdh(i, bad, a));
 }
 
 TEST("tls: ChaCha20-Poly1305 matches RFC 8439 section 2.8.2") {
@@ -538,29 +659,63 @@ TEST("tls engine: a ClientHello fragmented over records, one byte each") {
     CHECK(!drain(e).empty());
 }
 
-TEST("tls engine: a ClientHello without an x25519 share gets a HelloRetryRequest") {
-    // Replace the x25519 key share by a secp256r1 one of 65 bytes.
+// The RFC 8448 ClientHello with its x25519 key share replaced by `group`'s (#51).
+bytes_t hello_with_share(unsigned group, const bytes_t& key) {
     auto h = trace_hello();
     const auto share = std::ranges::search(h, hex("003300260024001d0020"));
-    REQUIRE(!share.empty());
+    if (share.empty()) return {}; // the caller's handshake then fails
     const auto at = static_cast<std::size_t>(share.begin() - h.begin());
-    bytes_t p256 = hex("0033004700450017004104");
-    p256.resize(p256.size() + 64, 0x11);
+    const std::size_t entry = 2 + 2 + key.size();
+    bytes_t extension{0, 0x33, static_cast<d::byte>((entry + 2) >> 8), static_cast<d::byte>(entry + 2), static_cast<d::byte>(entry >> 8),
+                      static_cast<d::byte>(entry), static_cast<d::byte>(group >> 8), static_cast<d::byte>(group),
+                      static_cast<d::byte>(key.size() >> 8), static_cast<d::byte>(key.size())};
+    extension.insert(extension.end(), key.begin(), key.end());
     h.erase(h.begin() + static_cast<std::ptrdiff_t>(at), h.begin() + static_cast<std::ptrdiff_t>(at + 10 + 32));
-    h.insert(h.begin() + static_cast<std::ptrdiff_t>(at), p256.begin(), p256.end());
+    h.insert(h.begin() + static_cast<std::ptrdiff_t>(at), extension.begin(), extension.end());
+    h[1] = static_cast<d::byte>((h.size() - 4) >> 16);
+    h[2] = static_cast<d::byte>((h.size() - 4) >> 8);
     h[3] = static_cast<d::byte>(h.size() - 4);
-    h[49] = static_cast<d::byte>((h.size() - 51) >> 8);
-    h[50] = static_cast<d::byte>(h.size() - 51);
+    const auto extensions_at = std::size_t{49}; // after version, random, session, suites, compression
+    h[extensions_at] = static_cast<d::byte>((h.size() - extensions_at - 2) >> 8);
+    h[extensions_at + 1] = static_cast<d::byte>(h.size() - extensions_at - 2);
+    return h;
+}
+
+TEST("tls engine: a ClientHello with a share only for a group the server lacks gets a HelloRetryRequest") {
+    bytes_t p384(97, 0x11); // secp384r1, which the RFC 8448 ClientHello lists after x25519 and secp256r1
+    p384[0] = 4;
     tls::builtin_engine e(config());
     e.set_role(tls::role::server);
-    feed(e, record(d::handshake_record, h));
+    feed(e, record(d::handshake_record, hello_with_share(24, p384)));
     REQUIRE(!e.failed());
     const auto out = drain(e);
     REQUIRE(out.size() > 5 + 6 + 32);
     CHECK(out[5] == 2 && eq(view(out).subspan(5 + 6, 32), d::retry_random));
+    // The HelloRetryRequest asks for x25519, the server's first group the client supports.
+    CHECK(!std::ranges::search(out, hex("003300020" "01d")).empty());
     CHECK(!e.handshake_complete());
 }
 
+TEST("tls engine: a secp256r1 share is accepted, and refused off the curve (#51)") {
+    const auto gi = hex("04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c377258118052"
+                        "71a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3");
+    {
+        tls::builtin_engine e(config());
+        e.set_role(tls::role::server);
+        feed(e, record(d::handshake_record, hello_with_share(23, gi)));
+        REQUIRE(!e.failed());
+        const auto out = drain(e);
+        REQUIRE(out.size() > 5 + 6 + 32);
+        CHECK(out[5] == 2 && !eq(view(out).subspan(5 + 6, 32), d::retry_random)); // a ServerHello
+        CHECK(!std::ranges::search(out, hex("0033004500170041" "04")).empty());    // its secp256r1 share
+    }
+    auto off = gi;
+    off[64] ^= 1;
+    tls::builtin_engine e(config());
+    e.set_role(tls::role::server);
+    feed(e, record(d::handshake_record, hello_with_share(23, off)));
+    CHECK(e.failed() && e.error() == tls::errc::illegal_parameter);
+}
 
 TEST("tls: ECDSA P-256 verification accepts the RFC 6979 A.2.5 signatures and nothing else") {
     std::array<d::byte, 64> key;

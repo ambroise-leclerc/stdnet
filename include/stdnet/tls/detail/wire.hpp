@@ -22,6 +22,9 @@ inline constexpr errc no_error = errc::close_notify;
 inline constexpr unsigned suite = 0x1303;           // TLS_CHACHA20_POLY1305_SHA256
 inline constexpr unsigned aes_suite = 0x1301;       // TLS_AES_128_GCM_SHA256 (#50)
 inline constexpr unsigned group = 29;               // x25519
+inline constexpr unsigned group_p256 = 23;          // secp256r1 (#51)
+inline constexpr unsigned rsa_pss_scheme = 0x0804;  // rsa_pss_rsae_sha256 (#51)
+inline constexpr unsigned rsa_pkcs1_scheme = 0x0401; // rsa_pkcs1_sha256: certificates only (#51)
 inline constexpr unsigned signature_scheme = 0x0403; // ecdsa_secp256r1_sha256
 inline constexpr std::size_t max_plaintext = 16384;
 inline constexpr std::size_t max_ciphertext = max_plaintext + 256;
@@ -122,6 +125,8 @@ inline int contains(view list, unsigned width, unsigned value) noexcept {
 struct client_hello {
     view session;
     view share;          // the x25519 key share, empty if not offered
+    view share_p256;     // the secp256r1 key share (65 bytes), empty if not offered (#51)
+    view groups;         // supported_groups
     view alpn;           // ProtocolNameList, empty if the extension is absent
     digest invariant{};  // hash of the fields a second ClientHello must repeat (RFC 8446 §4.1.2)
     unsigned share_count = 0;
@@ -208,10 +213,10 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
             found = contains(extension.vector(2), 2, signature_scheme);
             signature = found == 1;
             break;
-        case 10: // supported_groups
+        case 10: // supported_groups: x25519 or secp256r1 (#51)
             groups = extension.vector(2);
             found = contains(groups, 2, group);
-            supported_group = found == 1;
+            supported_group = found == 1 || contains(groups, 2, group_p256) == 1;
             break;
         case 51: // key_share
             shares = extension.vector(2);
@@ -298,8 +303,12 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
         if (kind == group) {
             if (key.size() != 32 || !result.share.empty()) return errc::illegal_parameter;
             result.share = key;
+        } else if (kind == group_p256) {
+            if (key.size() != 65 || !result.share_p256.empty()) return errc::illegal_parameter;
+            result.share_p256 = key;
         }
     }
+    result.groups = groups;
     result.invariant = invariant.result();
     return no_error;
 }

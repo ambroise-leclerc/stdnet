@@ -97,7 +97,7 @@ of the TAPS layer.
 
   | Engine | Protocols | Suites, groups, signature schemes |
   |---|---|---|
-  | built-in | TLS 1.3 | ChaCha20-Poly1305 and AES-128-GCM (#50), in the order given; its single group and scheme must be allowed |
+  | built-in | TLS 1.3 | ChaCha20-Poly1305 and AES-128-GCM (#50), x25519 and secp256r1 (#51), in the order given; ECDSA P-256 (signs and verifies), RSA-PSS and PKCS#1 v1.5 with SHA-256 (verifies, #51); with an identity to present, `ecdsa_secp256r1_sha256` must be allowed (the only scheme it signs with) |
   | OpenSSL | TLS 1.3, and TLS 1.2 when allowed explicitly | what this OpenSSL build has (probed by `supports`; ML-KEM hybrids from OpenSSL 3.5); with TLS 1.2, the suites restrict both versions (TLS 1.2 ones by IANA code point), and a version left without a suite is disabled |
   | mbedTLS | TLS 1.3 | the TLS 1.3 suites; secp256r1/384r1/521r1, x25519, x448; no EdDSA |
   | Schannel | TLS 1.3, and TLS 1.2 when allowed explicitly | not restrictable (the system's policy): refused |
@@ -128,14 +128,18 @@ the limit bounds the work in progress, it is not a defence against denial of ser
 ## Supported profile (built-in engine)
 
 Both roles: TLS 1.3 only, `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` (#50; the
-mandatory-to-implement suite of RFC 8446 §9.1), x25519, ECDSA P-256 with SHA-256,
-HelloRetryRequest, KeyUpdate, close_notify, the middlebox-compatibility change_cipher_spec, ALPN
+mandatory-to-implement suite of RFC 8446 §9.1), x25519 and secp256r1 (#51), ECDSA P-256 with
+SHA-256 (its own signatures, and the peer's), RSA-PSS (`rsa_pss_rsae_sha256`, a peer's
+CertificateVerify) and PKCS#1 v1.5 (`rsa_pkcs1_sha256`, offered for certificate signatures) with RSA
+keys of 2048 to 4096 bits (#51), HelloRetryRequest, KeyUpdate, close_notify, the middlebox-compatibility change_cipher_spec, ALPN
 from `security_parameters::alpn()`, record size limit (RFC 8449, see [below](#record-size-limit-and-footprint)).
 Handshake messages may span records, up to 16 KiB each (`STDNET_TLS_MAX_HANDSHAKE`), and a record
 may carry several of them.
 
 **Server.** The server's ALPN order wins; an offer with no common protocol gets
-`no_application_protocol`. The client's server_name chooses among named identities (see
+`no_application_protocol`. It takes the client's key share for its first group the client sent
+one for (x25519, then secp256r1, or the configured `groups`), else asks with a HelloRetryRequest
+for its first group the client supports. The client's server_name chooses among named identities (see
 [Identities by name](#identities-by-name-and-renewal)). With a session cache it issues one ticket per handshake
 and resumes the sessions of its tickets (see [Resumption](#resumption-and-external-psk)); no 0-RTT
 (offered early data is skipped, up to 64 KiB). It asks for client certificates when configured
@@ -146,10 +150,12 @@ ChaCha20 is fast in portable code, while the AES here is bitsliced (constant tim
 GHASH bit-serial, several times slower than ChaCha20-Poly1305 and than AES instructions; AES-128-GCM
 is there for the peers and the policies that require it.
 
-**Client.** It offers only the suites, group and signature scheme above, so it talks to servers
-with an ECDSA P-256 certificate that accept one of its suites (an RSA-only server fails with
-`handshake_failure`). SNI carries `with_hostname` (or `engine_config::server_name`) unless it is an
-IP literal. A HelloRetryRequest may only add a cookie (x25519 is always offered with its share).
+**Client.** It offers the suites, groups and signature schemes above, so it talks to servers with
+an ECDSA P-256 certificate or an RSA one of 2048 to 4096 bits (#51; RSA-PSS CertificateVerify, as
+TLS 1.3 requires) that accept one of its suites. It sends one key share, for its first group
+(x25519 unless `groups` says otherwise); a HelloRetryRequest may ask for its other group
+(secp256r1) or add a cookie. SNI carries `with_hostname` (or `engine_config::server_name`) unless
+it is an IP literal.
 When the server asks for a certificate, the client presents its ECDSA P-256 identity (if the
 server accepts `ecdsa_secp256r1_sha256`), chosen by the identity challenge or its local identity;
 otherwise an empty Certificate (see [Client certificates](#client-certificates)).
@@ -475,27 +481,33 @@ path). Their size comes from two build options, written to `<stdnet/config_site.
 `tls::basic_builtin_engine<Record, Handshake>` is the engine with other limits; `builtin_engine`
 uses the configured ones. On x86-64 the default engine takes about 68 KiB.
 
-Measured on Cortex-M by `tests/embedded/run.py` (GCC 14, `-Os`, Thumb, newlib-nano, `-fno-exceptions
--fno-rtti`; the test program completes a TLS 1.3 handshake between two engines, exchanges data and
-closes; code size of the whole program, without the start-up code's few hundred bytes):
+Measured on Cortex-M by `tests/embedded/run.py` (xPack GCC 15.2.1, `-Os`, Thumb, newlib-nano,
+`-fno-exceptions -fno-rtti`, with #51; the test program completes a TLS 1.3 handshake between two
+engines, exchanges data and closes; code size of the whole program, without the start-up code's few
+hundred bytes):
 
 | Target | Limits (record / handshake) | Code (.text) | Constants (.rodata) | RAM per engine | Peak stack | Heap |
 |---|---|---|---|---|---|---|
-| Cortex-M0+ (RP2040, built only) | 16384 / 16384 | 34.0 KiB | 6.7 KiB | 67.7 KiB | – | – |
-| Cortex-M0+ (RP2040, built only) | 2048 / 4096 | 33.9 KiB | 6.7 KiB | 17.5 KiB | – | – |
-| Cortex-M3 (QEMU mps2-an385) | 16384 / 16384 | 34.8 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
-| Cortex-M4 (QEMU mps2-an386) | 16384 / 16384 | 35.2 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
-| Cortex-M4 (QEMU mps2-an386) | 2048 / 4096 | 35.2 KiB | 6.2 KiB | 17.5 KiB | 3.4 KiB | 1.7 KiB |
-| Cortex-M33 (QEMU mps2-an505) | 16384 / 16384 | 34.7 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
-| Cortex-M33 (QEMU mps2-an505) | 2048 / 4096 | 34.6 KiB | 6.2 KiB | 17.5 KiB | 3.4 KiB | 1.7 KiB |
+| Cortex-M0+ (RP2040, built only) | 16384 / 16384 | 50.4 KiB | 6.5 KiB | 74.5 KiB | – | – |
+| Cortex-M0+ (RP2040, built only) | 2048 / 4096 | 50.4 KiB | 6.5 KiB | 24.2 KiB | – | – |
+| Cortex-M3 (QEMU mps2-an385) | 16384 / 16384 | 49.7 KiB | 6.5 KiB | 74.5 KiB | 3.7 KiB | 2.2 KiB |
+| Cortex-M3 (QEMU mps2-an385) | 2048 / 4096 | 49.8 KiB | 6.5 KiB | 24.2 KiB | 3.6 KiB | 2.2 KiB |
+| Cortex-M4 (QEMU mps2-an386) | 16384 / 16384 | 49.8 KiB | 6.5 KiB | 74.5 KiB | 3.7 KiB | 2.2 KiB |
+| Cortex-M4 (QEMU mps2-an386) | 2048 / 4096 | 49.9 KiB | 6.5 KiB | 24.2 KiB | 3.6 KiB | 2.2 KiB |
+| Cortex-M33 (QEMU mps2-an505) | 16384 / 16384 | 49.7 KiB | 6.5 KiB | 74.5 KiB | 3.7 KiB | 2.2 KiB |
+| Cortex-M33 (QEMU mps2-an505) | 2048 / 4096 | 49.7 KiB | 6.5 KiB | 24.2 KiB | 3.6 KiB | 2.2 KiB |
 
 The heap holds the configurations and the credentials (loaded once); the handshakes and records
-do not allocate. The peak stack is the deepest one of the whole run (ECDSA signing on the server).
-The CI job `embedded` prints the full report (every target, both limits) in its summary.
+do not allocate. The peak stack is the deepest one of the whole run (ECDSA signing on the server);
+the test program's peer has an ECDSA certificate, and the verification of an RSA one adds about
+4 KiB (a 4096-bit key) while it runs. The CI job `embedded` prints the full report (every target,
+both limits) in its summary. Its traces stream through a pipe: on the Cortex-M0 and M3, whose long
+multiplications are calls, they run to several gigabytes.
 
-The code (X25519, P-256 signing and verification, SHA-256, HMAC, ChaCha20-Poly1305, both roles)
-fits the 2 MiB flash of an RP2040 and the 4 MiB of an ESP32 many times over. With the default
-limits, one connection needs 68 KiB of RAM (an RP2040 has 264 KiB); with 2048 / 4096, 17.5 KiB.
+The code (X25519 and P-256 ECDHE, P-256 signing and verification, RSA-PSS and PKCS#1 v1.5
+verification, SHA-256, HMAC, ChaCha20-Poly1305, AES-128-GCM, both roles) fits the 2 MiB flash of an
+RP2040 and the 4 MiB of an ESP32 many times over. With the default limits, one connection needs
+75 KiB of RAM (an RP2040 has 264 KiB); with 2048 / 4096, 24 KiB.
 On the ESP32 (Xtensa) only the mbedTLS path is planned; the built-in engine is portable C++ and
 should compile there unchanged, unmeasured.
 
@@ -504,12 +516,17 @@ should compile there unchanged, unmeasured.
 The built-in engine is written so that no branch and no memory address depends on a secret: field
 arithmetic with masks (`select`, `nonzero`, a `volatile` mask that keeps Clang from turning a
 selection back into a branch), the Montgomery ladder of X25519, a fixed double-and-add schedule
-for P-256 with masked selection, Fermat inversion with a public exponent, ChaCha20 and SHA-256
+for P-256 with masked selection (the base point for signing and key shares, the peer's point for
+ECDHE, #51), Fermat inversion with a public exponent, ChaCha20 and SHA-256
 without tables, Poly1305 in 26-bit limbs, AES-128 bitsliced on 32-bit words (the Boyar-Peralta
 S-box circuit, BearSSL's aes_ct structure: no table, no multiplication) and GHASH bit by bit with
 masks (#50), constant-time comparison of tags and Finished messages.
 What the engine discloses on purpose (a signature, the outcome of a MAC check, the content type
-and length of a record, a rejected RFC 6979 candidate) is marked with `STDNET_TLS_DECLASSIFY`.
+and length of a record, a rejected RFC 6979 candidate or P-256 key-share scalar) is marked with
+`STDNET_TLS_DECLASSIFY`. RSA verification (#51) handles public values only (key, message,
+signature) and is not constant time; it works in fixed arrays (no allocation), about 4 KiB of
+stack for a 4096-bit key, and its padding checks are tested against Project
+Wycheproof's vectors (`tests/fixtures/tls/wycheproof_rsa.txt`).
 
 Two checks run in CI:
 

@@ -31,6 +31,8 @@ void reveal(T& value) {
 }
 
 [[gnu::noinline]] auto run_p256(const d::integer& k) { return d::p256_base(k); }
+// ECDHE on secp256r1 (#51): a secret scalar times a public point.
+[[gnu::noinline]] bool run_p256_ecdh(const d::integer& k, d::view peer, d::digest& shared) { return d::p256_ecdh(k, peer, shared); }
 [[gnu::noinline]] auto run_x25519(const d::digest& k) { return d::x25519(k, d::digest{9}); }
 [[gnu::noinline]] auto run_sign(const d::digest& key, const d::digest& message) { return d::sign(key, message); }
 
@@ -64,6 +66,11 @@ int main(int argc, char**) {
         secret(key);
         auto point = run_p256(scalar);
         auto public_key = run_x25519(key);
+        static const auto peer = d::p256_share(d::integer{0x12345678, 0x9abcdef0, 7}); // public
+        d::digest shared{};
+        const bool agreed = run_p256_ecdh(scalar, peer, shared);
+        reveal(shared);
+        if (!agreed || !d::nonzero(d::decode(shared))) return 5;
         reveal(scalar);
         reveal(key);
         reveal(point);

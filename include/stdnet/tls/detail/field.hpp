@@ -273,14 +273,14 @@ struct p256_point {
     integer x{}, y{}, z{}; // Jacobian coordinates. z == 0 represents infinity.
 };
 
-// SEC 2 section 2.4.2. Computes kG with a fixed schedule, selecting the next Jacobian point with
-// masks. The addend G is always affine. Returns the affine coordinates (x, y).
-inline std::array<integer, 2> p256_base(const integer& k) noexcept {
+// Computes kP with a fixed schedule (double and add always), selecting the next Jacobian point
+// with masks: the time depends on neither k nor P. P is affine (x, y), on the curve, not
+// infinity. The exceptional additions are selected with masks too: the accumulator at infinity
+// (it becomes P), equal to P (2P), or to -P (z = 0, infinity). Returns the affine coordinates
+// (x, y), (0, 0) for infinity.
+inline std::array<integer, 2> p256_multiply(const integer& k, const integer& px, const integer& py) noexcept {
     using F = p256_field;
-    const p256_point base{
-        F::enter({0xd898c296, 0xf4a13945, 0x2deb33a0, 0x77037d81, 0x63a440f2, 0xf8bce6e5, 0xe12c4247, 0x6b17d1f2}),
-        F::enter({0x37bf51f5, 0xcbb64068, 0x6b315ece, 0x2bce3357, 0x7c0f9e16, 0x8ee7eb4a, 0xfe1a7f9b, 0x4fe342e2}),
-        F::enter({1})};
+    const p256_point base{F::enter(px), F::enter(py), F::enter({1})};
     const auto choose = [](const p256_point& a, const p256_point& b, std::uint32_t choice) {
         return p256_point{select(a.x, b.x, choice), select(a.y, b.y, choice), select(a.z, b.z, choice)};
     };
@@ -314,6 +314,12 @@ inline std::array<integer, 2> p256_base(const integer& k) noexcept {
     }
     const auto inverse = F::invert(acc.z), inverse_squared = F::square(inverse);
     return {F::leave(F::multiply(acc.x, inverse_squared)), F::leave(F::multiply(acc.y, F::multiply(inverse_squared, inverse)))};
+}
+
+// SEC 2 section 2.4.2: kG.
+inline std::array<integer, 2> p256_base(const integer& k) noexcept {
+    return p256_multiply(k, {0xd898c296, 0xf4a13945, 0x2deb33a0, 0x77037d81, 0x63a440f2, 0xf8bce6e5, 0xe12c4247, 0x6b17d1f2},
+                         {0x37bf51f5, 0xcbb64068, 0x6b315ece, 0x2bce3357, 0x7c0f9e16, 0x8ee7eb4a, 0xfe1a7f9b, 0x4fe342e2});
 }
 
 } // namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls::detail

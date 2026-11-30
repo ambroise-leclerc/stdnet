@@ -24,6 +24,7 @@ where it is not expected.
 """
 import argparse
 import collections
+import os
 import re
 import shutil
 import subprocess
@@ -88,16 +89,37 @@ def build(args, out, target, source, name, defines=()):
     return elf
 
 
-def qemu(args, target, elf, trace=None):
-    machine = TARGETS[target][1]
-    command = [args.qemu, "-M", machine, "-nographic", "-monitor", "none", "-serial", "none",
-               "-semihosting-config", "enable=on,target=native", "-kernel", str(elf)]
-    if trace:
-        command += ["-d", "exec,nochain", "-D", str(trace)]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=1200)
+def qemu_command(args, target, elf):
+    return [args.qemu, "-M", TARGETS[target][1], "-nographic", "-monitor", "none", "-serial", "none",
+            "-semihosting-config", "enable=on,target=native", "-kernel", str(elf)]
+
+
+def qemu(args, target, elf):
+    result = subprocess.run(qemu_command(args, target, elf), capture_output=True, text=True, timeout=1200)
     if result.returncode != 0:
         sys.exit(f"{target}: {elf.name} failed under QEMU ({result.returncode}): {result.stdout}{result.stderr}")
     return result.stdout + result.stderr  # semihosting output
+
+
+def qemu_trace(args, target, elf, out, consume):
+    """Runs the program with QEMU's execution trace, read through a named pipe as it is written
+    (`consume` gets the lines): the trace of the slower targets runs to several gigabytes."""
+    fifo = out / f"ct-{target}.fifo"
+    if fifo.exists():
+        fifo.unlink()
+    os.mkfifo(fifo)
+    process = subprocess.Popen(qemu_command(args, target, elf) + ["-d", "exec,nochain", "-D", str(fifo)],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        with fifo.open() as log:
+            consume(log)
+        stdout, stderr = process.communicate(timeout=1200)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        fifo.unlink()
+    if process.returncode != 0:
+        sys.exit(f"{target}: {elf.name} failed under QEMU ({process.returncode}): {stdout}{stderr}")
 
 
 def symbols(args, elf):
@@ -135,15 +157,15 @@ def instructions(args, elf):
 def constant_time(args, out, target):
     """Returns (failures, blocks per run) of the trace comparison on one target."""
     elf = build(args, out, target, "ct_trace.cpp", "ct")
-    trace = out / f"ct-{target}.log"
-    qemu(args, target, elf, trace)
     table = symbols(args, elf)
     mark = next(start for start, _, name in table if name == "ct_mark")
     # The harness (main, twice) returns to a different call site after each run: not compared.
     harness = [(start, start + size) for start, size, name in table if name == "main" or "::twice<" in name]
     segments, current = [], None
     pattern = re.compile(r"Trace \d+: 0x[0-9a-f]+ \[[0-9a-f]+/([0-9a-f]+)/")
-    with trace.open() as log:
+
+    def consume(log):
+        nonlocal current
         for line in log:
             found = pattern.match(line)
             if not found:
@@ -154,8 +176,9 @@ def constant_time(args, out, target):
                 segments.append(current)
             elif current is not None and not any(start <= pc < end for start, end in harness):
                 current.append(pc)
-    trace.unlink()
-    names = ["x25519", "p256_base", "ecdsa sign", "record (HKDF, ChaCha20-Poly1305, padding)",
+
+    qemu_trace(args, target, elf, out, consume)
+    names = ["x25519", "p256_base", "p256 ECDH", "ecdsa sign", "record (HKDF, ChaCha20-Poly1305, padding)",
              "record (AES-128-GCM, padding)", "Finished comparison", "PEM base64"]
     failures, executed = [], set()
     if len(segments) != 2 * len(names) + 1:
@@ -239,7 +262,7 @@ def main():
 
     report = ["## Built-in TLS engine on Cortex-M", ""]
     report += ["### Constant time (QEMU traces)", "",
-               "| Target | Blocks per run (x25519 / P-256 / sign / record / AES-GCM record / compare / PEM) | Secret-dependent paths | Variable-time instructions |",
+               "| Target | Blocks per run (x25519 / P-256 / P-256 ECDH / sign / record / AES-GCM record / compare / PEM) | Secret-dependent paths | Variable-time instructions |",
                "|---|---|---|---|"]
     all_failures = []
     for target in targets:

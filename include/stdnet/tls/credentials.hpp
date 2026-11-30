@@ -9,6 +9,7 @@
 // (existing connections keep their negotiated keys). Loading allocates; handshakes do not.
 #pragma once
 
+#include "detail/rsa.hpp"
 #include "detail/wire.hpp"
 
 #include <filesystem>

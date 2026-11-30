@@ -433,6 +433,44 @@ inline constexpr integer field_modulus{0xffffffff, 0xffffffff, 0xffffffff, 0, 0,
 
 } // namespace p256_verify_detail
 
+// Whether (x, y) is a point of P-256: both coordinates below p and y^2 = x^3 - 3x + b. The point is
+// public (a peer's key or key share).
+inline bool p256_on_curve(const integer& x, const integer& y) noexcept {
+    namespace v = p256_verify_detail;
+    using F = p256_field;
+    integer ignored;
+    if (!F::subtract(ignored, x, v::field_modulus) || !F::subtract(ignored, y, v::field_modulus)) return false;
+    const auto mx = F::enter(x), my = F::enter(y);
+    const auto x3 = F::multiply(F::square(mx), mx);
+    const auto three_x = F::add(F::add(mx, mx), mx);
+    return v::equal(F::square(my), F::add(F::sub(x3, three_x), F::enter(v::curve_b)));
+}
+
+// ECDHE on secp256r1 (RFC 8446 §4.2.8.2, SEC 1 §3.3.1, #51): a key share is the uncompressed point
+// 04 || x || y, the shared secret the x coordinate of kQ. The scalar is secret, kQ runs in
+// constant time; the peer's point is public and checked on the curve first.
+inline constexpr std::size_t p256_share_size = 65;
+
+// The key share of scalar k (precondition: 0 < k < n).
+inline std::array<byte, p256_share_size> p256_share(const integer& k) noexcept {
+    const auto point = p256_base(k);
+    std::array<byte, p256_share_size> out{4};
+    std::ranges::copy(encode(point[0]), out.begin() + 1);
+    std::ranges::copy(encode(point[1]), out.begin() + 33);
+    return out;
+}
+
+// The shared secret with the peer's key share; false if it is not a point of the curve.
+inline bool p256_ecdh(const integer& k, view peer, digest& out) noexcept {
+    if (peer.size() != p256_share_size || peer[0] != 4) return false;
+    const auto qx = decode(peer.subspan(1).first<32>()), qy = decode(peer.subspan(33).first<32>());
+    if (!p256_on_curve(qx, qy)) return false;
+    const auto shared = p256_multiply(k, qx, qy);
+    out = encode(shared[0]);
+    // P-256 has a prime order: kQ is infinity only for k = 0 mod n, which the caller excludes.
+    return true;
+}
+
 // Verifies the ECDSA P-256 signature (r, s) of a SHA-256 digest with the uncompressed public key
 // x || y (64 bytes). Refuses points off the curve and r or s outside [1, n - 1]. The DER form is
 // parsed by verify_signature (wire.hpp).
@@ -444,13 +482,8 @@ inline bool verify(std::span<const byte, 64> public_key, const digest& message_h
     if (!N::valid_scalar(r) || !N::valid_scalar(s)) return false;
 
     const auto qx = decode(public_key.first<32>()), qy = decode(public_key.last<32>());
-    integer ignored;
-    if (!F::subtract(ignored, qx, v::field_modulus) || !F::subtract(ignored, qy, v::field_modulus)) return false;
+    if (!p256_on_curve(qx, qy)) return false;
     const p256_point q{F::enter(qx), F::enter(qy), F::enter({1})};
-    // y^2 = x^3 - 3x + b
-    const auto x3 = F::multiply(F::square(q.x), q.x);
-    const auto three_x = F::add(F::add(q.x, q.x), q.x);
-    if (!v::equal(F::square(q.y), F::add(F::sub(x3, three_x), F::enter(v::curve_b)))) return false;
 
     const auto e = N::enter(N::reduce(decode(message_hash)));
     const auto w = N::invert(N::enter(s));
