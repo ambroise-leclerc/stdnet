@@ -16,8 +16,20 @@
 // Configure with -DSTDNET_USE_STDEXEC=ON to force stdexec even when <execution> has senders.
 
 #if STDNET_USE_STDEXEC
+// GCC 16 at -O3 reports -Wstringop-overflow inside stdexec's type-erased environment queries
+// (__any.hpp, __any_allocator.hpp: "writing 32 bytes into a region of size 8") when its task
+// scheduler is inlined into a large caller: a false positive of the middle end, in code that
+// copies into storage sized for the object. The diagnostic follows the location of the reported
+// statement, so it is silenced for stdexec's headers only; stdnet's own code keeps the warning.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
 #include <stdexec/execution.hpp>
 #include <exec/completion_behavior.hpp>
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 namespace stdnet::ex {
 using namespace ::stdexec;
 }

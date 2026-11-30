@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <sys/time.h>
 
 #include "semihosting.hpp"
 
@@ -66,6 +67,12 @@ int _lseek(int, int, int) { return 0; }
 int _fstat(int, void*) { return -1; }
 int _isatty(int) { return 1; }
 int _getpid() { return 1; }
+// std::chrono::system_clock (the session cache's ticket ages, #46). A device backs it with its RTC
+// or SNTP; QEMU has neither: the epoch, which is enough for the footprint and the traces.
+int _gettimeofday(timeval* now, void*) {
+    if (now) *now = timeval{};
+    return 0;
+}
 int _kill(int, int) { return -1; }
 [[noreturn]] void _exit(int code) { embedded::exit(code); }
 void _init() {} // -nostartfiles: no crti.o
