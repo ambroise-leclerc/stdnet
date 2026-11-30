@@ -621,7 +621,7 @@ TEST("preconnection: initiate with a receiver that has no stop token (#44)") {
     net::io_context ctx;
     tcp::acceptor good(ctx, tcp::endpoint(net::ip::address_v4::loopback(), 0));
     struct plain_receiver { // ex::env<>: an unstoppable token
-        using receiver_concept = ex::receiver_t;
+        [[maybe_unused]] typedef ex::receiver_t receiver_concept;
         int* state;
         void set_value(net::connection) && noexcept { *state = 1; }
         void set_error(std::error_code) && noexcept { *state = 2; }
@@ -904,7 +904,7 @@ namespace {
 // the next one, like a connection whose I/O always succeeds immediately.
 struct spinner {
     struct rcv {
-        using receiver_concept = ex::receiver_t;
+        [[maybe_unused]] typedef ex::receiver_t receiver_concept;
         spinner* s;
         void set_value() && noexcept {
             if (!s->stop) s->kick();
