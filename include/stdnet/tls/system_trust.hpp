@@ -125,7 +125,9 @@ inline bool root_for_server_authentication(PCCERT_CONTEXT c) noexcept {
     // for none if it is present and empty.
     if (usage->cUsageIdentifier == 0) return GetLastError() == static_cast<DWORD>(CRYPT_E_NOT_FOUND);
     for (DWORD i = 0; i != usage->cUsageIdentifier; ++i)
-        if (std::string_view(usage->rgpszUsageIdentifier[i]) == szOID_PKIX_KP_SERVER_AUTH) return true;
+        if (const std::string_view oid = usage->rgpszUsageIdentifier[i];
+            oid == szOID_PKIX_KP_SERVER_AUTH || oid == szOID_ANY_ENHANCED_KEY_USAGE) // anyExtendedKeyUsage: every usage
+            return true;
     return false; // a property without server authentication (an empty one allows nothing)
 }
 #endif
