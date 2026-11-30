@@ -335,6 +335,21 @@ TEST("tls: P-256 ECDH matches RFC 5903 section 8.1 (#51)") {
     CHECK(!d::p256_ecdh(i, bad, a));
 }
 
+TEST("tls: signature_algorithms may be left out of a ClientHello that offers a PSK, not otherwise (#53)") {
+    auto h = trace_hello();
+    const auto at = std::ranges::search(h, hex("000d0020001e"));
+    REQUIRE(!at.empty());
+    const auto offset = static_cast<std::size_t>(at.begin() - h.begin());
+    h.erase(h.begin() + static_cast<std::ptrdiff_t>(offset), h.begin() + static_cast<std::ptrdiff_t>(offset + 4 + 0x20));
+    h[1] = static_cast<d::byte>((h.size() - 4) >> 16);
+    h[2] = static_cast<d::byte>((h.size() - 4) >> 8);
+    h[3] = static_cast<d::byte>(h.size() - 4);
+    h[49] = static_cast<d::byte>((h.size() - 51) >> 8);
+    h[50] = static_cast<d::byte>(h.size() - 51);
+    d::client_hello parsed;
+    CHECK(d::parse_client_hello(h, false, parsed) == tls::errc::missing_extension); // no PSK: required
+}
+
 TEST("tls: a ClientHello may carry any number of unknown extensions, but no known one twice (#53)") {
     const auto with = [](const bytes_t& extra) {
         auto h = trace_hello();

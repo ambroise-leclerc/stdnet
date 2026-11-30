@@ -24,11 +24,15 @@ RSA_ONLY = {SignatureScheme.rsa_pss_rsae_sha256, SignatureScheme.rsa_pss_rsae_sh
             SignatureScheme.rsa_pss_pss_sha256, SignatureScheme.rsa_pss_pss_sha384, SignatureScheme.rsa_pss_pss_sha512,
             SignatureScheme.rsa_pkcs1_sha256, SignatureScheme.rsa_pkcs1_sha384, SignatureScheme.rsa_pkcs1_sha512,
             SignatureScheme.rsa_pkcs1_sha1}
+RSA_PSS = {SignatureScheme.rsa_pss_rsae_sha256, SignatureScheme.rsa_pss_rsae_sha384, SignatureScheme.rsa_pss_rsae_sha512,
+           SignatureScheme.rsa_pss_pss_sha256, SignatureScheme.rsa_pss_pss_sha384, SignatureScheme.rsa_pss_pss_sha512}
 _create = SignatureAlgorithmsExtension.create
 
 
 def create(self, sigalgs=None):
-    if sigalgs and all(tuple(s) in RSA_ONLY or s in RSA_ONLY for s in sigalgs):
+    # A modern RSA list (with an RSA-PSS scheme): legacy-only lists (PKCS#1, SHA-1) are what some
+    # tests send to be refused, and stay as they are.
+    if sigalgs and all(tuple(s) in RSA_ONLY or s in RSA_ONLY for s in sigalgs) and any(tuple(s) in RSA_PSS for s in sigalgs):
         sigalgs = list(sigalgs)[:-1] + [SignatureScheme.ecdsa_secp256r1_sha256]
     return _create(self, sigalgs)
 

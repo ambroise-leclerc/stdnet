@@ -859,6 +859,8 @@ private:
         }
         if (psk_index < 0 && !id) // a PSK-only server and no PSK agreed, or a name it has no identity for
             return fail(!config_->identities.empty() ? errc::unrecognized_name : errc::handshake_failure); // a name, or none, not served
+        // No PSK agreed: the certificate signs, so the client must have offered its scheme (#53).
+        if (psk_index < 0 && !hello.ecdsa) return fail(hello.signature_algorithms ? errc::handshake_failure : errc::missing_extension);
         resumed_ = psk_index >= 0;
         // Tickets only for the modes the client listed (RFC 8446 §4.2.9), and not when client
         // certificates are asked for (#48).
