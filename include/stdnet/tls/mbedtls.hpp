@@ -563,6 +563,7 @@ private:
     // Server: the identity for the name the client asked for (#49), loaded for this handshake.
     static int server_name(void* self_pointer, mbedtls_ssl_context* ssl, const unsigned char* name, std::size_t size) {
         auto* self = static_cast<mbedtls_engine*>(self_pointer);
+        if (size > 255) return -1; // longer than any DNS name: unrecognized_name, as the built-in engine
         try {
             self->requested_name_.assign(reinterpret_cast<const char*>(name), size);
         } catch (...) {
