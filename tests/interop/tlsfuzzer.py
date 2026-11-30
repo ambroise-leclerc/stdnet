@@ -137,6 +137,8 @@ def main():
                 (expected if reason else unexpected).append((case, reason))
             if not passed and not failed:
                 unexpected.append(("(the script did not run)", None))
+            elif r.returncode != 0 and not failed:
+                unexpected.append((f"(the script exited with code {r.returncode} and no failing case listed)", None))
             unexpected_total += len(unexpected)
             reasons = sorted({why for _, why in expected})
             report.append(f"| {name} | {passed.group(1) if passed else '–'} | "
