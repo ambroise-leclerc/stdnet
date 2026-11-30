@@ -699,7 +699,7 @@ private:
     // Server: the ClientHello's server_name, kept before its extensions are processed (#49): the
     // ticket callback runs while the pre_shared_key is parsed, when SSL_get_servername does not
     // return it yet.
-    static int client_hello(SSL* ssl, int*, void* arg) {
+    static int client_hello(SSL* ssl, int* alert, void* arg) {
         auto* self = static_cast<openssl_engine*>(arg);
         const unsigned char* data = nullptr;
         std::size_t size = 0;
@@ -711,6 +711,11 @@ private:
             const auto type = names.number(1);
             const auto name = names.vector(2);
             if (!names.ok() || type != 0) continue;
+            if (name.size() > 255) { // longer than any DNS name: unrecognized_name, as the built-in engine
+                *alert = SSL_AD_UNRECOGNIZED_NAME;
+                self->reason_ = errc::unrecognized_name;
+                return SSL_CLIENT_HELLO_ERROR;
+            }
             try {
                 self->requested_name_.assign(reinterpret_cast<const char*>(name.data()), name.size());
             } catch (...) {
