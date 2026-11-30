@@ -586,7 +586,9 @@ struct initiate_impl {
     };
     using outer_token = ex::stop_token_of_t<ex::env_of_t<Rcvr>>;
     static constexpr bool stoppable = !ex::unstoppable_token<outer_token>;
-    struct no_callback {};
+    struct no_callback {
+        void reset() noexcept {}
+    };
     using outer_callback = std::conditional_t<stoppable, op_slot<ex::stop_callback_for_t<outer_token, forward_stop>>, no_callback>;
 
     // RFC 8305 §4: the families alternate, starting with the first one the resolver returned.
@@ -704,11 +706,11 @@ struct initiate_impl {
             } catch (...) {
                 resolve_error = std::make_error_code(std::errc::not_enough_memory);
             }
-            {
-                std::lock_guard lock(mutex);
-                resolved = true;
-            }
-            settle();
+            // The first decision runs on the io_context, never inline from start() (the receiver may
+            // already be stopped).
+            std::lock_guard lock(mutex);
+            resolved = true;
+            post_settle();
             return;
         }
         std::string service;
@@ -720,12 +722,10 @@ struct initiate_impl {
                                    resolve_rcvr{this});
             }});
         } catch (...) {
-            {
-                std::lock_guard lock(mutex);
-                resolved = true;
-                resolve_error = std::make_error_code(std::errc::not_enough_memory);
-            }
-            settle();
+            std::lock_guard lock(mutex);
+            resolved = true;
+            resolve_error = std::make_error_code(std::errc::not_enough_memory);
+            post_settle();
             return;
         }
         ex::start(*resolving.state);
