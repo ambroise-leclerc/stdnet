@@ -43,6 +43,11 @@ if(NOT STDNET_TLS_ENGINE STREQUAL "none")
         target_link_libraries(stdnet_tls_engine_tests PRIVATE stdnet_mbedtls)
         target_compile_definitions(stdnet_tls_engine_tests PRIVATE STDNET_TEST_MBEDTLS)
     endif()
+    if(WIN32)
+        # The Schannel engine is tested on every Windows build (#43); MSVC links through the
+        # header's pragmas, other toolchains need the libraries named.
+        target_link_libraries(stdnet_tls_engine_tests PRIVATE secur32 crypt32)
+    endif()
     add_test(NAME stdnet_tls_engine_tests COMMAND stdnet_tls_engine_tests)
 
     # Interoperability with OpenSSL, through the TAPS layer and through tls::stream.
