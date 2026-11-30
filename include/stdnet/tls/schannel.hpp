@@ -451,7 +451,8 @@ private:
     // The handshake is verified: ALPN, the server's chain, the trust policy.
     void finish_handshake(const SecBuffer& last_flight) noexcept {
         if (QueryContextAttributesW(&context_, SECPKG_ATTR_STREAM_SIZES, &sizes_) != SEC_E_OK) return fail(errc::internal_error);
-        // What was negotiated (#45): the IANA suite, and for an (EC)DHE exchange the named group.
+        // What was negotiated (#45): the version and the IANA suite. Schannel does not report the
+        // key exchange group (dwKeyType is the certificate's key type): none.
         SecPkgContext_CipherInfo info{};
         info.dwVersion = SECPKGCONTEXT_CIPHERINFO_V1;
         if (QueryContextAttributesW(&context_, SECPKG_ATTR_CIPHER_INFO, &info) == SEC_E_OK) {
@@ -459,7 +460,6 @@ private:
                                   : (info.dwProtocol & SP_PROT_TLS1_2_CLIENT) ? protocol_version::tls1_2
                                                                                : protocol_version::none;
             negotiated_.suite = static_cast<cipher_suite>(info.dwCipherSuite & 0xffff);
-            negotiated_.group = static_cast<named_group>(info.dwKeyType & 0xffff);
         }
         SecPkgContext_ApplicationProtocol protocol{};
         if (QueryContextAttributesW(&context_, SECPKG_ATTR_APPLICATION_PROTOCOL, &protocol) == SEC_E_OK &&

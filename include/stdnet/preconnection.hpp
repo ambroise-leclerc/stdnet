@@ -365,7 +365,7 @@ public:
         return {};
     }
     // What the handshake negotiated (#45); none on a cleartext connection, and none for what the
-    // engine cannot tell (the group with mbedTLS).
+    // engine cannot tell (the group with mbedTLS and Schannel).
     tls::protocol_version negotiated_version() const noexcept {
 #if defined(STDNET_LIB_TLS)
         if (auto* t = std::get_if<2>(&sock_)) return t->negotiated_version();

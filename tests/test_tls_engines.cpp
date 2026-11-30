@@ -490,6 +490,42 @@ TEST("tls engines openssl -> openssl: TLS 1.2 when both allow only it, suites an
     CHECK(transfer(client, server, "twelve") == "twelve");
     CHECK(transfer(server, client, "back") == "back");
 }
+TEST("tls engines openssl -> openssl: with TLS 1.2 allowed, the suites restrict TLS 1.2 too (#45)") {
+    constexpr auto ecdhe_ecdsa_aes128_gcm = static_cast<tls::cipher_suite>(0xc02b); // a TLS 1.2 suite
+    auto cc = client_config();
+    auto sc = server_config();
+    cc->protocols = sc->protocols = {tls::protocol_version::tls1_3, tls::protocol_version::tls1_2};
+    cc->cipher_suites = {ecdhe_ecdsa_aes128_gcm}; // no TLS 1.3 suite: TLS 1.3 is disabled
+    REQUIRE(tls::openssl_engine::supports(*cc));
+    tls::openssl_engine client(cc);
+    tls::openssl_engine server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(client.negotiated_version() == tls::protocol_version::tls1_2);
+    CHECK(client.negotiated_cipher_suite() == ecdhe_ecdsa_aes128_gcm);
+    // A TLS 1.2 suite that is not allowed is not negotiated: AES-256 only against AES-128 only.
+    auto other = server_config();
+    other->protocols = {tls::protocol_version::tls1_2};
+    other->cipher_suites = {static_cast<tls::cipher_suite>(0xc02c)};
+    tls::openssl_engine client2(cc);
+    tls::openssl_engine server2(other);
+    client2.set_role(tls::role::client);
+    server2.set_role(tls::role::server);
+    pump(client2, server2);
+    CHECK(client2.failed() && server2.failed());
+    // Unknown to OpenSSL, or a TLS 1.2 suite while only TLS 1.3 is allowed: refused by supports().
+    auto unknown = client_config();
+    unknown->cipher_suites = {static_cast<tls::cipher_suite>(0xfefe)};
+    CHECK(!tls::openssl_engine::supports(*unknown));
+    auto only13 = client_config();
+    only13->cipher_suites = {ecdhe_ecdsa_aes128_gcm};
+    CHECK(!tls::openssl_engine::supports(*only13));
+    auto group = client_config();
+    group->groups = {static_cast<tls::named_group>(0xfefe)};
+    CHECK(!tls::openssl_engine::supports(*group));
+}
 TEST("tls engines openssl -> openssl: suites with nothing in common fail the handshake (#45)") {
     auto cc = client_config();
     auto sc = server_config();

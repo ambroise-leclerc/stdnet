@@ -158,6 +158,56 @@ bool openssl_list(const std::vector<T>& values, Name name, std::string& out) {
     return true;
 }
 
+// Applies the allowed protocols, cipher suites, groups and signature schemes (#45) to an SSL
+// object; false if OpenSSL cannot honour them. With TLS 1.2 allowed, the suites restrict both
+// versions: TLS 1.3 suites (0x13xx) through SSL_set_ciphersuites, TLS 1.2 ones (any other IANA
+// code point, found with SSL_CIPHER_find) through SSL_set_cipher_list; a version left without an
+// allowed suite is disabled, and the configuration fails if no version remains.
+inline bool openssl_restrict(SSL* ssl, const engine_config& c) noexcept {
+    const auto& versions = c.protocols;
+    bool v12 = std::ranges::find(versions, protocol_version::tls1_2) != versions.end();
+    bool v13 = versions.empty() || std::ranges::find(versions, protocol_version::tls1_3) != versions.end();
+    std::string list;
+    try {
+        if (!c.cipher_suites.empty()) {
+            std::string tls13, tls12;
+            for (const auto s : c.cipher_suites) {
+                const auto code = static_cast<unsigned>(s);
+                if ((code >> 8) == 0x13) {
+                    if (name(s).empty()) return false;
+                    if (!tls13.empty()) tls13 += ':';
+                    tls13 += name(s);
+                } else {
+                    const unsigned char bytes[2] = {static_cast<unsigned char>(code >> 8), static_cast<unsigned char>(code)};
+                    const SSL_CIPHER* cipher = SSL_CIPHER_find(ssl, bytes);
+                    if (!cipher) return false; // unknown to this OpenSSL
+                    if (!tls12.empty()) tls12 += ':';
+                    tls12 += SSL_CIPHER_get_name(cipher);
+                }
+            }
+            if (SSL_set_ciphersuites(ssl, tls13.c_str()) != 1) return false; // "" disables TLS 1.3 suites
+            if (tls13.empty()) v13 = false;
+            if (tls12.empty()) v12 = false;
+            else if (v12 && SSL_set_cipher_list(ssl, tls12.c_str()) != 1) return false;
+        }
+        if (!v12 && !v13) return false;
+        if (SSL_set_min_proto_version(ssl, v12 ? TLS1_2_VERSION : TLS1_3_VERSION) != 1 ||
+            SSL_set_max_proto_version(ssl, v13 ? TLS1_3_VERSION : TLS1_2_VERSION) != 1)
+            return false;
+        if (!c.groups.empty()) {
+            if (!openssl_list(c.groups, &openssl_group_name, list) || SSL_set1_groups_list(ssl, list.c_str()) != 1) return false;
+        }
+        if (!c.signature_algorithms.empty()) {
+            if (!openssl_list(c.signature_algorithms, [](tls::signature_scheme s) { return name(s); }, list) ||
+                SSL_set1_sigalgs_list(ssl, list.c_str()) != 1)
+                return false;
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace detail
 
 class openssl_engine {
@@ -176,12 +226,19 @@ public:
     // A pin, a trust-verification sender, or a name to validate with the Web PKI.
     // TLS 1.3 and 1.2; the suites, groups and signature schemes OpenSSL names (#45). A group or a
     // scheme this OpenSSL build lacks (ML-KEM before 3.5) fails at set_role.
+    // Probed on a throwaway SSL object, so that what this OpenSSL build lacks (a group, a scheme,
+    // a suite) is found by select(), before connecting.
     static bool supports(const engine_config& c) noexcept {
         const auto known_version = [](protocol_version v) { return v == protocol_version::tls1_2 || v == protocol_version::tls1_3; };
-        return (c.protocols.empty() || std::ranges::any_of(c.protocols, known_version)) &&
-               std::ranges::all_of(c.cipher_suites, [](cipher_suite s) { return !name(s).empty(); }) &&
-               std::ranges::all_of(c.groups, [](named_group g) { return !detail::openssl_group_name(g).empty(); }) &&
-               std::ranges::all_of(c.signature_algorithms, [](signature_scheme s) { return !name(s).empty(); });
+        if (!c.protocols.empty() && !std::ranges::any_of(c.protocols, known_version)) return false;
+        if (c.protocols.empty() && c.cipher_suites.empty() && c.groups.empty() && c.signature_algorithms.empty()) return true;
+        SSL_CTX* ctx = SSL_CTX_new(TLS_method());
+        SSL* ssl = ctx ? SSL_new(ctx) : nullptr;
+        const bool ok = ssl && detail::openssl_restrict(ssl, c);
+        if (ssl) SSL_free(ssl);
+        if (ctx) SSL_CTX_free(ctx);
+        ERR_clear_error();
+        return ok;
     }
 
     static bool can_authenticate_server(const engine_config& c) noexcept {
@@ -352,18 +409,14 @@ private:
         ERR_clear_error();
         ctx_ = SSL_CTX_new(TLS_method());
         if (!ctx_) return false;
-        // TLS 1.3 only, unless TLS 1.2 is allowed explicitly (#45).
-        const auto& versions = config_->protocols;
-        const bool v12 = std::ranges::find(versions, protocol_version::tls1_2) != versions.end();
-        const bool v13 = versions.empty() || std::ranges::find(versions, protocol_version::tls1_3) != versions.end();
-        SSL_CTX_set_min_proto_version(ctx_, v12 ? TLS1_2_VERSION : TLS1_3_VERSION);
-        SSL_CTX_set_max_proto_version(ctx_, v13 ? TLS1_3_VERSION : TLS1_2_VERSION);
+        // TLS 1.3 only, unless TLS 1.2 is allowed explicitly (#45): set on the SSL object below.
         SSL_CTX_set_options(ctx_, SSL_OP_NO_RENEGOTIATION); // TLS 1.2: no renegotiation
         SSL_CTX_set_session_cache_mode(ctx_, SSL_SESS_CACHE_OFF);
         SSL_CTX_set_num_tickets(ctx_, 0); // no resumption
         ssl_ = SSL_new(ctx_);
         if (!ssl_) return false;
-        if (!restrict()) return fail(errc::unsupported_parameters), false;
+        if (!detail::openssl_restrict(ssl_, *config_)) return fail(errc::unsupported_parameters), false;
+        ERR_clear_error();
         rbio_ = BIO_new(BIO_s_mem());
         wbio_ = BIO_new(BIO_s_mem());
         if (!rbio_ || !wbio_) {
@@ -423,32 +476,6 @@ private:
         SSL_set_verify(ssl_, SSL_VERIFY_PEER, nullptr);
         SSL_CTX_set_cert_verify_callback(ctx_, &openssl_engine::verify_certificate, nullptr);
         SSL_set_connect_state(ssl_);
-        return true;
-    }
-
-    // The allowed cipher suites, groups and signature schemes (#45), in order of preference.
-    bool restrict() noexcept {
-        std::string list;
-        try {
-            if (!config_->cipher_suites.empty()) {
-                if (!detail::openssl_list(config_->cipher_suites, [](cipher_suite s) { return name(s); }, list) ||
-                    SSL_set_ciphersuites(ssl_, list.c_str()) != 1)
-                    return false;
-            }
-            if (!config_->groups.empty()) {
-                if (!detail::openssl_list(config_->groups, &detail::openssl_group_name, list) ||
-                    SSL_set1_groups_list(ssl_, list.c_str()) != 1)
-                    return false;
-            }
-            if (!config_->signature_algorithms.empty()) {
-                if (!detail::openssl_list(config_->signature_algorithms, [](signature_scheme s) { return name(s); }, list) ||
-                    SSL_set1_sigalgs_list(ssl_, list.c_str()) != 1)
-                    return false;
-            }
-        } catch (...) {
-            return false;
-        }
-        ERR_clear_error();
         return true;
     }
 

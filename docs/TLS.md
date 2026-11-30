@@ -93,12 +93,12 @@ of the TAPS layer.
   `error::not_supported` in `preconnection::select()`, `initiate` and `listen` (and
   `tls::errc::unsupported_parameters` from an engine driven directly): never a silent widening.
   `connection` and `tls::stream` report `negotiated_version()`, `negotiated_cipher_suite()` and
-  `negotiated_group()` (`none` when the engine cannot tell: the group with mbedTLS).
+  `negotiated_group()` (`none` when the engine cannot tell: the group with mbedTLS and Schannel).
 
   | Engine | Protocols | Suites, groups, signature schemes |
   |---|---|---|
   | built-in | TLS 1.3 | its single suite, group and scheme must be allowed |
-  | OpenSSL | TLS 1.3, and TLS 1.2 when allowed explicitly | any OpenSSL names (ML-KEM hybrids from OpenSSL 3.5) |
+  | OpenSSL | TLS 1.3, and TLS 1.2 when allowed explicitly | what this OpenSSL build has (probed by `supports`; ML-KEM hybrids from OpenSSL 3.5); with TLS 1.2, the suites restrict both versions (TLS 1.2 ones by IANA code point), and a version left without a suite is disabled |
   | mbedTLS | TLS 1.3 | the TLS 1.3 suites; secp256r1/384r1/521r1, x25519, x448; no EdDSA |
   | Schannel | TLS 1.3, and TLS 1.2 when allowed explicitly | not restrictable (the system's policy): refused |
 
