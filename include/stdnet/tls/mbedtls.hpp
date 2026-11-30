@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-// [net.tls.mbedtls_engine] -- a TLS engine on mbedTLS 3.6 (#33 phase 3), the TLS library of
-// ESP-IDF (ESP-TLS) and of most Cortex-M SDKs. This is the spike of #33: it runs and is tested on
-// hosted Linux (the distribution's mbedTLS); its footprint on RP2040 and ESP32 is measured with
-// the target SDKs (docs/TLS.md, "Footprint").
+// [net.tls.mbedtls_engine] -- a TLS engine on mbedTLS 3.6 LTS (#33 phase 3, #54), the TLS library
+// of ESP-IDF (ESP-TLS) and of most Cortex-M SDKs. Supported and tested in CI: mbedTLS 3.6.3 to
+// 3.6.8 (the 3.6 LTS line). 3.6.0 lacks the NewSessionTicket signal that resumption uses (#46);
+// the servers of 3.6.1 and 3.6.2 fail on a client's ECDSA certificate (internal_error); 3.6.3 is
+// also the security release of the hostname check (CVE-2025-27809). Two members it reads are private to mbedTLS (MBEDTLS_PRIVATE): the
+// handshake state, to pause the client between the server's Finished and its own flight for the
+// trust-verification sender, and the last record, for the description of a received alert;
+// mbedTLS 3.6 has no public accessor for either. Hence the version range below: a new mbedTLS
+// line is supported once it is tested.
 //
 // It models tls::engine through mbedTLS's I/O callbacks, which only move bytes between the
 // engine's staging buffers and the SSL context: the adaptors move the records. What it adds to
@@ -38,8 +43,8 @@
 #include <string>
 #include <vector>
 
-#if MBEDTLS_VERSION_NUMBER < 0x03060000 || !defined(MBEDTLS_SSL_PROTO_TLS1_3)
-#error "the mbedTLS engine needs mbedTLS 3.6 or later with MBEDTLS_SSL_PROTO_TLS1_3"
+#if MBEDTLS_VERSION_NUMBER < 0x03060300 || MBEDTLS_VERSION_NUMBER >= 0x03070000 || !defined(MBEDTLS_SSL_PROTO_TLS1_3)
+#error "the mbedTLS engine needs mbedTLS 3.6.3 or a later 3.6 (the LTS line; 3.6.3 to 3.6.8 tested) with MBEDTLS_SSL_PROTO_TLS1_3"
 #endif
 
 namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls {
