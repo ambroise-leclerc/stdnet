@@ -799,7 +799,7 @@ private:
             }
         }
         if (psk_index < 0 && !id) // a PSK-only server and no PSK agreed, or a name it has no identity for
-            return fail(!hello.server_name.empty() && !config_->identities.empty() ? errc::unrecognized_name : errc::handshake_failure);
+            return fail(!config_->identities.empty() ? errc::unrecognized_name : errc::handshake_failure); // a name, or none, not served
         resumed_ = psk_index >= 0;
         // Tickets only for the modes the client listed (RFC 8446 §4.2.9), and not when client
         // certificates are asked for (#48).

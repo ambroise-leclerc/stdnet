@@ -506,6 +506,14 @@ void sni_identities() {
         auto [c, s] = run("unknown.example", "/cert.pem", true); // the default identity
         CHECK(c->handshake_complete() && s->handshake_complete());
     }
+    {
+        auto [c, s] = run("127.0.0.1", "/cert.pem", false); // no server_name, no default identity
+        CHECK(s->failed() && s->error() == tls::errc::unrecognized_name);
+    }
+    {
+        auto [c, s] = run("127.0.0.1", "/cert.pem", true); // no server_name: the default identity
+        CHECK(c->handshake_complete() && s->handshake_complete());
+    }
 }
 
 template <class C, class S>
