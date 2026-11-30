@@ -196,6 +196,12 @@ public:
                std::ranges::all_of(c.groups, group) && std::ranges::all_of(c.signature_algorithms, scheme) && !c.identity_challenge;
     }
 
+    // Client certificates (#48): pins, the trust-verification sender, or trust anchors.
+    static bool can_authenticate_client(const engine_config& c) noexcept {
+        return c.client_auth == client_authentication::none || !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) ||
+               !c.trust_anchors.empty();
+    }
+
     static bool can_authenticate_server(const engine_config& c) noexcept {
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) ||
                (!c.trust_anchors.empty() && !detail::web_pki_name(c.server_name).empty()) || static_cast<bool>(c.psk);
@@ -441,7 +447,24 @@ private:
                 fail(errc::invalid_credentials);
                 return e;
             }
-            mbedtls_ssl_conf_authmode(&conf_, MBEDTLS_SSL_VERIFY_NONE);
+            if (config_->client_auth == client_authentication::none) {
+                mbedtls_ssl_conf_authmode(&conf_, MBEDTLS_SSL_VERIFY_NONE);
+            } else { // a client certificate (#48): the chain against the anchors, or pins and the sender
+                web_pki_ = config_->pinned_certificates.empty() && !config_->verify_trust;
+                if (web_pki_) {
+                    for (const auto& anchor : config_->trust_anchors) {
+                        const auto der = anchor.der();
+                        if (mbedtls_x509_crt_parse_der(&anchors_, reinterpret_cast<const unsigned char*>(der.data()), der.size()) != 0) {
+                            fail(errc::invalid_credentials);
+                            return MBEDTLS_ERR_X509_INVALID_FORMAT;
+                        }
+                    }
+                    mbedtls_ssl_conf_ca_chain(&conf_, &anchors_, nullptr);
+                }
+                // OPTIONAL: the outcome is checked once the handshake is over (a missing certificate,
+                // the chain's verification), REQUIRED would need anchors even with pins.
+                mbedtls_ssl_conf_authmode(&conf_, MBEDTLS_SSL_VERIFY_OPTIONAL);
+            }
         } else {
             // Web PKI when nothing else authenticates the server; a client with an external PSK and
             // no anchors or no name relies on the PSK alone (#46): a certificate is then refused.
@@ -463,6 +486,8 @@ private:
             }
         }
         if (int e = mbedtls_ssl_setup(&ssl_, &conf_)) return e;
+        if (role_ == tls::role::server && config_->client_auth != client_authentication::none)
+            mbedtls_ssl_set_verify(&ssl_, &mbedtls_engine::verify_certificate, this);
         if (role_ == tls::role::client) {
             mbedtls_ssl_set_verify(&ssl_, &mbedtls_engine::verify_certificate, this);
             const auto name = detail::web_pki_name(config_->server_name);
@@ -562,6 +587,21 @@ private:
                         chain_.assign(1, chain_der_[0]);
                     } catch (...) {
                     }
+                }
+            }
+            // A server that asked for a client certificate (#48): the outcome, then the sender.
+            if (role_ == tls::role::server && config_->client_auth != client_authentication::none && !resumed_ && !trusted_) {
+                if (chain_.empty()) {
+                    if (config_->client_auth == client_authentication::require) {
+                        mbedtls_ssl_send_alert_message(&ssl_, MBEDTLS_SSL_ALERT_LEVEL_FATAL, MBEDTLS_SSL_ALERT_MSG_CERT_REQUIRED);
+                        return fail(errc::certificate_required);
+                    }
+                } else if (web_pki_ && mbedtls_ssl_get_verify_result(&ssl_) != 0) {
+                    mbedtls_ssl_send_alert_message(&ssl_, MBEDTLS_SSL_ALERT_LEVEL_FATAL, MBEDTLS_SSL_ALERT_MSG_BAD_CERT);
+                    return fail(errc::bad_certificate);
+                } else if (config_->verify_trust) {
+                    state_ = state::wait_trust;
+                    return;
                 }
             }
             state_ = state::established;

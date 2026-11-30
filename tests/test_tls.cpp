@@ -1354,3 +1354,62 @@ TEST("taps: session resumption and an external PSK through the security paramete
     psk_listener.reset();
     ctx.run_for(std::chrono::milliseconds(200));
 }
+
+TEST("taps: a listener that requires client certificates (#48)") {
+    stdnet::io_context ctx;
+    using namespace std::chrono_literals;
+    const auto loopback = stdnet::local_endpoint().with_address(stdnet::ip::address_v4::loopback());
+    const auto pin = tls::certificate::from_pem(read_file(fixtures + "/cert.pem"));
+    const auto client_cert = tls::certificate::from_pem(read_file(fixtures + "/other-cert.pem"));
+    const auto client_id = tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
+    auto owned = std::make_unique<stdnet::listener>(
+        ctx, stdnet::preconnection(loopback, {},
+                                   stdnet::security_parameters{}
+                                       .local_identity(test_identity())
+                                       .client_authentication(tls::client_authentication::require)
+                                       .pinned_client_certificate({client_cert})
+                                       .handshake_timeout(5s)));
+    const auto remote = stdnet::remote_endpoint().with_hostname("localhost").with_port(owned->local_port());
+    {
+        test::running accepted(stdnet::async_accept(*owned));
+        auto sp = stdnet::security_parameters{}.pinned_server_certificate({pin}).local_identity(client_id);
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(), stdnet::preconnection(remote, {}, sp)));
+        REQUIRE(r.value);
+        REQUIRE(test::drive_until(ctx, [&] { return accepted.out.done; }));
+        REQUIRE(accepted.out.value);
+        auto& s = std::get<0>(*accepted.out.value);
+        CHECK(std::ranges::equal(s.peer_certificate(), client_cert.der())); // the client's certificate
+        char buf[8] = {};
+        test::running receive(stdnet::async_receive(s, stdnet::buffer(buf)));
+        CHECK(test::run(ctx, stdnet::async_send(std::get<0>(*r.value), stdnet::buffer(std::string_view("hi")))).value.has_value());
+        REQUIRE(test::drive_until(ctx, [&] { return receive.out.done; }));
+        CHECK(receive.out.value && std::string_view(buf, std::get<0>(*receive.out.value)) == "hi");
+    }
+    {
+        // No certificate: the listener drops the connection, async_accept waits for another one,
+        // and the client learns it from the server's alert.
+        test::running accepted(stdnet::async_accept(*owned));
+        auto sp = stdnet::security_parameters{}.pinned_server_certificate({pin});
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(), stdnet::preconnection(remote, {}, sp)));
+        if (r.value) {
+            char buf[8];
+            auto failed = test::run(ctx, stdnet::async_receive(std::get<0>(*r.value), stdnet::buffer(buf)));
+            CHECK(failed.error.has_value());
+        }
+        CHECK(!test::drive_until(ctx, [&] { return accepted.out.done; }, 300ms));
+        accepted.stop.request_stop();
+        test::drive_until(ctx, [&] { return accepted.out.done; });
+    }
+    {
+        // Asking for client certificates with nothing to check them: refused.
+        std::error_code ec;
+        stdnet::listener refused(ctx, stdnet::preconnection(loopback, {},
+                                                            stdnet::security_parameters{}
+                                                                .local_identity(test_identity())
+                                                                .client_authentication(tls::client_authentication::request)),
+                                 ec);
+        CHECK(ec == tls::errc::no_trust_policy);
+    }
+    owned.reset();
+    ctx.run_for(std::chrono::milliseconds(200));
+}

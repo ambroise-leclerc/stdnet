@@ -136,7 +136,8 @@ may carry several of them.
 **Server.** The server's ALPN order wins; an offer with no common protocol gets
 `no_application_protocol`. SNI is ignored. With a session cache it issues one ticket per handshake
 and resumes the sessions of its tickets (see [Resumption](#resumption-and-external-psk)); no 0-RTT
-(offered early data is skipped, up to 64 KiB), no client certificates.
+(offered early data is skipped, up to 64 KiB). It asks for client certificates when configured
+(see [Client certificates](#client-certificates)).
 
 **Client.** It offers only the suite, group and signature scheme above, so it talks to servers
 with an ECDSA P-256 certificate that accept ChaCha20-Poly1305 (an RSA-only server fails with
@@ -335,7 +336,33 @@ auto sp2 = net::security_parameters{}.pinned_server_certificate({pin}).identity_
 | mbedTLS | yes | no: `not_supported` (mbedTLS takes the certificate before the handshake) |
 | Schannel | no: `not_supported` | no |
 
-Servers request and verify client certificates with #48.
+**On a listener** (#48):
+
+```cpp
+auto sp = net::security_parameters{}.local_identity(id)
+              .client_authentication(net::tls::client_authentication::require)   // or request
+              .pinned_client_certificate({device_cert});                         // or trust_verification, trust_anchors
+net::connection c = co_await net::async_accept(listener);
+auto der = c.peer_certificate();                                                 // the client's leaf
+```
+
+* `request` asks for a certificate and accepts an empty Certificate; `require` fails the
+  handshake with `certificate_required` without one. Not on a resumed (PSK) handshake.
+* The certificate is authenticated as a client authenticates a server: the client proves it holds
+  the key (CertificateVerify), then `pinned_client_certificate` (its public key), the
+  trust-verification sender (given the client's chain; asked before the connection is delivered),
+  or `trust_anchors` (OpenSSL, mbedTLS: the chain validated for client authentication, without a
+  name). With none of them `listen()` fails with `no_trust_policy` (the concept's
+  `can_authenticate_client(config)`).
+* A failed client authentication drops that connection only, like any failed handshake in the
+  listener; `connection::peer_certificate()` on an accepted connection is the client's leaf.
+
+| Engine | Request / require | Pins, sender | Trust anchors |
+|---|---|---|---|
+| built-in | yes (it asks for `ecdsa_secp256r1_sha256`) | yes | no (no path validation) |
+| OpenSSL | yes | yes | yes (`X509_PURPOSE_SSL_CLIENT`) |
+| mbedTLS | yes | yes | yes |
+| Schannel | no server role | | |
 
 ## Resumption and external PSK
 
@@ -491,7 +518,6 @@ cleartext.
 
 ## Not implemented yet
 
-* Asking for a client certificate on a server (#48).
 * 0-RTT (early data): no replay protection; it would need an application-level opt-in.
 * Web PKI in the built-in engine (path building, names, dates): by design, it is the job of the
   OpenSSL and mbedTLS engines (and of the trust-verification sender for custom policies).

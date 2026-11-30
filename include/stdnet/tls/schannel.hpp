@@ -139,6 +139,9 @@ public:
                c.groups.empty() && c.signature_algorithms.empty() && !c.psk && !c.identity && !c.identity_challenge; // no client certificate (#47)
     }
 
+    // No server role: a configuration asking for client certificates is refused (#48).
+    static bool can_authenticate_client(const engine_config& c) noexcept { return c.client_auth == client_authentication::none; }
+
     static bool can_authenticate_server(const engine_config& c) noexcept {
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || !detail::web_pki_name(c.server_name).empty();
     }

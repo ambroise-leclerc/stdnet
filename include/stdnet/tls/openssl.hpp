@@ -244,6 +244,13 @@ public:
         return ok;
     }
 
+    // Client certificates (#48): pins, the trust-verification sender, or trust anchors (the chain
+    // validated for client authentication, without a name).
+    static bool can_authenticate_client(const engine_config& c) noexcept {
+        return c.client_auth == client_authentication::none || !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) ||
+               !c.trust_anchors.empty();
+    }
+
     static bool can_authenticate_server(const engine_config& c) noexcept {
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || !detail::web_pki_name(c.server_name).empty() ||
                static_cast<bool>(c.psk);
@@ -481,7 +488,21 @@ private:
                 fail(errc::invalid_credentials);
                 return false;
             }
-            SSL_set_verify(ssl_, SSL_VERIFY_NONE, nullptr);
+            if (config_->client_auth == client_authentication::none) {
+                SSL_set_verify(ssl_, SSL_VERIFY_NONE, nullptr);
+            } else { // a client certificate (#48), authenticated as a server's would be
+                const bool require = config_->client_auth == client_authentication::require;
+                SSL_set_verify(ssl_, SSL_VERIFY_PEER | (require ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), nullptr);
+                SSL_CTX_set_cert_verify_callback(ctx_, &openssl_engine::verify_certificate, nullptr);
+                web_pki_ = config_->pinned_certificates.empty() && !config_->verify_trust;
+                if (web_pki_) {
+                    X509_STORE* store = X509_STORE_new();
+                    if (!store) return false;
+                    SSL_CTX_set_cert_store(ctx_, store);
+                    if (!detail::add_to_store(store, config_->trust_anchors)) return fail(errc::invalid_credentials), false;
+                    SSL_set_purpose(ssl_, X509_PURPOSE_SSL_CLIENT);
+                }
+            }
             if (!config_->alpn.empty()) SSL_CTX_set_alpn_select_cb(ctx_, &openssl_engine::select_alpn, this);
             SSL_set_accept_state(ssl_);
             return true;
@@ -738,9 +759,16 @@ private:
             alpn_.assign(reinterpret_cast<const char*>(protocol), size);
             // A resumed session or a PSK is authenticated by the key: the sender is not asked again
             // (#46); the session's certificate stays the peer's.
-            if (role_ == tls::role::client && SSL_session_reused(ssl_) == 1) keep_session_chain();
+            if (SSL_session_reused(ssl_) == 1) keep_session_chain();
             if (role_ == tls::role::client && config_->verify_trust && SSL_session_reused(ssl_) != 1 && !trusted_) {
                 state_ = state::wait_trust; // the server proved its key and sent its Finished
+                return;
+            }
+            // A server's sender decides on the client's certificate, if one was sent (#48); what
+            // the server would send meanwhile (its ticket) waits.
+            if (role_ == tls::role::server && config_->client_auth != client_authentication::none && config_->verify_trust &&
+                !chain_.empty() && SSL_session_reused(ssl_) != 1 && !trusted_) {
+                state_ = state::wait_trust;
                 return;
             }
             state_ = state::established;
