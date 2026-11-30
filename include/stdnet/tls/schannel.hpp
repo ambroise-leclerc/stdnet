@@ -459,9 +459,11 @@ private:
         SecPkgContext_CipherInfo info{};
         info.dwVersion = SECPKGCONTEXT_CIPHERINFO_V1;
         if (QueryContextAttributesW(&context_, SECPKG_ATTR_CIPHER_INFO, &info) == SEC_E_OK) {
-            negotiated_.version = (info.dwProtocol & SP_PROT_TLS1_3_CLIENT) ? protocol_version::tls1_3
-                                  : (info.dwProtocol & SP_PROT_TLS1_2_CLIENT) ? protocol_version::tls1_2
-                                                                               : protocol_version::none;
+            // dwProtocol: the wire version (0x0304), or SP_PROT_* flags on some systems.
+            const DWORD p = info.dwProtocol;
+            negotiated_.version = p == 0x0304 || (p & SP_PROT_TLS1_3) ? protocol_version::tls1_3
+                                  : p == 0x0303 || (p & SP_PROT_TLS1_2) ? protocol_version::tls1_2
+                                                                        : protocol_version::none;
             negotiated_.suite = static_cast<cipher_suite>(info.dwCipherSuite & 0xffff);
         }
         SecPkgContext_ApplicationProtocol protocol{};
