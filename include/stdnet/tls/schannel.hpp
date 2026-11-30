@@ -504,6 +504,11 @@ private:
     // Decrypts the next record in place, when no decrypted data waits for the application.
     void decrypt() noexcept {
         while (state_ == state::established && app_size_ == 0 && !peer_closed_ && in_end_ != 0) {
+            // A post-handshake exchange that needed more bytes resumes first (#43 review).
+            if (post_handshake_) {
+                if (!post_handshake()) return;
+                continue;
+            }
             std::array<SecBuffer, 4> buffers{{
                 {static_cast<unsigned long>(in_end_), SECBUFFER_DATA, in_->data()},
                 {0, SECBUFFER_EMPTY, nullptr},
@@ -527,7 +532,11 @@ private:
             if (status == SEC_I_RENEGOTIATE) {
                 // TLS 1.3 post-handshake messages (NewSessionTicket, KeyUpdate): Schannel takes
                 // them through InitializeSecurityContext, with the bytes that follow.
-                if (!post_handshake(extra)) return;
+                const std::size_t size = extra ? extra->cbBuffer : 0;
+                std::memmove(in_->data(), in_->data() + in_end_ - size, size);
+                in_end_ = size;
+                post_handshake_ = true;
+                if (!post_handshake()) return;
                 continue;
             }
             if (status != SEC_E_OK) return fail(detail::schannel_alert(status));
@@ -547,10 +556,9 @@ private:
         }
     }
 
-    bool post_handshake(const SecBuffer* extra) noexcept {
-        const std::size_t size = extra ? extra->cbBuffer : 0;
-        std::memmove(in_->data(), in_->data() + in_end_ - size, size);
-        in_end_ = size;
+    // Feeds the input buffer to InitializeSecurityContext while a post-handshake exchange is under
+    // way. Returns true when records remain to decrypt.
+    bool post_handshake() noexcept {
         std::array<SecBuffer, 2> input{{{static_cast<unsigned long>(in_end_), SECBUFFER_TOKEN, in_->data()}, {0, SECBUFFER_EMPTY, nullptr}}};
         SecBufferDesc input_desc{SECBUFFER_VERSION, 2, input.data()};
         std::array<SecBuffer, 2> output{{{0, SECBUFFER_TOKEN, nullptr}, {0, SECBUFFER_ALERT, nullptr}}};
@@ -563,7 +571,9 @@ private:
             fail(detail::schannel_alert(status));
             return false;
         }
-        if (status != SEC_E_INCOMPLETE_MESSAGE) keep_extra(input[1]);
+        if (status == SEC_E_INCOMPLETE_MESSAGE) return false; // resumed by the next received()
+        post_handshake_ = false;
+        keep_extra(input[1]);
         return in_end_ != 0;
     }
 
@@ -581,6 +591,7 @@ private:
     std::size_t out_begin_ = 0;
     state state_ = state::idle;
     bool role_chosen_ = false, eof_ = false, peer_closed_ = false, close_queued_ = false, close_written_ = false;
+    bool post_handshake_ = false; // InitializeSecurityContext owns the input until the exchange ends
     errc error_ = detail::no_error;
     std::string alpn_;
     std::vector<std::vector<std::byte>> chain_der_;

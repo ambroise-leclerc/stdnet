@@ -97,6 +97,22 @@ void pump(C& client, S& server) {
     }
 }
 
+// Moves bytes both ways, one byte at a time: every message and record arrives in fragments.
+template <class C, class S>
+void pump_bytewise(C& client, S& server) {
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (auto out = drain(client); const auto b : out) {
+            feed(server, std::span(&b, 1));
+            moved = true;
+        }
+        for (auto out = drain(server); const auto b : out) {
+            feed(client, std::span(&b, 1));
+            moved = true;
+        }
+    }
+}
+
 template <class E>
 std::string receive_text(E& e) {
     std::string text;
@@ -212,6 +228,30 @@ void back_pressure() {
     CHECK(pressure);
     CHECK(received == sent);
     CHECK(!sent.empty());
+}
+
+// The handshake and the data, every byte delivered on its own.
+template <class C, class S>
+void fragmented() {
+    C client(client_config({"http/1.1"}));
+    S server(server_config({"http/1.1"}));
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump_bytewise(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    auto room = client.write_buffer();
+    REQUIRE(room.size() >= 5);
+    std::memcpy(room.data(), "hello", 5);
+    client.commit(5);
+    pump_bytewise(client, server);
+    CHECK(receive_text(server) == "hello");
+    room = server.write_buffer();
+    REQUIRE(room.size() >= 5);
+    std::memcpy(room.data(), "world", 5);
+    server.commit(5);
+    pump_bytewise(client, server);
+    CHECK(receive_text(client) == "world");
+    CHECK(!client.failed() && !server.failed());
 }
 
 template <class C, class S>
@@ -335,6 +375,7 @@ bool engine_pair(const char* label) {
     };
     add("handshake, ALPN, data both ways and close_notify", &handshake_data_close<C, S>);
     add("the end of the transport without close_notify is a truncation", &truncation<C, S>);
+    add("the handshake and the data delivered one byte at a time", &fragmented<C, S>);
     add("records committed without draining the output: back pressure, nothing lost", &back_pressure<C, S>);
     add("a pin that does not match is unknown_ca", &wrong_pin<C, S>);
     add("no common ALPN protocol", &no_common_alpn<C, S>);
@@ -348,11 +389,34 @@ STDNET_ENGINE_PAIR(tls::builtin_engine, tls::builtin_engine, "builtin -> builtin
 TEST("tls engines builtin: no trust policy without a pin or a verifier") { no_trust_policy<tls::builtin_engine>(); }
 
 #if defined(STDNET_TEST_OPENSSL)
+// A KeyUpdate(update_requested) from an OpenSSL server, delivered one byte at a time: the client
+// installs the new keys, answers with its own KeyUpdate, and the data flows both ways after it.
+template <class C>
+void key_update_from_openssl() {
+    C client(client_config());
+    tls::openssl_engine server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    REQUIRE(SSL_key_update(server.native_handle(), SSL_KEY_UPDATE_REQUESTED) == 1);
+    auto room = server.write_buffer();
+    REQUIRE(room.size() >= 6);
+    std::memcpy(room.data(), "update", 6);
+    server.commit(6); // the KeyUpdate goes before this record
+    pump_bytewise(client, server);
+    CHECK(receive_text(client) == "update");
+    CHECK(transfer(client, server, "after") == "after"); // with the client's new keys
+    CHECK(transfer(server, client, "again") == "again");
+    CHECK(!client.failed() && !server.failed());
+}
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::openssl_engine, "openssl -> openssl")
 STDNET_ENGINE_PAIR(tls::builtin_engine, tls::openssl_engine, "builtin -> openssl")
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::builtin_engine, "openssl -> builtin")
 TEST("tls engines openssl: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::openssl_engine>(); }
 TEST("tls engines openssl -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::openssl_engine, tls::builtin_engine>(); }
+TEST("tls engines builtin -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::builtin_engine>(); }
+TEST("tls engines openssl -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::openssl_engine>(); }
 TEST("tls engines openssl: the system trust store is the default") { system_store_default<tls::openssl_engine, tls::builtin_engine>(); }
 #endif
 
@@ -386,6 +450,7 @@ TEST("tls engines schannel: the server role is not supported") {
 STDNET_ENGINE_PAIR(tls::schannel_engine, tls::openssl_engine, "schannel -> openssl")
 TEST("tls engines schannel -> openssl: Web PKI with trust anchors and the server's name") { web_pki<tls::schannel_engine, tls::openssl_engine>(); }
 TEST("tls engines schannel: the system trust store is the default") { system_store_default<tls::schannel_engine, tls::openssl_engine>(); }
+TEST("tls engines schannel -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::schannel_engine>(); }
 #endif
 #endif
 
