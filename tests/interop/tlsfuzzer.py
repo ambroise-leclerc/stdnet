@@ -42,8 +42,8 @@ SCRIPTS = {
                             (r"pad_(left|right) \d{5,}", "a Finished padded beyond STDNET_TLS_MAX_HANDSHAKE (16 KiB): decode_error")]},
     "symetric-ciphers": {"expect": [(r"TLS_AES_256_GCM_SHA384|TLS_AES_128_CCM", "AES-256-GCM and the CCM suites are not implemented")]},
     "ecdsa-support": {"expect": [(r"secp384r1|secp521r1|brainpool", "the server's key is P-256: other ECDSA schemes cannot sign")]},
-    "signature-algorithms": {"expect": [(r"\b\d{4,} ", LARGE),
-                                        (r"213 ", "the list holds no ecdsa_secp256r1_sha256, the only scheme the server signs with")]},
+    "signature-algorithms": {"args": ["-n", "0"],  # every case: a random sample of 100 hid one (#53)
+                             "expect": [(r"\b\d{4,} ", LARGE)]},
     "large-number-of-extensions": {"expect": [(r"unassigned extensions", LARGE)]},
     "shuffled-extentions": {"expect": [(r"unassigned extensions", LARGE)]},
     "unrecognised-groups": {"expect": [(r"key_share of size (128|256)|FFDHE range, key_share of size 64", LARGE),
@@ -109,7 +109,10 @@ def main():
         scripts["lengths"] = {}
     if args.scripts:
         scripts = {k: scripts[k] for k in args.scripts.split(",")}
-    fixtures = Path(args.fixtures)
+    fixtures = Path(args.fixtures).resolve()
+    # Absolute paths: the scripts run in the tlsfuzzer checkout, and receive their own path.
+    args.tlsfuzzer = str(Path(args.tlsfuzzer).resolve())
+    args.server = str(Path(args.server).resolve())
     bootstrap = Path(__file__).resolve().with_name("tlsfuzzer_bootstrap.py") # the scripts run in the tlsfuzzer checkout
     server = subprocess.Popen([args.server, str(fixtures / "cert.pem"), str(fixtures / "key.pem"), "taps", "10000", "64",
                                "tickets", f"psk={PSK_IDENTITY}:{PSK_HEX}"],

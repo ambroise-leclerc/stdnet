@@ -58,9 +58,10 @@ ex::task<std::string> exchange(Stream& s, std::string_view alpn, const options& 
     try {
         while (std::size_t n = co_await net::async_receive(s, net::buffer(buf))) out.append(buf, n);
     } catch (const std::system_error& e) {
-        // Public servers often end without close_notify once they have answered: with "-" for the
-        // pin (#53), a truncation after the response is reported, not an error.
-        if (!o.any || e.code() != net::tls::errc::truncated_stream || out.find("HTTP/") == out.npos) throw;
+        // Public servers and some peers' example servers (bssl server -www) end without close_notify
+        // once they have answered: a truncation after the response is reported in the output, for
+        // the caller to judge (#53), not an error.
+        if (e.code() != net::tls::errc::truncated_stream || out.find("HTTP/") == out.npos) throw;
         out += "\n[no close_notify]\n";
     }
     co_return out;
