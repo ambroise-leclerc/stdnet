@@ -80,6 +80,7 @@ inline bool mbedtls_psa_ready() noexcept {
 struct mbedtls_ticket_keys {
     std::mutex mutex;
     mbedtls_ssl_ticket_context context;
+    std::array<unsigned char, 32> binding{}; // the HMAC key that binds a ticket to its server_name (#49)
     bool ready = false;
     mbedtls_ticket_keys() { mbedtls_ssl_ticket_init(&context); }
     ~mbedtls_ticket_keys() { mbedtls_ssl_ticket_free(&context); }
@@ -94,7 +95,8 @@ inline std::shared_ptr<mbedtls_ticket_keys> mbedtls_tickets(session_store& store
     if (!slot) {
         auto keys = std::make_shared<mbedtls_ticket_keys>();
         if (mbedtls_ssl_ticket_setup(&keys->context, &mbedtls_ticket_keys::random, nullptr, MBEDTLS_CIPHER_AES_256_GCM,
-                                     static_cast<std::uint32_t>(store.lifetime.count())) != 0)
+                                     static_cast<std::uint32_t>(store.lifetime.count())) != 0 ||
+            mbedtls_ticket_keys::random(nullptr, keys->binding.data(), keys->binding.size()) != 0)
             return nullptr;
         keys->ready = true;
         slot = keys;
@@ -452,7 +454,8 @@ private:
             if (int e = mbedtls_ssl_conf_alpn_protocols(&conf_, alpn_list_.data())) return e;
         }
         if (role_ == tls::role::server) {
-            if (!config_->identities.empty()) mbedtls_ssl_conf_sni(&conf_, &mbedtls_engine::server_name, this); // #49
+            // Identities by name (#49); the callback also keeps the name for requested_server_name().
+            mbedtls_ssl_conf_sni(&conf_, &mbedtls_engine::server_name, this);
             if (int e = config_->identity ? use_identity(*config_->identity.native()) : 0) {
                 fail(errc::invalid_credentials);
                 return e;
@@ -756,16 +759,35 @@ private:
         mbedtls_ssl_session_free(&session);
     }
 
+    // A ticket is mbedTLS's, followed by HMAC-SHA256(binding key, name digest || ticket) (#49): it
+    // is resumed only under the server_name it was issued for (parsed before the pre_shared_key,
+    // so known here), and only while this listener has an identity for that name.
+    detail::digest ticket_binding(const unsigned char* ticket, std::size_t size) const noexcept {
+        const auto name = detail::name_digest(requested_name_);
+        return detail::hmac(detail::view(reinterpret_cast<const detail::byte*>(tickets_->binding.data()), tickets_->binding.size()),
+                            {name, detail::view(reinterpret_cast<const detail::byte*>(ticket), size)});
+    }
     static int write_ticket(void* self_pointer, const mbedtls_ssl_session* session, unsigned char* start, const unsigned char* end,
                             std::size_t* size, std::uint32_t* lifetime) {
         auto* self = static_cast<mbedtls_engine*>(self_pointer);
+        constexpr std::size_t tag = 32;
+        if (end - start < static_cast<std::ptrdiff_t>(tag)) return MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL;
         std::lock_guard lock(self->tickets_->mutex);
-        return mbedtls_ssl_ticket_write(&self->tickets_->context, session, start, end, size, lifetime);
+        if (int r = mbedtls_ssl_ticket_write(&self->tickets_->context, session, start, end - tag, size, lifetime)) return r;
+        const auto binding = self->ticket_binding(start, *size);
+        std::memcpy(start + *size, binding.data(), tag);
+        *size += tag;
+        return 0;
     }
     static int parse_ticket(void* self_pointer, mbedtls_ssl_session* session, unsigned char* buffer, std::size_t size) {
         auto* self = static_cast<mbedtls_engine*>(self_pointer);
+        constexpr std::size_t tag = 32;
+        if (size <= tag || !detail::select_identity(*self->config_, self->requested_name_)) return MBEDTLS_ERR_SSL_INVALID_MAC;
         std::lock_guard lock(self->tickets_->mutex);
-        const int r = mbedtls_ssl_ticket_parse(&self->tickets_->context, session, buffer, size);
+        const auto binding = self->ticket_binding(buffer, size - tag);
+        if (!detail::equal_secret(binding, detail::view(reinterpret_cast<const detail::byte*>(buffer + size - tag), tag)))
+            return MBEDTLS_ERR_SSL_INVALID_MAC;
+        const int r = mbedtls_ssl_ticket_parse(&self->tickets_->context, session, buffer, size - tag);
         if (r == 0) self->resumed_ = true;
         return r;
     }

@@ -324,11 +324,17 @@ net::listener l(ctx, net::preconnection(local, {}, sp));
 l.renew(new_default_id, {{"api.example.com", new_api_id}});
 ```
 
-* Exact names first, then `*.domain` (one label), case-insensitive, a trailing dot ignored; then
-  the identity without a name. Without it, an unknown name (or no name) fails with
-  `unrecognized_name`.
+* Exact names first, then `*.domain` (one label), case-insensitive, a trailing dot ignored (on the
+  requested name and on the configured ones); then the identity without a name. Without it, an
+  unknown name (or no name) fails with `unrecognized_name`.
 * `connection::requested_server_name()` (and `tls::stream`'s, and the engine's) is the name the
-  client asked for on an accepted connection, the name sent on an initiated one.
+  client asked for on an accepted connection, with one identity as with several; the name sent on
+  an initiated one.
+* A session ticket is bound to the name it was issued for: it is resumed only under that name and
+  while the listener has an identity for it, so a ticket cannot carry a client from one identity
+  to another (or to a name the listener no longer serves) through a shared session cache. The
+  built-in engine keeps the name's digest in the encrypted ticket, OpenSSL in the ticket's
+  application data, mbedTLS in an HMAC appended to its ticket.
 * `listener::renew` swaps the identities for the handshakes that start afterwards; the connections
   already accepted or in progress keep theirs. A selection sender (certificates loaded on demand)
   is not provided: renew the listener when the set changes.

@@ -629,6 +629,76 @@ void no_ticket_across_client_auth() {
     CHECK(!server.resumed());
 }
 
+// A ticket is bound to the server_name it was issued for (#49). The client's cache keys tickets by
+// name, so the test moves the cached session to another name, as a client could: the server must
+// not resume it, whether the other name has another identity or none.
+template <class C, class S>
+void ticket_bound_to_name() {
+    tls::session_cache client_cache, server_cache;
+    const auto server = tls::credentials::from_pem(read_file(fixtures + "/cert.pem"), read_file(fixtures + "/key.pem"));
+    auto sc = std::make_shared<tls::engine_config>();
+    sc->identities = {{"localhost.", server}, {"*.test", client_identity()}}; // a trailing dot is the same name
+    sc->sessions = server_cache.native();
+    const auto connect = [&](const char* name, const char* pin) {
+        auto cc = client_config({}, pin);
+        cc->server_name = name;
+        cc->sessions = client_cache.native();
+        auto c = std::make_unique<C>(cc);
+        auto s = std::make_unique<S>(sc);
+        c->set_role(tls::role::client);
+        s->set_role(tls::role::server);
+        pump(*c, *s);
+        if (c->handshake_complete() && s->handshake_complete()) CHECK(transfer(*s, *c, "t") == "t"); // tickets arrive
+        return std::pair{std::move(c), std::move(s)};
+    };
+    {
+        auto cc = client_config({}, "/cert.pem");
+        cc->sessions = client_cache.native();
+        if (!C::supports(*cc)) return; // a client without session resumption (Schannel)
+    }
+    const auto move_tickets = [&](const char* to) {
+        auto& store = *client_cache.native();
+        std::lock_guard lock(store.mutex);
+        for (auto& session : store.sessions) session.server_name = to;
+    };
+    {
+        auto [c, s] = connect("localhost", "/cert.pem");
+        REQUIRE(c->handshake_complete() && s->handshake_complete());
+        CHECK(s->requested_server_name() == "localhost");
+    }
+    {
+        auto [c, s] = connect("localhost", "/cert.pem"); // same name: resumed
+        REQUIRE(c->handshake_complete() && s->handshake_complete());
+        CHECK(c->resumed() && s->resumed());
+    }
+    if (client_cache.size() == 0) return;
+    move_tickets("other.test");
+    {
+        auto [c, s] = connect("other.test", "/other-cert.pem"); // another identity: a full handshake with it
+        CHECK(!s->resumed());
+        CHECK(c->handshake_complete() && s->handshake_complete());
+    }
+    move_tickets("unknown.example");
+    {
+        auto [c, s] = connect("unknown.example", "/cert.pem"); // no identity for it: refused
+        CHECK(!s->resumed() && !s->handshake_complete());
+    }
+}
+
+// A listener with a single identity still reports the client's server_name (#49).
+template <class C, class S>
+void server_name_with_default_identity() {
+    auto cc = client_config();
+    C client(cc);
+    S server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(server.requested_server_name() == client.requested_server_name());
+    CHECK(!server.requested_server_name().empty());
+}
+
 } // namespace
 
 // Registers the tests of one client engine against one server engine.
@@ -648,6 +718,8 @@ bool engine_pair(const char* label) {
     add("a pin that does not match is unknown_ca", &wrong_pin<C, S>);
     add("no common ALPN protocol", &no_common_alpn<C, S>);
     add("the trust decision accepts or rejects the server", &trust_decision<C, S>);
+    add("a ticket is resumed only under the server_name it was issued for (#49)", &ticket_bound_to_name<C, S>);
+    add("a single identity still reports the client's server_name (#49)", &server_name_with_default_identity<C, S>);
     add("a ticket from a listener without client authentication does not skip it (#48)", &no_ticket_across_client_auth<C, S>);
     return true;
 }

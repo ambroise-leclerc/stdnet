@@ -139,17 +139,35 @@ inline bool iequal(std::string_view a, std::string_view b) noexcept {
 }
 // The identity a server presents to a client asking for `requested` (#49): an exact name first,
 // then a wildcard ("*.domain" for one label), else the default identity; null if none.
+// A DNS name without its trailing dot (an absolute name is the same name).
+inline std::string_view without_root(std::string_view name) noexcept {
+    if (name.ends_with('.')) name.remove_suffix(1);
+    return name;
+}
 inline const credentials* select_identity(const engine_config& c, std::string_view requested) noexcept {
-    if (requested.ends_with('.')) requested.remove_suffix(1);
+    requested = without_root(requested);
     if (!requested.empty()) {
         for (const auto& n : c.identities)
-            if (n.identity && iequal(n.server_name, requested)) return &n.identity;
+            if (n.identity && iequal(without_root(n.server_name), requested)) return &n.identity;
         if (const auto dot = requested.find('.'); dot != requested.npos && dot != 0)
-            for (const auto& n : c.identities)
-                if (n.identity && n.server_name.starts_with("*.") && iequal(std::string_view(n.server_name).substr(1), requested.substr(dot)))
+            for (const auto& n : c.identities) {
+                const auto configured = without_root(n.server_name);
+                if (n.identity && configured.starts_with("*.") && iequal(configured.substr(1), requested.substr(dot)))
                     return &n.identity;
+            }
     }
     return c.identity ? &c.identity : nullptr;
+}
+// The name a ticket is bound to (#49): SHA-256 of the requested server_name, ASCII lower case and
+// without its trailing dot (empty without server_name). A ticket is resumed only under the same
+// name, so a name served by another identity, or by none, never inherits its session.
+inline digest name_digest(std::string_view name) noexcept {
+    sha256 h;
+    for (const char c : without_root(name)) {
+        const std::array<byte, 1> b{static_cast<byte>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c)};
+        h.update(b);
+    }
+    return h.result();
 }
 inline bool has_identity(const engine_config& c) noexcept {
     return c.identity || std::ranges::any_of(c.identities, [](const named_identity& n) { return static_cast<bool>(n.identity); });
@@ -703,7 +721,10 @@ private:
                 if (config_->psk && std::ranges::equal(offer.identity, detail::bytes(config_->psk.identity))) {
                     external = true;
                     psk_index = static_cast<int>(i);
-                } else if (config_->sessions && config_->client_auth == client_authentication::none && open_ticket(offer.identity, psk)) {
+                } else if (config_->sessions && config_->client_auth == client_authentication::none && id &&
+                           open_ticket(offer.identity, detail::name_digest(requested_server_name()), psk)) {
+                    // A ticket only under the name it was issued for, and only while this
+                    // listener has an identity for that name (#49).
                     // A server asking for client certificates neither issues nor accepts tickets
                     // (#48): every connection authenticates its client, and `peer_certificates()`
                     // always holds it.
@@ -884,9 +905,11 @@ private:
     }
 
     // ---- tickets (server, #46): name(16) || nonce(12) || ChaCha20-Poly1305(payload) || tag(16), the
-    // payload being version(1) || issued_ms(8) || age_add(4) || psk(32). The key is the cache's.
+    // payload being version(1) || issued_ms(8) || age_add(4) || psk(32) || server_name digest(32,
+    // #49). The key is the cache's.
 
-    static constexpr std::size_t ticket_payload = 1 + 8 + 4 + 32;
+    static constexpr std::size_t ticket_payload = 1 + 8 + 4 + 32 + 32;
+    static constexpr byte ticket_version = 2;
     static constexpr std::size_t ticket_size = 16 + 12 + ticket_payload + 16;
 
     void issue_ticket(view resumption) noexcept {
@@ -901,11 +924,12 @@ private:
         std::memcpy(ticket.data(), key.name.data(), key.name.size());
         std::ranges::copy(iv, ticket.begin() + 16);
         auto payload = std::span(ticket).subspan(28, ticket_payload);
-        payload[0] = 1;
+        payload[0] = ticket_version;
         const auto issued = detail::now_ms();
         for (unsigned i = 0; i != 8; ++i) payload[1 + i] = static_cast<byte>(issued >> (56 - 8 * i));
         std::ranges::copy(age_add, payload.begin() + 9);
         std::ranges::copy(psk, payload.begin() + 13);
+        std::ranges::copy(detail::name_digest(requested_server_name()), payload.begin() + 45);
         detail::digest cipher_key{};
         std::memcpy(cipher_key.data(), key.secret.data(), cipher_key.size());
         detail::chacha_xor(cipher_key, iv, payload);
@@ -926,8 +950,8 @@ private:
         queue({ticket_message_.data(), ticket_message_.size(), detail::handshake_record, true, false});
     }
 
-    // Decrypts and checks a ticket of this cache; true with its PSK.
-    bool open_ticket(view identity, detail::secret<>& psk) noexcept {
+    // Decrypts and checks a ticket of this cache, issued for the name of `name`; true with its PSK.
+    bool open_ticket(view identity, const detail::digest& name, detail::secret<>& psk) noexcept {
         if (identity.size() != ticket_size) return false;
         detail::session_store::ticket_key key;
         if (!config_->sessions->decryption_key(std::as_bytes(identity.first(16)), key)) return false;
@@ -950,7 +974,9 @@ private:
         for (unsigned i = 0; i != 8; ++i) issued = issued << 8 | payload[1 + i];
         const auto lifetime_ms = static_cast<std::uint64_t>(config_->sessions->lifetime.count()) * 1000;
         const auto now = detail::now_ms();
-        const bool fresh = payload[0] == 1 && issued <= now + 60'000 && now - issued < lifetime_ms;
+        bool same_name = detail::equal_secret(view(payload).subspan(45, 32), name);
+        STDNET_TLS_DECLASSIFY(&same_name, sizeof(same_name));
+        const bool fresh = payload[0] == ticket_version && same_name && issued <= now + 60'000 && now - issued < lifetime_ms;
         if (fresh) std::ranges::copy(view(payload).subspan(13, 32), psk.begin());
         detail::wipe(payload.data(), payload.size());
         return fresh;
