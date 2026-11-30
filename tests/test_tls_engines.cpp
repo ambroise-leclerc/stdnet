@@ -582,6 +582,20 @@ void no_ticket_across_client_auth() {
     CHECK(!server.resumed());
 }
 
+// A server engine used directly (#48): client certificates asked for without pins, verifier or
+// anchors is refused when the role is set, as listen() refuses it.
+template <class C, class S>
+void client_auth_without_policy() {
+    for (const auto mode : {tls::client_authentication::request, tls::client_authentication::require}) {
+        auto sc = server_config();
+        sc->client_auth = mode;
+        REQUIRE(!S::can_authenticate_client(*sc));
+        S server(sc);
+        server.set_role(tls::role::server);
+        CHECK(server.failed() && server.error() == tls::errc::no_trust_policy);
+    }
+}
+
 } // namespace
 
 // Registers the tests of one client engine against one server engine.
@@ -600,6 +614,7 @@ bool engine_pair(const char* label) {
     add("a pin that does not match is unknown_ca", &wrong_pin<C, S>);
     add("no common ALPN protocol", &no_common_alpn<C, S>);
     add("the trust decision accepts or rejects the server", &trust_decision<C, S>);
+    add("a server asking for client certificates without a trust policy is refused (#48)", &client_auth_without_policy<C, S>);
     add("a ticket from a listener without client authentication does not skip it (#48)", &no_ticket_across_client_auth<C, S>);
     return true;
 }

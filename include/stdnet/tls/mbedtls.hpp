@@ -213,6 +213,8 @@ public:
         role_ = r;
         state_ = state::handshake;
         if (r == tls::role::server && (!config_ || (!config_->identity && !config_->psk))) return fail(errc::no_local_identity), true;
+        // Secure by default (#48): client certificates asked for, and no way to authenticate them.
+        if (r == tls::role::server && !can_authenticate_client(*config_)) return fail(errc::no_trust_policy), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
         if (!supports(*config_)) return fail(errc::unsupported_parameters), true;
         if (const int e = setup(); e != 0) {
