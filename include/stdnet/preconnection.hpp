@@ -387,11 +387,11 @@ struct connection_io_sender {
     template <class Rcvr>
     struct op {
         using plain_op = std::conditional_t<Send, write_op<connection, Seq, Rcvr>, receive_op<connection, Seq, Rcvr>>;
-        std::optional<plain_op> plain;
+        op_slot<plain_op> plain;
 #if defined(STDNET_LIB_TLS)
         using secure_op = tls::detail::tls_op<Send ? tls::detail::op_kind::send : tls::detail::op_kind::receive,
                                               ip::tcp::socket, tls::default_engine, Seq, Rcvr>;
-        std::optional<secure_op> secure;
+        op_slot<secure_op> secure;
 #endif
         op(connection& c, const Seq& b, Rcvr r) {
 #if defined(STDNET_LIB_TLS)
@@ -494,7 +494,7 @@ struct initiate_impl {
     std::shared_ptr<const tls::engine_config> tls_config; // null: cleartext
     std::chrono::milliseconds handshake_timeout{};
     std::optional<tls_connection_stream> secure;
-    std::optional<handshake_state> handshaking;
+    op_slot<handshake_state> handshaking;
 
     void start_tls() noexcept {
         try {
@@ -513,7 +513,7 @@ struct initiate_impl {
     using connect_state = connect_op<socket_type, connect_rcvr>;
 
     struct resolving_slot {
-        std::optional<resolve_state> state;
+        op_slot<resolve_state> state;
     };
     struct retry_node : op_base {
         initiate_impl* self;
@@ -528,7 +528,7 @@ struct initiate_impl {
     std::error_code last_error = make_error_code(error::host_not_found);
     std::optional<socket_type> sock;
     resolving_slot resolving;
-    std::optional<connect_state> connecting;
+    op_slot<connect_state> connecting;
     retry_node retry;
 
     template <class F>
@@ -729,7 +729,7 @@ struct listener_state {
     struct slot {
         enum class phase { free, handshaking, ready } state = phase::free;
         std::optional<tls_connection_stream> stream;
-        std::optional<handshake_op> op;
+        op_slot<handshake_op> op;
     };
     struct accept_rcvr {
         using receiver_concept = ex::receiver_t;
@@ -758,7 +758,7 @@ struct listener_state {
     std::size_t in_flight = 0;          // internal operations not completed yet
     std::shared_ptr<listener_state> self; // keeps the state alive while in_flight != 0
     ex::inplace_stop_source stop;
-    std::optional<accept_state> accepting_op;
+    op_slot<accept_state> accepting_op;
     restart_node restart;
 
     void init_secure(const security_parameters& sp, std::shared_ptr<listener_state> me) {
@@ -1098,8 +1098,8 @@ struct listener_accept_sender {
     struct op {
         using plain_op = decltype(ex::connect(ex::then(async_accept(std::declval<ip::tcp::acceptor&>()), to_connection{}),
                                               std::declval<Rcvr>()));
-        std::optional<plain_op> plain;
-        std::optional<secure_accept_op<Rcvr>> secure;
+        op_slot<plain_op> plain;
+        op_slot<secure_accept_op<Rcvr>> secure;
         op(listener_state* st, Rcvr r) {
             if (st->secure) secure.emplace(st, std::move(r));
             else plain.emplace(emplacer{[&] { return ex::connect(ex::then(async_accept(st->acc), to_connection{}), std::move(r)); }});

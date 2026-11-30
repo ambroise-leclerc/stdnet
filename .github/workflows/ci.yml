@@ -34,6 +34,20 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Debug --output-on-failure
 
+  gcc16-warnings:
+    # GCC 16 at -O3 with -Werror (#32): its flow-sensitive warnings (-Wmaybe-uninitialized,
+    # -Wstringop-overflow) only appear once the operation states are inlined into each other, so a
+    # warning-free Debug build proves nothing. Ubuntu 24.04 has no GCC 16: the official image does.
+    # -Wno-error=extra: the tests build with -Wextra, and the epoll warning of #40 is fixed there.
+    runs-on: ubuntu-24.04
+    container: gcc:16.2
+    steps:
+      - uses: actions/checkout@v7
+      - run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build python3 openssl
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG" "-DCMAKE_CXX_FLAGS=-Wall -Werror -Wno-error=extra"
+      - run: cmake --build build -j 4
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
+
   sanitizers:
     runs-on: ubuntu-24.04
     strategy:

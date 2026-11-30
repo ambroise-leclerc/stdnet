@@ -237,10 +237,10 @@ struct tls_op final : trust_target {
     Rcvr rcvr_;
     std::chrono::steady_clock::duration timeout_;
     ex::inplace_stop_source io_stop_, timer_stop_;
-    std::optional<outer_callback> outer_cb_;
-    std::optional<timer_state> timer_;
-    std::optional<receive_state> receiving_;
-    std::optional<send_state> sending_;
+    stdnet::detail::op_slot<outer_callback> outer_cb_;
+    stdnet::detail::op_slot<timer_state> timer_;
+    stdnet::detail::op_slot<receive_state> receiving_;
+    stdnet::detail::op_slot<send_state> sending_;
     post_node post_;
     std::atomic<int> pending_{1};
     std::atomic<bool> timed_out_{false};

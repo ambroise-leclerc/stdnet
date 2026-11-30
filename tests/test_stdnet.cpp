@@ -90,7 +90,7 @@ TEST("scheduler: an operation that succeeds at once completes inline from a comp
     // Each send starts the next one from its own completion: a chain that would recurse without limit.
     struct chain {
         struct recv {
-            using receiver_concept = ex::receiver_t;
+            [[maybe_unused]] typedef ex::receiver_t receiver_concept;
             chain* c;
             void set_value(std::size_t) && noexcept { c->next(); }
             void set_error(std::error_code) && noexcept { ++c->failed; }
@@ -767,6 +767,10 @@ TEST("io_context: a blocked write completes when the peer reads, over several ro
     tcp::socket client(ctx);
     client.connect(acc.local_endpoint());
     auto server = acc.accept();
+    // Small buffers, so that the write blocks whatever the platform's auto-tuning: macOS sometimes
+    // grows its loopback buffers enough to take a whole 8 MiB write at once.
+    server.set_option(tcp::socket::send_buffer_size(64 << 10));
+    client.set_option(tcp::socket::receive_buffer_size(64 << 10));
     const std::size_t total = 8u << 20; // far more than the socket buffers hold
     std::string out(total, 'a'), in(total, '\0');
     for (int round = 0; round < 3; ++round) {
