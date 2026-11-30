@@ -36,7 +36,7 @@
 #include <unistd.h>
 #endif
 
-namespace stdnet::detail {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE::detail {
 
 #if STDNET_WINDOWS
 using native_handle_type = SOCKET;

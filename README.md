@@ -10,7 +10,9 @@ C++ networking library could use that model. Its public API has four main featur
   `initiate`, `listen`, `connection`);
 * **no data lost in the error channel** — byte counts are values, end of stream is
   `set_value(0)`, and `| as_expected` turns `error_code`s into `std::expected` values;
-* **secure by default** — the TAPS layer requires an explicit opt-out for cleartext.
+* **secure by default** — the TAPS layer requires an explicit opt-out for cleartext, and
+  `security_parameters{}` gives TLS 1.3 with the built-in engine, or OpenSSL or mbedTLS
+  ([docs/TLS.md](docs/TLS.md)).
 
 The specification is in [docs/SPEC.md](docs/SPEC.md); the survey of the papers it is based on
 is in [docs/RESEARCH.md](docs/RESEARCH.md); measurements against raw sockets and Asio are in
@@ -91,8 +93,28 @@ net::connection conn = co_await net::initiate(sch, std::move(pc));
 co_await net::async_send(conn, net::buffer(request));
 ```
 
+A TLS server states the identity it presents; the listener performs the handshakes:
+
+```cpp
+auto id = net::tls::credentials::from_pem(chain_pem, key_pem);
+net::listener l = net::listen(ctx, net::preconnection(net::local_endpoint().with_port(8443),
+    net::transport_properties::reliable_stream(),
+    net::security_parameters{}.local_identity(id).alpn({"http/1.1"})));
+net::connection c = co_await net::async_accept(l);              // TLS 1.3 handshake done
+```
+
+A TLS client states how it authenticates the server (here, by pinning its certificate's key):
+
+```cpp
+net::preconnection pc(net::remote_endpoint().with_hostname("device.local").with_port(8443),
+                      net::transport_properties::reliable_stream(),
+                      net::security_parameters{}.pinned_server_certificate({server_cert}));
+net::connection conn = co_await net::initiate(sch, std::move(pc)); // server authenticated
+```
+
 Complete programs: [examples/http_hello.cpp](examples/http_hello.cpp) (HTTP/1.1 server, one
-coroutine per connection), [examples/taps_get.cpp](examples/taps_get.cpp) (HTTP client over
+coroutine per connection), [examples/https_hello.cpp](examples/https_hello.cpp) (the same over
+TLS, with the TAPS layer and with `tls::stream`), [examples/taps_get.cpp](examples/taps_get.cpp) (HTTPS or HTTP client over
 the TAPS API), [examples/echo_senders.cpp](examples/echo_senders.cpp) (sender algorithms only).
 
 ## Building
@@ -110,12 +132,68 @@ ctest --test-dir build
 (pinned commit). Consume stdnet with `add_subdirectory` / `FetchContent` and link
 `stdnet::stdnet`.
 
+### Configuration
+
+The library is configured once per program, by CMake cache options written to the generated
+header `<stdnet/config_site.hpp>` (like libc++'s `__config_site`), which every header and the
+module include:
+
+| Option | Default | Effect |
+|---|---|---|
+| `STDNET_BACKEND` | `auto` | `auto`: epoll on Linux, poll on other POSIX systems, WSAPoll on Windows; `poll`: poll(2) everywhere on POSIX |
+| `STDNET_INLINE_DEPTH` | `0` | Nested inline completions per thread (0 keeps every completion queued, SPEC D3; #15) |
+| `STDNET_REACTOR_INTERVAL` | `256` | Completions run before the reactor is polled again ([PERF](docs/PERF.md)) |
+| `STDNET_ENABLE_STATS` | `OFF` | Reactor counters in `io_context::stats()` (benchmarks) |
+| `STDNET_USE_STDEXEC` | `OFF` | Use stdexec even when the standard library has senders |
+| `STDNET_TLS_ENGINE` | `builtin` | Engine of the TAPS layer ([TLS](docs/TLS.md)): `builtin` (TLS 1.3 client and server, no dependency), `openssl` (OpenSSL 3, Web PKI), `mbedtls` (mbedTLS 3.6), `none` (no TLS: `security_parameters{}` reports `not_supported`) |
+| `STDNET_TLS_MAX_RECORD` | `16384` | Built-in engine: largest record, advertised with RFC 8449 `record_size_limit` (smaller buffers on embedded targets) |
+| `STDNET_TLS_MAX_HANDSHAKE` | `16384` | Built-in engine: largest handshake message accepted |
+
+```sh
+cmake -S . -B build -DSTDNET_BACKEND=poll -DSTDNET_INLINE_DEPTH=8
+```
+
+The settings name the namespace that holds every stdnet entity (`stdnet::inline
+cfg_epoll_i0_r256_s0_x1_t1_m16384_h16384`, never named by user code), so two translation units built with
+different settings cannot exchange stdnet types: the program fails to link instead of silently
+violating the ODR (MSVC also reports `LNK2038` through `#pragma detect_mismatch`). Without CMake
+the header is absent and the defaults apply. Defining the former macros (`-DSTDNET_INLINE_DEPTH=8`,
+`-DSTDNET_FORCE_POLL`, `-DSTDNET_ENABLE_STATS`) still works in header mode for compatibility, but
+it is not the documented mechanism and has no effect on an imported module.
+
+### Feature detection
+
+`<stdnet/version.hpp>` is the analogue of `<version>`: macros only, with SD-6 date values
+(`STDNET_LIB_SOCKETS`, `STDNET_LIB_TAPS`, `STDNET_LIB_AS_EXPECTED`, `STDNET_LIB_TASK`,
+`STDNET_LIB_TLS`), absent
+when the feature is. The same values are `inline constexpr long stdnet::lib_sockets`, ... (0 when
+absent), which also work after `import stdnet;`. A feature that is absent keeps its declaration
+where possible and fails to compile when used, so the interface does not change between
+configurations.
+
+### Named module
+
+```sh
+cmake -S . -B build -G Ninja -DSTDNET_BUILD_MODULE=ON -DCMAKE_CXX_COMPILER=clang++-18
+```
+
+builds the module `stdnet` (`src/stdnet.cppm`, CMake 3.28+, Ninja or Visual Studio). Link
+`stdnet::module` and write `import stdnet;`; the examples are also built that way
+(`*_module`). Named modules export no macro (P2465R3): include `<stdnet/version.hpp>` next to the
+import for the feature macros, and include `<coroutine>` (or `import std;`) before defining a
+coroutine. The module has the configuration of the build that produced it; compile definitions of
+a consumer do not reach it. Tested with Clang 18 and 21 (libstdc++). GCC 15 refuses the module:
+stdexec, included in the global module fragment, exposes TU-local entities.
+
 ## Status
 
 Version 0.2. Tested on Linux with GCC 13 and Clang 18, with the epoll and poll backends, under
 AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer. The macOS (poll) and Windows
-(WSAPoll) code paths are written and in the CI matrix but not yet verified. TLS, QUIC and the
-other extensions listed in SPEC §10 are not implemented.
+(WSAPoll) code paths are written and in the CI matrix but not yet verified. TLS 1.3 is available
+as a server and as a client: the built-in engine authenticates servers by pinning or a
+trust-verification sender and is reviewed for constant time on x86-64 and Cortex-M (no external
+audit); the OpenSSL and mbedTLS engines add Web PKI validation (see [docs/TLS.md](docs/TLS.md)).
+QUIC and the other extensions listed in SPEC §10 are not implemented.
 
 ## Development and releases
 

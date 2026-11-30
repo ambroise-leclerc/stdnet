@@ -3,6 +3,8 @@
 // std::error_code forms; asynchronous operations are the sender factories of <stdnet/senders.hpp>.
 #pragma once
 
+#include "detail/config_macros.hpp" // STDNET_CONFIG_NAMESPACE, before any declaration
+
 #include "buffer.hpp"
 #include "detail/platform.hpp"
 #include "internet.hpp"
@@ -13,7 +15,7 @@
 #include <system_error>
 #include <utility>
 
-namespace stdnet {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 namespace detail {
 

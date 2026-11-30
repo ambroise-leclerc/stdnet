@@ -13,18 +13,43 @@
 #pragma once
 
 #include "config.hpp"
+#include "features.hpp"
 #include "scheduler.hpp"
 
-#if STDNET_USE_STDEXEC
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
-namespace stdnet {
-
+// Declared in every configuration (the module exports it whatever the std::execution backend).
 struct task_context {
     using start_scheduler_type = bound_scheduler;
 };
 
+} // namespace stdnet
+
+#if STDNET_USE_STDEXEC
+
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
+
 template <class T = void>
 using task = ex::task<T, task_context>;
+
+} // namespace stdnet
+
+#else
+
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
+
+namespace detail {
+template <class T>
+struct task_unavailable {
+    static_assert(sizeof(T*) == 0, "stdnet::task needs a std::execution::task that accepts a context (stdexec "
+                                   "today; STDNET_LIB_TASK and stdnet::lib_task report its availability)");
+};
+} // namespace detail
+
+// Declared in every configuration, so that the interface does not depend on it; using it where it
+// is unavailable is a compile-time error (#34).
+template <class T = void>
+using task = detail::task_unavailable<T>;
 
 } // namespace stdnet
 

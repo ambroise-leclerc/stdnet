@@ -1,0 +1,4 @@
+fixtures.hpp
+build/
+sdkconfig
+sdkconfig.old

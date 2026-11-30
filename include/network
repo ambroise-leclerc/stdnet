@@ -5,6 +5,7 @@
 #pragma once
 
 #include "stdnet/config.hpp"
+#include "stdnet/features.hpp"
 #include "stdnet/error.hpp"
 #include "stdnet/buffer.hpp"
 #include "stdnet/internet.hpp"
@@ -15,4 +16,5 @@
 #include "stdnet/senders.hpp"
 #include "stdnet/resolver.hpp"
 #include "stdnet/adaptors.hpp"
+#include "stdnet/tls.hpp"
 #include "stdnet/preconnection.hpp"

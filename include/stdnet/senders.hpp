@@ -20,9 +20,18 @@
 #include <system_error>
 #include <utility>
 
-namespace stdnet {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 namespace detail {
+
+// Constructs an immovable operation state in place (std::optional::emplace) from a factory.
+template <class F>
+struct emplacer {
+    F f;
+    operator std::invoke_result_t<F&>() { return f(); }
+};
+template <class F>
+emplacer(F) -> emplacer<F>;
 
 template <class Derived, class Rcvr>
 struct io_operation : io_op_base {
@@ -495,5 +504,15 @@ template <class Socket>
 auto async_wait(Socket& s, socket_base::wait_type what) noexcept {
     return detail::wait_sender<Socket>{&s, what};
 }
+
+// [net.byte_stream] -- the operations generic byte-stream code may use: async_receive and
+// async_send with the socket completion signatures, set_value(size_t) (0 from async_receive: end
+// of stream). Modelled by ip::tcp::socket, tls::stream<S> and connection.
+template <class S>
+concept byte_stream = requires(S& s, mutable_buffer mb, const_buffer cb) {
+    { async_receive(s, mb) } -> ex::sender;
+    { async_send(s, cb) } -> ex::sender;
+    { s.context() } -> std::same_as<io_context&>;
+};
 
 } // namespace stdnet

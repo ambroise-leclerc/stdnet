@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #pragma once
 
+#include "detail/config_macros.hpp" // STDNET_CONFIG_NAMESPACE, before any declaration
+
 #include <string>
 #include <system_error>
 #include <type_traits>
 
-namespace stdnet {
+namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
 
 // Errors specific to the networking library. Operating-system errors are reported
 // with std::system_category() (std::errc values compare equal to them).

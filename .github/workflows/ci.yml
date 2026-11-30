@@ -13,8 +13,8 @@ jobs:
           - { os: ubuntu-24.04, cxx: g++-13, name: linux-gcc13 }
           - { os: ubuntu-24.04, cxx: g++-14, name: linux-gcc14 }
           - { os: ubuntu-24.04, cxx: clang++-18, name: linux-clang18 }
-          - { os: ubuntu-24.04, cxx: g++-14, name: linux-gcc14-poll, flags: "-DSTDNET_FORCE_POLL" }
-          - { os: ubuntu-24.04, cxx: g++-14, name: linux-gcc14-inline, flags: "-DSTDNET_INLINE_DEPTH=8" }
+          - { os: ubuntu-24.04, cxx: g++-14, name: linux-gcc14-poll, options: "-DSTDNET_BACKEND=poll" }
+          - { os: ubuntu-24.04, cxx: g++-14, name: linux-gcc14-inline, options: "-DSTDNET_INLINE_DEPTH=8" }
           - { os: macos-15, cxx: clang++, name: macos-clang }
           - { os: windows-2025, cxx: cl, name: windows-msvc }
     name: ${{ matrix.name }}
@@ -27,12 +27,25 @@ jobs:
           if [ "${{ matrix.cxx }}" = "cl" ]; then
             cmake -S . -B build
           else
-            cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} ${{ matrix.options }}
           fi
       - name: Build
         run: cmake --build build --config Debug -j 4
       - name: Test
         run: ctest --test-dir build -C Debug --output-on-failure
+
+  gcc16-warnings:
+    # GCC 16 at -O3 with -Wall -Wextra -Werror (#32, #40): its flow-sensitive warnings (-Wmaybe-uninitialized,
+    # -Wstringop-overflow) only appear once the operation states are inlined into each other, so a
+    # warning-free Debug build proves nothing. Ubuntu 24.04 has no GCC 16: the official image does.
+    runs-on: ubuntu-24.04
+    container: gcc:16.2
+    steps:
+      - uses: actions/checkout@v7
+      - run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build python3 openssl
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG" "-DCMAKE_CXX_FLAGS=-Wall -Wextra -Werror"
+      - run: cmake --build build -j 4
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
 
   sanitizers:
     runs-on: ubuntu-24.04
@@ -53,9 +66,216 @@ jobs:
         sanitizer: [address, thread]
     steps:
       - uses: actions/checkout@v7
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CXX_FLAGS="-fsanitize=${{ matrix.sanitizer }} -DSTDNET_INLINE_DEPTH=8"
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CXX_FLAGS="-fsanitize=${{ matrix.sanitizer }}" -DSTDNET_INLINE_DEPTH=8
       - run: cmake --build build -j 4
       - run: ctest --test-dir build --output-on-failure
+
+  module:
+    # The named module (#34): the tests and examples built with `import stdnet;`.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get install -y ninja-build
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++-18 -DSTDNET_BUILD_MODULE=ON
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+
+  tls:
+    # TLS (#33): constant-time regression under Valgrind (scalar multiplications, ECDSA signing,
+    # record protection), every engine against every engine, and the libFuzzer target for 60 s.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get install -y valgrind ninja-build
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++-18 -DSTDNET_BUILD_FUZZ=ON -DSTDNET_BUILD_EXAMPLES=OFF
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure -R tls
+      - name: Fuzz the TLS parsers and engine
+        run: |
+          mkdir -p corpus && cp tests/fuzz/corpus/* corpus/
+          build/tests/stdnet_fuzz_tls corpus -max_total_time=60
+
+  tls-engines:
+    # The TAPS layer on the OpenSSL and mbedTLS engines (#33 phase 3): the whole suite, including the
+    # interoperability tests with openssl s_client / s_server. Ubuntu 24.04 ships mbedTLS 2.28,
+    # without TLS 1.3: mbedTLS 3.6 is built from its release, at both ends of the supported range
+    # (#54: 3.6.3, the first that passes, and the latest 3.6). `none`: the library without TLS still
+    # builds (its TLS-only members are compiled out).
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: openssl
+          - engine: mbedtls
+            mbedtls: "3.6.3"
+          - engine: mbedtls
+            mbedtls: "3.6.8"
+          - engine: none
+    name: tls-engine-${{ matrix.engine }}${{ matrix.mbedtls && format('-{0}', matrix.mbedtls) || '' }}
+    env:
+      MBEDTLS_VERSION: ${{ matrix.mbedtls || '3.6.8' }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get install -y ninja-build
+      - name: Cache mbedTLS
+        if: matrix.engine == 'mbedtls'
+        id: mbedtls-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/mbedtls
+          key: mbedtls-${{ env.MBEDTLS_VERSION }}-ubuntu-24.04
+      - name: Build mbedTLS
+        if: matrix.engine == 'mbedtls' && steps.mbedtls-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o mbedtls.tar.bz2 https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VERSION}/mbedtls-${MBEDTLS_VERSION}.tar.bz2
+          tar xjf mbedtls.tar.bz2
+          cmake -S mbedtls-${MBEDTLS_VERSION} -B mbedtls-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF -DMBEDTLS_FATAL_WARNINGS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_INSTALL_PREFIX=$HOME/mbedtls
+          cmake --build mbedtls-build
+          cmake --install mbedtls-build
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-14 -DSTDNET_TLS_ENGINE=${{ matrix.engine }} -DCMAKE_PREFIX_PATH=$HOME/mbedtls -DSTDNET_TEST_NETWORK=ON
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
+
+  tls-openssl-windows:
+    # The OpenSSL engine with MSVC (#42), vcpkg's OpenSSL linked statically and as DLLs. The test
+    # example_taps_get_web_pki reaches a public server with OpenSSL's own locations made empty: the
+    # Windows ROOT store (system_trust_anchors) must be enough, as for a self-contained binary.
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        triplet: [x64-windows-static-md, x64-windows]
+    name: tls-openssl-windows-${{ matrix.triplet }}
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache vcpkg binaries
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/vcpkg-cache
+          key: vcpkg-openssl-${{ matrix.triplet }}-windows-2025
+      - name: OpenSSL from vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "openssl:${{ matrix.triplet }}"
+      - name: Configure
+        shell: pwsh
+        run: cmake -S . -B build -DSTDNET_TLS_ENGINE=openssl -DSTDNET_TEST_NETWORK=ON "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }}"
+      - run: cmake --build build --config Debug -j 4
+      - run: ctest --test-dir build -C Debug --output-on-failure --no-tests=error
+
+  tls-schannel:
+    # The Schannel engine as the engine of the TAPS layer (#43), client role: the engine tests and a
+    # public HTTPS server validated by Windows' chain engine. The listener tests need an engine with
+    # the server role, so only the client side runs here; schannel -> openssl runs in
+    # tls-openssl-windows.
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - run: cmake -S . -B build -DSTDNET_TLS_ENGINE=schannel -DSTDNET_TEST_NETWORK=ON
+      - run: cmake --build build --config Debug -j 4 --target stdnet_tls_engine_tests taps_get
+      - run: ctest --test-dir build -C Debug --output-on-failure --no-tests=error -R "stdnet_tls_engine_tests|example_taps_get_web_pki"
+
+  tls-openssl-macos:
+    # The OpenSSL engine with Apple Clang (#42), Homebrew's OpenSSL linked statically; the Web PKI
+    # test runs with OpenSSL's own locations made empty (/etc/ssl/cert.pem must be enough).
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew list openssl@3 > /dev/null 2>&1 || brew install openssl@3
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DSTDNET_TLS_ENGINE=openssl -DSTDNET_TEST_NETWORK=ON -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DOPENSSL_USE_STATIC_LIBS=TRUE
+      - run: cmake --build build -j 4
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
+
+  embedded:
+    # The built-in TLS engine on Cortex-M0, M0+, M3, M4 and M33 (#33 phase 3): constant-time traces
+    # under QEMU, a TLS 1.3 handshake on the emulated boards, and the footprint report.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
+      - run: python3 tests/embedded/run.py --markdown embedded-report.md
+      - run: if [ -f embedded-report.md ]; then cat embedded-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+        if: always()
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: embedded-report
+          path: embedded-report.md
+
+  esp-idf:
+    # The built-in and the mbedTLS engines on ESP32 (#54): ESP-IDF 5.5 (its mbedTLS 3.6.7), built for
+    # esp32 (Xtensa LX6) and esp32c3 (RISC-V), then run under Espressif's QEMU: a TLS 1.3 handshake in
+    # memory per engine, its time on the emulated chip, the engines' RAM and the heap low-water mark.
+    runs-on: ubuntu-24.04
+    container: espressif/idf:release-v5.5
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32, esp32c3]
+    name: esp-idf-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          python3 tests/embedded/make_fixtures.py tests/embedded/esp-idf/main
+          cd tests/embedded/esp-idf
+          idf.py set-target ${{ matrix.target }}
+          idf.py build
+          idf.py size | tee size.txt
+      - name: Run under QEMU
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          python3 "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
+          . "$IDF_PATH/export.sh"
+          cd tests/embedded/esp-idf/build
+          esptool.py --chip ${{ matrix.target }} merge_bin --fill-flash-size 4MB -o flash.bin @flash_args
+          if [ "${{ matrix.target }}" = esp32 ]; then qemu=qemu-system-xtensa; else qemu=qemu-system-riscv32; fi
+          timeout 600 $qemu -nographic -no-reboot -machine ${{ matrix.target }} -drive file=flash.bin,if=mtd,format=raw > uart.log 2>&1 || true
+          tail -30 uart.log
+          grep -q "^done" uart.log && ! grep -q "FAILED\|not enough RAM" uart.log
+      - if: always()
+        shell: bash
+        run: |
+          {
+            echo "### ESP-IDF ${{ matrix.target }} (QEMU)"
+            echo '```'
+            grep -E "^(built-in|mbedtls):" tests/embedded/esp-idf/build/uart.log || true
+            tail -12 tests/embedded/esp-idf/size.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  pico-sdk:
+    # The built-in engine on RP2040 and RP2350 (#54): pico-sdk 2.3.1, the ROSC as generator. Built
+    # only (QEMU has no RP2040): the image's size; the handshake on a board is not run in CI.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [pico, pico2]
+    name: pico-sdk-${{ matrix.board }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib ninja-build
+      - run: git clone -q --depth 1 --branch 2.3.1 https://github.com/raspberrypi/pico-sdk.git ~/pico-sdk
+      - name: Build
+        run: |
+          python3 tests/embedded/make_fixtures.py tests/embedded/pico
+          PICO_SDK_PATH=~/pico-sdk cmake -S tests/embedded/pico -B pico-build -G Ninja -DPICO_BOARD=${{ matrix.board }} -DCMAKE_BUILD_TYPE=MinSizeRel
+          cmake --build pico-build
+          arm-none-eabi-size pico-build/stdnet_tls_pico.elf | tee size.txt
+      - run: |
+          { echo "### pico-sdk ${{ matrix.board }}"; echo '```'; cat size.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   bench-smoke:
     # Functional check of the benchmark suite; CI runners are too noisy for absolute numbers.
