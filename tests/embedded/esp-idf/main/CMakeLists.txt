@@ -1,5 +1,5 @@
 idf_component_register(SRCS "main.cpp"
-                       INCLUDE_DIRS "." "${CMAKE_CURRENT_LIST_DIR}/.." "${CMAKE_CURRENT_LIST_DIR}/../../../../include"
+                       INCLUDE_DIRS "." "${CMAKE_CURRENT_LIST_DIR}/../.." "${CMAKE_CURRENT_LIST_DIR}/../../../../include"
                        PRIV_REQUIRES mbedtls esp_timer esp_hw_support heap)
 # stdnet's headers need C++23; no stdexec (the engines alone, as on Cortex-M).
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu++23 -Wno-missing-field-initializers)
