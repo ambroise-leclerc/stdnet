@@ -21,6 +21,7 @@
 
 #include "credentials.hpp"
 
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -143,6 +144,97 @@ inline bool system_distrusts(std::span<const std::byte> der) noexcept {
     return false;
 #endif
 }
+
+#if defined(_WIN32)
+// The X.509 policy errors of CertVerifyCertificateChainPolicy as TLS alerts.
+inline errc chain_policy_alert(DWORD error) noexcept {
+    switch (error) {
+    case static_cast<DWORD>(CERT_E_EXPIRED):
+    case static_cast<DWORD>(CERT_E_VALIDITYPERIODNESTING): return errc::certificate_expired;
+    case static_cast<DWORD>(CRYPT_E_REVOKED): return errc::certificate_revoked;
+    case static_cast<DWORD>(CERT_E_UNTRUSTEDROOT):
+    case static_cast<DWORD>(CERT_E_CHAINING):
+    case static_cast<DWORD>(CERT_E_UNTRUSTEDCA):
+    case static_cast<DWORD>(TRUST_E_CERT_SIGNATURE): return errc::unknown_ca;
+    case static_cast<DWORD>(CERT_E_CN_NO_MATCH): return errc::certificate_unknown;
+    default: return errc::bad_certificate;
+    }
+}
+
+// Web PKI with Windows' chain engine: the server's chain (DER, leaf first) and the name it must
+// carry (DNS name or IP address). Without anchors, the system's roots, including those Windows
+// Update downloads on demand when a chain needs them (which enumerating ROOT cannot see), the
+// Disallowed store and the usages an administrator set; with anchors, exclusively those roots.
+// Revocation is not checked. Returns no_error, or the alert to send.
+inline errc windows_web_pki(std::span<const std::span<const std::byte>> chain, std::string_view name,
+                            const std::vector<certificate>& anchors) noexcept {
+    if (chain.empty() || name.empty() || name.size() > 255) return name.empty() ? errc::no_trust_policy : errc::bad_certificate;
+    const auto context = [](std::span<const std::byte> der) {
+        return CertCreateCertificateContext(X509_ASN_ENCODING, reinterpret_cast<const BYTE*>(der.data()), static_cast<DWORD>(der.size()));
+    };
+    struct context_guard {
+        PCCERT_CONTEXT c;
+        ~context_guard() {
+            if (c) CertFreeCertificateContext(c);
+        }
+    } leaf{context(chain[0])};
+    if (!leaf.c) return errc::bad_certificate;
+    // The certificates the server sent after its leaf, as untrusted intermediates.
+    const store_handle sent{CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr)};
+    if (!sent.handle) return errc::internal_error;
+    for (const auto der : chain.subspan(1))
+        if (!CertAddEncodedCertificateToStore(sent.handle, X509_ASN_ENCODING, reinterpret_cast<const BYTE*>(der.data()),
+                                              static_cast<DWORD>(der.size()), CERT_STORE_ADD_ALWAYS, nullptr))
+            return errc::bad_certificate;
+    // An engine whose only roots are the anchors (Windows 8 and later), or the system's.
+    const store_handle roots{anchors.empty() ? nullptr : CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr)};
+    struct engine_guard {
+        HCERTCHAINENGINE e = nullptr;
+        ~engine_guard() {
+            if (e) CertFreeCertificateChainEngine(e);
+        }
+    } engine;
+    if (!anchors.empty()) {
+        if (!roots.handle) return errc::internal_error;
+        for (const auto& a : anchors) {
+            const auto der = a.der();
+            if (!CertAddEncodedCertificateToStore(roots.handle, X509_ASN_ENCODING, reinterpret_cast<const BYTE*>(der.data()),
+                                                  static_cast<DWORD>(der.size()), CERT_STORE_ADD_ALWAYS, nullptr))
+                return errc::invalid_credentials;
+        }
+        CERT_CHAIN_ENGINE_CONFIG config{};
+        config.cbSize = sizeof(config);
+        config.hExclusiveRoot = roots.handle;
+        if (!CertCreateCertificateChainEngine(&config, &engine.e)) return errc::internal_error;
+    }
+    CERT_CHAIN_PARA parameters{};
+    parameters.cbSize = sizeof(parameters);
+    LPSTR server_usage[] = {const_cast<LPSTR>(szOID_PKIX_KP_SERVER_AUTH)};
+    parameters.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
+    parameters.RequestedUsage.Usage.rgpszUsageIdentifier = server_usage;
+    PCCERT_CHAIN_CONTEXT built = nullptr;
+    if (!CertGetCertificateChain(engine.e, leaf.c, nullptr, sent.handle, &parameters, 0, nullptr, &built) || !built)
+        return errc::bad_certificate;
+    struct chain_guard {
+        PCCERT_CHAIN_CONTEXT c;
+        ~chain_guard() { CertFreeCertificateChain(c); }
+    } built_owner{built};
+    std::array<wchar_t, 256> wide{};
+    for (std::size_t i = 0; i != name.size(); ++i) wide[i] = static_cast<wchar_t>(static_cast<unsigned char>(name[i]));
+    HTTPSPolicyCallbackData https{};
+    https.cbStruct = sizeof(https);
+    https.dwAuthType = AUTHTYPE_SERVER;
+    https.pwszServerName = wide.data();
+    CERT_CHAIN_POLICY_PARA policy{};
+    policy.cbSize = sizeof(policy);
+    policy.pvExtraPolicyPara = &https;
+    CERT_CHAIN_POLICY_STATUS status{};
+    status.cbSize = sizeof(status);
+    if (!CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, built, &policy, &status)) return errc::bad_certificate;
+    return status.dwError == 0 ? no_error : chain_policy_alert(status.dwError);
+}
+#endif
 
 } // namespace detail
 

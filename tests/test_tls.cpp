@@ -610,6 +610,21 @@ TEST("tls: system_trust_anchors returns the platform's roots (#42)") {
 #endif
 }
 
+#if defined(_WIN32)
+TEST("tls: Web PKI with Windows' chain engine, exclusive trust anchors (#42)") {
+    const auto leaf = tls::certificate::from_pem(read_file(fixtures + "/ca-leaf-cert.pem"));
+    const std::array<std::span<const std::byte>, 1> chain{leaf.der()};
+    const std::vector<tls::certificate> root{tls::certificate::from_pem(read_file(fixtures + "/ca-cert.pem"))};
+    const std::vector<tls::certificate> other{tls::certificate::from_pem(read_file(fixtures + "/cert.pem"))};
+    CHECK(d::windows_web_pki(chain, "localhost", root) == d::no_error);
+    CHECK(d::windows_web_pki(chain, "127.0.0.1", root) == d::no_error);
+    CHECK(d::windows_web_pki(chain, "example.com", root) == tls::errc::certificate_unknown);
+    CHECK(d::windows_web_pki(chain, "localhost", other) == tls::errc::unknown_ca);
+    CHECK(d::windows_web_pki(chain, "localhost", {}) == tls::errc::unknown_ca); // not a system root
+    CHECK(d::windows_web_pki(chain, "", root) == tls::errc::no_trust_policy);
+}
+#endif
+
 namespace {
 
 std::shared_ptr<tls::engine_config> client_config(std::vector<std::string> alpn = {}, const char* pin = "/cert.pem") {
