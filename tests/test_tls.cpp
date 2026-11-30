@@ -7,6 +7,7 @@
 #include <network>
 
 #include <algorithm>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -201,6 +202,95 @@ TEST("tls: a ticket's binding follows the name and what authenticates the listen
     REQUIRE(d::ticket_binding(psk_only, "device.example", e));
     CHECK(a != e);
     CHECK(!d::ticket_binding(tls::engine_config{}, "device.example", a)); // nothing authenticates it
+}
+
+TEST("tls: RSA-PSS and PKCS#1 v1.5 verification match Wycheproof's vectors (#51)") {
+    std::istringstream vectors(read_file(fixtures + "/wycheproof_rsa.txt"));
+    std::string line;
+    d::rsa::public_key key;
+    bool key_ok = false;
+    std::size_t checked = 0, keys = 0;
+    while (std::getline(vectors, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream fields(line);
+        std::string kind;
+        fields >> kind;
+        if (kind == "key") {
+            std::string der;
+            fields >> der;
+            const auto spki = hex(der);
+            d::reader outer{spki};
+            key_ok = d::rsa::parse(outer.der(0x30), key); // the contents of the SubjectPublicKeyInfo
+            CHECK(key_ok);
+            ++keys;
+            continue;
+        }
+        std::string id, result, message, signature;
+        fields >> id >> result >> message >> signature;
+        REQUIRE(key_ok);
+        const auto m = message == "-" ? bytes_t{} : hex(message);
+        const auto sig = signature == "-" ? bytes_t{} : hex(signature);
+        const auto h = d::hash(m);
+        const bool ok = kind == "pss" ? d::rsa::verify_pss(key, h, sig) : d::rsa::verify_pkcs1(key, h, sig);
+        if (result != "a" && ok != (result == "v")) {
+            std::printf("  %s tcId %s: expected %s\n", kind.c_str(), id.c_str(), result == "v" ? "valid" : "invalid");
+            CHECK(ok == (result == "v"));
+        }
+        ++checked;
+    }
+    CHECK(keys >= 4);
+    CHECK(checked > 700);
+}
+
+TEST("tls: RSA public keys outside 2048..4096 bits, with an even modulus or exponent, are refused (#51)") {
+    // SubjectPublicKeyInfo { rsaEncryption NULL, BIT STRING { RSAPublicKey { n, e } } }
+    const auto spki = [](const bytes_t& n, const bytes_t& e) {
+        const auto der = [](d::byte tag, const bytes_t& content) {
+            bytes_t out{tag};
+            if (content.size() < 128) {
+                out.push_back(static_cast<d::byte>(content.size()));
+            } else {
+                out.push_back(0x82);
+                out.push_back(static_cast<d::byte>(content.size() >> 8));
+                out.push_back(static_cast<d::byte>(content.size()));
+            }
+            out.insert(out.end(), content.begin(), content.end());
+            return out;
+        };
+        auto integers = der(2, n);
+        const auto exponent = der(2, e);
+        integers.insert(integers.end(), exponent.begin(), exponent.end());
+        auto bits = der(0x30, integers);
+        bits.insert(bits.begin(), 0);
+        bytes_t algorithm = hex("06092a864886f70d0101010500");
+        auto body = der(0x30, algorithm);
+        const auto key = der(3, bits);
+        body.insert(body.end(), key.begin(), key.end());
+        return body; // the contents of the SubjectPublicKeyInfo, as certificate_public_key returns it
+    };
+    const auto modulus = [](std::size_t bits, bool odd) {
+        bytes_t n((bits + 7) / 8 + 1, 0xa5); // a leading zero keeps the INTEGER positive
+        n[0] = 0;
+        n[1] = static_cast<d::byte>(0xff >> ((8 - bits % 8) % 8));
+        n.back() = odd ? 0x01 : 0x02;
+        return n;
+    };
+    d::rsa::public_key key;
+    const bytes_t f4{0x01, 0x00, 0x01};
+    CHECK(d::rsa::parse(spki(modulus(2048, true), f4), key) && key.bits == 2048 && key.e == 65537);
+    CHECK(d::rsa::parse(spki(modulus(4096, true), f4), key) && key.bits == 4096);
+    CHECK(!d::rsa::parse(spki(modulus(2047, true), f4), key));        // too short
+    CHECK(!d::rsa::parse(spki(modulus(4097, true), f4), key));        // too long
+    CHECK(!d::rsa::parse(spki(modulus(2048, false), f4), key));       // even modulus
+    CHECK(!d::rsa::parse(spki(modulus(2048, true), {0x02}), key));    // even exponent
+    CHECK(!d::rsa::parse(spki(modulus(2048, true), {0x01}), key));    // exponent 1
+    CHECK(!d::rsa::parse(spki(modulus(2048, true), hex("0100000001")), key)); // above 2^32 - 1
+    // An ECDSA P-256 key is not an RSA key.
+    const auto identity = test_identity();
+    const auto leaf = identity.leaf_certificate();
+    const auto ec = d::certificate_public_key(view(reinterpret_cast<const d::byte*>(leaf.data()), leaf.size()));
+    REQUIRE(!ec.empty());
+    CHECK(!d::rsa::parse(ec, key));
 }
 
 TEST("tls: ChaCha20-Poly1305 matches RFC 8439 section 2.8.2") {
