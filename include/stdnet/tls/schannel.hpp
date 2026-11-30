@@ -130,6 +130,14 @@ public:
     }
 
     // A pin, a trust-verification sender, or a name to validate with the Web PKI.
+    // TLS 1.3 and 1.2 (#45). Schannel chooses the suites, groups and signature schemes from the
+    // system's policy: a restriction of them cannot be honoured by this engine.
+    static bool supports(const engine_config& c) noexcept {
+        const auto known = [](protocol_version v) { return v == protocol_version::tls1_2 || v == protocol_version::tls1_3; };
+        return (c.protocols.empty() || std::ranges::any_of(c.protocols, known)) && c.cipher_suites.empty() &&
+               c.groups.empty() && c.signature_algorithms.empty();
+    }
+
     static bool can_authenticate_server(const engine_config& c) noexcept {
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || !detail::web_pki_name(c.server_name).empty();
     }
@@ -140,6 +148,7 @@ public:
         role_chosen_ = true;
         state_ = state::handshake;
         if (!config_ || !can_authenticate_server(*config_)) return fail(errc::no_trust_policy), true;
+        if (!supports(*config_)) return fail(errc::unsupported_parameters), true;
         if (!setup()) {
             if (state_ != state::failed) fail(errc::internal_error);
             return true;
@@ -261,6 +270,9 @@ public:
     std::string_view alpn() const noexcept { return alpn_; }
     tls::role role() const noexcept { return tls::role::client; }
     std::span<const std::span<const std::byte>> peer_certificates() const noexcept { return chain_; }
+    protocol_version negotiated_version() const noexcept { return handshake_complete() ? negotiated_.version : protocol_version::none; }
+    cipher_suite negotiated_cipher_suite() const noexcept { return handshake_complete() ? negotiated_.suite : cipher_suite::none; }
+    named_group negotiated_group() const noexcept { return handshake_complete() ? negotiated_.group : named_group::none; }
     bool wants_input() const noexcept {
         return in_ && state_ != state::idle && state_ != state::failed && state_ != state::wait_trust && !eof_ &&
                app_size_ == 0 && !peer_closed_ && in_end_ != in_->size();
@@ -342,7 +354,12 @@ private:
         }
 #endif
         detail::schannel_tls_parameters parameters;
-        parameters.disabled_protocols = ~static_cast<DWORD>(SP_PROT_TLS1_3_CLIENT); // TLS 1.3 only
+        // TLS 1.3 only, unless TLS 1.2 is allowed explicitly (#45).
+        DWORD enabled = 0;
+        const auto& versions = config_->protocols;
+        if (versions.empty() || std::ranges::find(versions, protocol_version::tls1_3) != versions.end()) enabled |= SP_PROT_TLS1_3_CLIENT;
+        if (std::ranges::find(versions, protocol_version::tls1_2) != versions.end()) enabled |= SP_PROT_TLS1_2_CLIENT;
+        parameters.disabled_protocols = ~enabled;
         detail::schannel_credentials credentials;
         credentials.flags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO;
         credentials.tls_parameter_count = 1;
@@ -434,6 +451,16 @@ private:
     // The handshake is verified: ALPN, the server's chain, the trust policy.
     void finish_handshake(const SecBuffer& last_flight) noexcept {
         if (QueryContextAttributesW(&context_, SECPKG_ATTR_STREAM_SIZES, &sizes_) != SEC_E_OK) return fail(errc::internal_error);
+        // What was negotiated (#45): the IANA suite, and for an (EC)DHE exchange the named group.
+        SecPkgContext_CipherInfo info{};
+        info.dwVersion = SECPKGCONTEXT_CIPHERINFO_V1;
+        if (QueryContextAttributesW(&context_, SECPKG_ATTR_CIPHER_INFO, &info) == SEC_E_OK) {
+            negotiated_.version = (info.dwProtocol & SP_PROT_TLS1_3_CLIENT) ? protocol_version::tls1_3
+                                  : (info.dwProtocol & SP_PROT_TLS1_2_CLIENT) ? protocol_version::tls1_2
+                                                                               : protocol_version::none;
+            negotiated_.suite = static_cast<cipher_suite>(info.dwCipherSuite & 0xffff);
+            negotiated_.group = static_cast<named_group>(info.dwKeyType & 0xffff);
+        }
         SecPkgContext_ApplicationProtocol protocol{};
         if (QueryContextAttributesW(&context_, SECPKG_ATTR_APPLICATION_PROTOCOL, &protocol) == SEC_E_OK &&
             protocol.ProtoNegoStatus == SecApplicationProtocolNegotiationStatus_Success && protocol.ProtocolIdSize != 0) {
@@ -590,6 +617,11 @@ private:
     std::size_t in_end_ = 0, app_begin_ = 0, app_size_ = 0, extra_at_ = 0;
     std::vector<std::byte> out_, held_;
     std::size_t out_begin_ = 0;
+    struct negotiated_parameters {
+        protocol_version version = protocol_version::none;
+        cipher_suite suite = cipher_suite::none;
+        named_group group = named_group::none;
+    } negotiated_; // read once the handshake is verified
     state state_ = state::idle;
     bool role_chosen_ = false, eof_ = false, peer_closed_ = false, close_queued_ = false, close_written_ = false;
     bool post_handshake_ = false; // InitializeSecurityContext owns the input until the exchange ends

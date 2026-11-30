@@ -20,6 +20,7 @@
 #pragma once
 
 #include "credentials.hpp"
+#include "parameters.hpp"
 #include "trust_verifier.hpp"
 
 #include <algorithm>
@@ -91,7 +92,20 @@ struct engine_config {
     trust_verifier verify_trust;                  // client: the trust-verification sender
     std::vector<certificate> trust_anchors;       // client: roots for Web PKI validation (OpenSSL, mbedTLS)
     random_source random = &system_random;
+    // RFC 9622 §6.3.1 restrictions, in order of preference; empty: the engine's defaults (#45).
+    std::vector<protocol_version> protocols;
+    std::vector<cipher_suite> cipher_suites;
+    std::vector<named_group> groups;
+    std::vector<signature_scheme> signature_algorithms;
 };
+
+namespace detail {
+// Whether a restriction list allows a value (an empty list allows everything).
+template <class T>
+bool allows(const std::vector<T>& list, T value) noexcept {
+    return list.empty() || std::ranges::find(list, value) != list.end();
+}
+} // namespace detail
 
 // [net.tls.engine.concept]
 template <class E>
@@ -100,6 +114,10 @@ concept engine = std::constructible_from<E, std::shared_ptr<const engine_config>
     // whether a client with this configuration can authenticate a server (secure by default: if
     // not, initiate() fails with errc::no_trust_policy before connecting)
     { E::can_authenticate_server(config) } noexcept -> std::same_as<bool>;
+    // whether the engine can honour the allowed protocols, cipher suites, groups and signature
+    // algorithms of the configuration (if not: unsupported_parameters, and not_supported for the
+    // TAPS layer, which checks it before connecting or listening)
+    { E::supports(config) } noexcept -> std::same_as<bool>;
     // role, fixed before the handshake: false if the engine does not support it
     { e.set_role(r) } noexcept -> std::same_as<bool>;
     // transport -> engine
@@ -132,6 +150,10 @@ concept engine = std::constructible_from<E, std::shared_ptr<const engine_config>
     { ce.wants_input() } noexcept -> std::same_as<bool>;
     // close_notify has been handed to the transport (send_buffer drained)
     { ce.close_sent() } noexcept -> std::same_as<bool>;
+    // what the handshake negotiated (none before it completes, or when the engine cannot tell)
+    { ce.negotiated_version() } noexcept -> std::same_as<protocol_version>;
+    { ce.negotiated_cipher_suite() } noexcept -> std::same_as<cipher_suite>;
+    { ce.negotiated_group() } noexcept -> std::same_as<named_group>;
 };
 
 // [net.tls.builtin_engine]
@@ -168,11 +190,24 @@ public:
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust);
     }
 
+    // Its only protocol, suite, group and signature scheme must be allowed (#45).
+    static bool supports(const engine_config& c) noexcept {
+        return detail::allows(c.protocols, protocol_version::tls1_3) &&
+               detail::allows(c.cipher_suites, static_cast<cipher_suite>(detail::suite)) &&
+               detail::allows(c.groups, static_cast<named_group>(detail::group)) &&
+               detail::allows(c.signature_algorithms, static_cast<signature_scheme>(detail::signature_scheme));
+    }
+
     // Fixes the role; a client queues its ClientHello. Repeating the same role is accepted.
     bool set_role(tls::role r) noexcept {
         if (role_chosen_) return r == role_;
         role_chosen_ = true;
         role_ = r;
+        if (config_ && !supports(*config_)) {
+            state_ = state::wait_hello; // a state that can fail
+            fail(errc::unsupported_parameters, false);
+            return true;
+        }
         if (r == tls::role::server) {
             state_ = state::wait_hello;
             if (!config_ || !config_->identity) fail(errc::no_local_identity, false);
@@ -275,6 +310,15 @@ public:
     }
     tls::role role() const noexcept { return role_; }
     std::span<const std::span<const std::byte>> peer_certificates() const noexcept { return {chain_.data(), chain_count_}; }
+    protocol_version negotiated_version() const noexcept {
+        return handshake_complete() ? protocol_version::tls1_3 : protocol_version::none;
+    }
+    cipher_suite negotiated_cipher_suite() const noexcept {
+        return handshake_complete() ? static_cast<cipher_suite>(detail::suite) : cipher_suite::none;
+    }
+    named_group negotiated_group() const noexcept {
+        return handshake_complete() ? static_cast<named_group>(detail::group) : named_group::none;
+    }
     // The engine needs bytes from the peer to make progress (and has room for them).
     bool wants_input() const noexcept {
         return state_ != state::idle && state_ != state::failed && state_ != state::wait_trust && !eof_ &&

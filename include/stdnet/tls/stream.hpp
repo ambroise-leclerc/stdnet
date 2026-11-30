@@ -106,6 +106,19 @@ public:
         std::lock_guard lk(state_->mutex);
         return state_->engine.handshake_complete();
     }
+    // What the handshake negotiated (#45); none before it completes.
+    protocol_version negotiated_version() const noexcept {
+        std::lock_guard lk(state_->mutex);
+        return state_->engine.negotiated_version();
+    }
+    cipher_suite negotiated_cipher_suite() const noexcept {
+        std::lock_guard lk(state_->mutex);
+        return state_->engine.negotiated_cipher_suite();
+    }
+    named_group negotiated_group() const noexcept {
+        std::lock_guard lk(state_->mutex);
+        return state_->engine.negotiated_group();
+    }
     // DER certificate of the peer (empty if none: a server does not ask the client for one).
     // Valid until the stream is destroyed.
     std::span<const std::byte> peer_certificate() const noexcept {

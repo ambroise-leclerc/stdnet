@@ -117,6 +117,47 @@ inline X509_STORE* openssl_default_store() noexcept {
     return store;
 }
 
+// OpenSSL's names for the groups this engine can be restricted to (#45); empty if unknown.
+inline std::string_view openssl_group_name(named_group g) noexcept {
+    switch (g) {
+    case named_group::secp256r1: return "P-256";
+    case named_group::secp384r1: return "P-384";
+    case named_group::secp521r1: return "P-521";
+    case named_group::x25519: return "X25519";
+    case named_group::x448: return "X448";
+    case named_group::secp256r1_mlkem768: return "SecP256r1MLKEM768";
+    case named_group::x25519_mlkem768: return "X25519MLKEM768";
+    case named_group::secp384r1_mlkem1024: return "SecP384r1MLKEM1024";
+    default: return {};
+    }
+}
+
+// The negotiated group, from SSL_get_negotiated_group's NID.
+inline named_group openssl_group(int nid) noexcept {
+    switch (nid) {
+    case NID_X9_62_prime256v1: return named_group::secp256r1;
+    case NID_secp384r1: return named_group::secp384r1;
+    case NID_secp521r1: return named_group::secp521r1;
+    case NID_X25519: return named_group::x25519;
+    case NID_X448: return named_group::x448;
+    default: // a group without NID (the hybrid post-quantum ones): its TLS code point
+        return (nid & TLSEXT_nid_unknown) ? static_cast<named_group>(nid & 0xffff) : named_group::none;
+    }
+}
+
+// A colon-separated list of names, or false if a value has no name.
+template <class T, class Name>
+bool openssl_list(const std::vector<T>& values, Name name, std::string& out) {
+    out.clear();
+    for (const auto v : values) {
+        const std::string_view n = name(v);
+        if (n.empty()) return false;
+        if (!out.empty()) out += ':';
+        out += n;
+    }
+    return true;
+}
+
 } // namespace detail
 
 class openssl_engine {
@@ -133,6 +174,16 @@ public:
     }
 
     // A pin, a trust-verification sender, or a name to validate with the Web PKI.
+    // TLS 1.3 and 1.2; the suites, groups and signature schemes OpenSSL names (#45). A group or a
+    // scheme this OpenSSL build lacks (ML-KEM before 3.5) fails at set_role.
+    static bool supports(const engine_config& c) noexcept {
+        const auto known_version = [](protocol_version v) { return v == protocol_version::tls1_2 || v == protocol_version::tls1_3; };
+        return (c.protocols.empty() || std::ranges::any_of(c.protocols, known_version)) &&
+               std::ranges::all_of(c.cipher_suites, [](cipher_suite s) { return !name(s).empty(); }) &&
+               std::ranges::all_of(c.groups, [](named_group g) { return !detail::openssl_group_name(g).empty(); }) &&
+               std::ranges::all_of(c.signature_algorithms, [](signature_scheme s) { return !name(s).empty(); });
+    }
+
     static bool can_authenticate_server(const engine_config& c) noexcept {
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || !detail::web_pki_name(c.server_name).empty();
     }
@@ -144,6 +195,7 @@ public:
         state_ = state::handshake;
         if (r == tls::role::server && (!config_ || !config_->identity)) return fail(errc::no_local_identity), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
+        if (!supports(*config_)) return fail(errc::unsupported_parameters), true;
         if (!setup()) {
             if (state_ != state::failed) fail(errc::internal_error);
             return true;
@@ -250,6 +302,20 @@ public:
     }
     bool close_sent() const noexcept { return close_written_ && out_begin_ == out_end_ && (!wbio_ || BIO_ctrl_pending(wbio_) == 0); }
 
+    protocol_version negotiated_version() const noexcept {
+        if (!handshake_complete()) return protocol_version::none;
+        return static_cast<protocol_version>(SSL_version(ssl_));
+    }
+    cipher_suite negotiated_cipher_suite() const noexcept {
+        if (!handshake_complete()) return cipher_suite::none;
+        const SSL_CIPHER* c = SSL_get_current_cipher(ssl_);
+        return c ? static_cast<cipher_suite>(SSL_CIPHER_get_protocol_id(c)) : cipher_suite::none;
+    }
+    named_group negotiated_group() const noexcept {
+        if (!handshake_complete()) return named_group::none;
+        return detail::openssl_group(SSL_get_negotiated_group(ssl_));
+    }
+
     SSL* native_handle() const noexcept { return ssl_; }
 
 private:
@@ -286,12 +352,18 @@ private:
         ERR_clear_error();
         ctx_ = SSL_CTX_new(TLS_method());
         if (!ctx_) return false;
-        SSL_CTX_set_min_proto_version(ctx_, TLS1_3_VERSION);
-        SSL_CTX_set_max_proto_version(ctx_, TLS1_3_VERSION);
+        // TLS 1.3 only, unless TLS 1.2 is allowed explicitly (#45).
+        const auto& versions = config_->protocols;
+        const bool v12 = std::ranges::find(versions, protocol_version::tls1_2) != versions.end();
+        const bool v13 = versions.empty() || std::ranges::find(versions, protocol_version::tls1_3) != versions.end();
+        SSL_CTX_set_min_proto_version(ctx_, v12 ? TLS1_2_VERSION : TLS1_3_VERSION);
+        SSL_CTX_set_max_proto_version(ctx_, v13 ? TLS1_3_VERSION : TLS1_2_VERSION);
+        SSL_CTX_set_options(ctx_, SSL_OP_NO_RENEGOTIATION); // TLS 1.2: no renegotiation
         SSL_CTX_set_session_cache_mode(ctx_, SSL_SESS_CACHE_OFF);
         SSL_CTX_set_num_tickets(ctx_, 0); // no resumption
         ssl_ = SSL_new(ctx_);
         if (!ssl_) return false;
+        if (!restrict()) return fail(errc::unsupported_parameters), false;
         rbio_ = BIO_new(BIO_s_mem());
         wbio_ = BIO_new(BIO_s_mem());
         if (!rbio_ || !wbio_) {
@@ -351,6 +423,32 @@ private:
         SSL_set_verify(ssl_, SSL_VERIFY_PEER, nullptr);
         SSL_CTX_set_cert_verify_callback(ctx_, &openssl_engine::verify_certificate, nullptr);
         SSL_set_connect_state(ssl_);
+        return true;
+    }
+
+    // The allowed cipher suites, groups and signature schemes (#45), in order of preference.
+    bool restrict() noexcept {
+        std::string list;
+        try {
+            if (!config_->cipher_suites.empty()) {
+                if (!detail::openssl_list(config_->cipher_suites, [](cipher_suite s) { return name(s); }, list) ||
+                    SSL_set_ciphersuites(ssl_, list.c_str()) != 1)
+                    return false;
+            }
+            if (!config_->groups.empty()) {
+                if (!detail::openssl_list(config_->groups, &detail::openssl_group_name, list) ||
+                    SSL_set1_groups_list(ssl_, list.c_str()) != 1)
+                    return false;
+            }
+            if (!config_->signature_algorithms.empty()) {
+                if (!detail::openssl_list(config_->signature_algorithms, [](signature_scheme s) { return name(s); }, list) ||
+                    SSL_set1_sigalgs_list(ssl_, list.c_str()) != 1)
+                    return false;
+            }
+        } catch (...) {
+            return false;
+        }
+        ERR_clear_error();
         return true;
     }
 

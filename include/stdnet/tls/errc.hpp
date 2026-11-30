@@ -53,6 +53,7 @@ enum class errc {
     too_many_handshakes,      // the listener's limit of concurrent handshakes is reached
     not_established,          // data operation before the handshake completed, or after a failure
     no_trust_policy,          // a client needs pinned certificates or a trust verification sender
+    unsupported_parameters,   // the engine cannot honour the allowed protocols, suites, groups or signatures
 };
 
 class tls_category_impl final : public std::error_category {
@@ -96,6 +97,7 @@ public:
         case errc::too_many_handshakes: return "too many concurrent TLS handshakes";
         case errc::not_established: return "TLS connection not established";
         case errc::no_trust_policy: return "a TLS client needs a pinned server certificate or a trust verification sender";
+        case errc::unsupported_parameters: return "the TLS engine cannot honour the allowed protocols, cipher suites, groups or signature algorithms";
         }
         return "unknown TLS error";
     }

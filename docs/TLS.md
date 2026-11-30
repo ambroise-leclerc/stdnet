@@ -87,6 +87,21 @@ of the TAPS layer.
 
 ## Semantics
 
+* The RFC 9622 restrictions (#45): `allowed_protocols`, `cipher_suites`, `groups` and
+  `signature_algorithms` (IANA code points, `<stdnet/tls/parameters.hpp>`), in order of preference.
+  An empty list leaves the choice to the engine. A list the engine cannot honour fails with
+  `error::not_supported` in `preconnection::select()`, `initiate` and `listen` (and
+  `tls::errc::unsupported_parameters` from an engine driven directly): never a silent widening.
+  `connection` and `tls::stream` report `negotiated_version()`, `negotiated_cipher_suite()` and
+  `negotiated_group()` (`none` when the engine cannot tell: the group with mbedTLS).
+
+  | Engine | Protocols | Suites, groups, signature schemes |
+  |---|---|---|
+  | built-in | TLS 1.3 | its single suite, group and scheme must be allowed |
+  | OpenSSL | TLS 1.3, and TLS 1.2 when allowed explicitly | any OpenSSL names (ML-KEM hybrids from OpenSSL 3.5) |
+  | mbedTLS | TLS 1.3 | the TLS 1.3 suites; secp256r1/384r1/521r1, x25519, x448; no EdDSA |
+  | Schannel | TLS 1.3, and TLS 1.2 when allowed explicitly | not restrictable (the system's policy): refused |
+
 * `async_receive` completing with 0 is an **authenticated** end of stream (close_notify). The end
   of the transport without close_notify is `tls::errc::truncated_stream`, an error.
 * `async_send` encrypts and transmits the whole buffer sequence, in records of at most 16 KiB (or
@@ -183,6 +198,7 @@ adaptors use exactly these members:
 |---|---|
 | `E(std::shared_ptr<const engine_config>)` | construction; nothing happens until the role is set |
 | `static bool can_authenticate_server(const engine_config&)` | a client with this configuration can authenticate a server; `initiate` checks it before connecting (`no_trust_policy`) |
+| `static bool supports(const engine_config&)` | the engine can honour the allowed protocols, suites, groups and signature schemes (#45); `select()` checks it (`not_supported`), `set_role` fails with `unsupported_parameters` |
 | `bool set_role(role)` | fixes the role once (a client queues its first flight); `false` for another role later |
 | `span<byte> receive_buffer()`, `received(n)`, `received_eof()` | bytes from the transport, and its end |
 | `span<const byte> send_buffer()`, `sent(n)` | bytes for the transport (handshake flights, records, alerts) |
@@ -193,6 +209,7 @@ adaptors use exactly these members:
 | `handshake_complete()`, `peer_closed()`, `failed()`, `error()` | state; `peer_closed` is the authenticated end of the stream (close_notify) |
 | `alpn()`, `role()`, `peer_certificates()` | the negotiated protocol, the role, the peer's chain (DER, leaf first) |
 | `wants_input()`, `close_sent()` | more bytes from the peer are needed and there is room; close_notify has left `send_buffer` |
+| `negotiated_version()`, `negotiated_cipher_suite()`, `negotiated_group()` | what the handshake negotiated (#45), `none` before it completes or when the engine cannot tell |
 
 `tls::server_engine` keeps the phase 1 behaviour: a `builtin_engine` whose role is fixed to server
 at construction. The adaptors serialise the calls on one engine (one mutex per stream). The other engines only have
@@ -400,8 +417,8 @@ cleartext.
 
 ## Not implemented yet
 
-* The other `security_parameters` of RFC 9622 §6.3 (allowed protocols, groups, cipher suites,
-  signature algorithms, session cache, PSK) and the identity-challenge callback; client
+* The other `security_parameters` of RFC 9622 §6.3 (session cache, PSK) and the
+  identity-challenge callback; client
   certificates (sending one, and asking for one on a server).
 * Web PKI in the built-in engine (path building, names, dates): by design, it is the job of the
   OpenSSL and mbedTLS engines (and of the trust-verification sender for custom policies).

@@ -124,6 +124,26 @@ public:
         max_handshakes_ = n == 0 ? 1 : n;
         return *this;
     }
+    // RFC 9622 §6.3.1 "Allowed security protocols", "Ciphersuites", "Groups" and "Signature
+    // algorithms" (#45): the values the handshake may use, in order of preference. An empty list
+    // (the default) leaves the choice to the engine; a list the engine cannot honour makes
+    // initiate(), listen() and preconnection::select() fail with error::not_supported.
+    security_parameters& allowed_protocols(std::vector<tls::protocol_version> v) {
+        protocols_ = std::move(v);
+        return *this;
+    }
+    security_parameters& cipher_suites(std::vector<tls::cipher_suite> v) {
+        suites_ = std::move(v);
+        return *this;
+    }
+    security_parameters& groups(std::vector<tls::named_group> v) {
+        groups_ = std::move(v);
+        return *this;
+    }
+    security_parameters& signature_algorithms(std::vector<tls::signature_scheme> v) {
+        signatures_ = std::move(v);
+        return *this;
+    }
 
     bool is_disabled() const noexcept { return disabled_; }
     const tls::credentials& local_identity() const noexcept { return identity_; }
@@ -133,12 +153,41 @@ public:
     const std::vector<tls::certificate>& trust_anchors() const noexcept { return anchors_; }
     std::chrono::milliseconds handshake_timeout() const noexcept { return handshake_timeout_; }
     std::size_t max_concurrent_handshakes() const noexcept { return max_handshakes_; }
+    const std::vector<tls::protocol_version>& allowed_protocols() const noexcept { return protocols_; }
+    const std::vector<tls::cipher_suite>& cipher_suites() const noexcept { return suites_; }
+    const std::vector<tls::named_group>& groups() const noexcept { return groups_; }
+    const std::vector<tls::signature_scheme>& signature_algorithms() const noexcept { return signatures_; }
+
+#if defined(STDNET_LIB_TLS)
+    // Copies the RFC 9622 restrictions into an engine configuration.
+    void apply_restrictions(tls::engine_config& c) const {
+        c.protocols = protocols_;
+        c.cipher_suites = suites_;
+        c.groups = groups_;
+        c.signature_algorithms = signatures_;
+    }
+    // Whether the engine of the TAPS layer can honour them.
+    bool restrictions_supported() const noexcept {
+        if (protocols_.empty() && suites_.empty() && groups_.empty() && signatures_.empty()) return true;
+        try {
+            tls::engine_config c;
+            apply_restrictions(c);
+            return tls::default_engine::supports(c);
+        } catch (...) {
+            return false;
+        }
+    }
+#endif
 
 private:
     bool disabled_ = false;
     tls::credentials identity_;
     std::vector<std::string> alpn_;
     std::vector<tls::certificate> pinned_;
+    std::vector<tls::protocol_version> protocols_;
+    std::vector<tls::cipher_suite> suites_;
+    std::vector<tls::named_group> groups_;
+    std::vector<tls::signature_scheme> signatures_;
     tls::trust_verifier verify_;
     std::vector<tls::certificate> anchors_;
     std::chrono::milliseconds handshake_timeout_{10000};
@@ -212,6 +261,12 @@ public:
             ec = make_error_code(error::not_supported); // profile without a TLS engine
             return std::nullopt;
         }
+#if defined(STDNET_LIB_TLS)
+        if (secure && !security_.restrictions_supported()) {
+            ec = make_error_code(error::not_supported); // allowed protocols, suites... the engine cannot honour (#45)
+            return std::nullopt;
+        }
+#endif
         auto ok = [](preference p, bool has) {
             return !((p == preference::require && !has) || (p == preference::prohibit && has));
         };
@@ -308,6 +363,26 @@ public:
         if (auto* t = std::get_if<2>(&sock_)) return t->peer_certificate();
 #endif
         return {};
+    }
+    // What the handshake negotiated (#45); none on a cleartext connection, and none for what the
+    // engine cannot tell (the group with mbedTLS).
+    tls::protocol_version negotiated_version() const noexcept {
+#if defined(STDNET_LIB_TLS)
+        if (auto* t = std::get_if<2>(&sock_)) return t->negotiated_version();
+#endif
+        return tls::protocol_version::none;
+    }
+    tls::cipher_suite negotiated_cipher_suite() const noexcept {
+#if defined(STDNET_LIB_TLS)
+        if (auto* t = std::get_if<2>(&sock_)) return t->negotiated_cipher_suite();
+#endif
+        return tls::cipher_suite::none;
+    }
+    tls::named_group negotiated_group() const noexcept {
+#if defined(STDNET_LIB_TLS)
+        if (auto* t = std::get_if<2>(&sock_)) return t->negotiated_group();
+#endif
+        return tls::named_group::none;
     }
 
     ip::address remote_address() const {
@@ -909,6 +984,7 @@ struct initiate_op : op_base {
             c->pinned_certificates = sp.pinned_server_certificate();
             c->verify_trust = sp.trust_verification();
             c->trust_anchors = sp.trust_anchors();
+            sp.apply_restrictions(*c);
             if (!tls::default_engine::can_authenticate_server(*c)) {
                 error = make_error_code(tls::errc::no_trust_policy);
                 return nullptr;
@@ -1025,6 +1101,7 @@ struct listener_state {
         auto c = std::make_shared<tls::engine_config>();
         c->identity = sp.local_identity();
         c->alpn = sp.alpn();
+        sp.apply_restrictions(*c);
         config = std::move(c);
         timeout = sp.handshake_timeout();
         slots.resize(sp.max_concurrent_handshakes());
