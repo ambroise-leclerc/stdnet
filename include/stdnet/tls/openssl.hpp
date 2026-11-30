@@ -726,7 +726,7 @@ private:
     // for, or a renewed identity gets a full handshake.
     static int bind_ticket(SSL* ssl, void* arg) {
         auto* self = static_cast<openssl_engine*>(arg);
-        detail::digest binding{}; // zeros without an identity: never accepted
+        detail::digest binding{}; // zeros when nothing authenticates the listener: never accepted
         detail::ticket_binding(*self->config_, self->requested_name_, binding);
         return SSL_SESSION_set1_ticket_appdata(SSL_get0_session(ssl), binding.data(), binding.size());
     }

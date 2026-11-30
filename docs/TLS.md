@@ -338,8 +338,9 @@ l.renew(new_default_id, {{"api.example.com", new_api_id}});
   an initiated one, empty for an IP literal, which is not sent (RFC 6066 §3). The exception is
   mbedTLS checking an IP address against the certificate (Web PKI): it sends what it checks, and
   the accessor then reports it.
-* A session ticket is bound to the name it was issued for and to the certificate that served it:
-  it is resumed only under that name and while the listener presents the same certificate for it,
+* A session ticket is bound to the name it was issued for and to the certificate that served it
+  (for a listener with only an external PSK, to that PSK): it is resumed only under that name and
+  while the listener presents the same certificate (or PSK) for it,
   so a ticket cannot carry a client from one identity to another, to a name the listener no longer
   serves, or past a renewal (`listener::renew`) through a shared session cache. The built-in engine
   keeps the binding in the encrypted ticket, OpenSSL in the ticket's application data, mbedTLS in
@@ -429,7 +430,9 @@ auto device = net::security_parameters{}.pre_shared_key(psk);
   at most 7 days; a ticket of the previous key stays valid); the servers sharing a cache accept
   each other's tickets. A client given a cache keeps the tickets per server name, each used once,
   and offers the most recent in its next handshake with that server; it sends
-  `psk_key_exchange_modes` whenever it has a cache, so that servers issue tickets.
+  `psk_key_exchange_modes` whenever it has a cache, so that servers issue tickets. Ticket ages and
+  lifetimes follow `std::chrono::system_clock`: on bare metal, back it with an RTC or SNTP (newlib:
+  `_gettimeofday`), or a cache cannot expire its tickets.
 * **psk_dhe_ke only**: a resumed handshake still runs an (EC)DHE exchange (forward secrecy).
   0-RTT is not supported.
 * **Trust**: a resumed session is authenticated by the session it resumes. Before offering a

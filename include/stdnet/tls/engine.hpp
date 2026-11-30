@@ -167,14 +167,15 @@ inline const credentials* select_identity(const engine_config& c, std::string_vi
     return c.identity ? &c.identity : nullptr;
 }
 // What a ticket is bound to (#49): SHA-256 of the requested server_name (its length, then the name
-// in ASCII lower case without its trailing dot; empty without server_name) and of the leaf
-// certificate of the identity this listener presents for it. A ticket resumes only under the same
-// name and while that identity is unchanged: another name, a name served by another identity or by
-// none, and a certificate renewed with listener::renew() get a full handshake. False if no
-// identity serves the name (no ticket then).
+// in ASCII lower case without its trailing dot; empty without server_name) and of what
+// authenticates this listener for it: the leaf certificate of the identity it presents, or, for a
+// listener with only an external PSK, that PSK (its identity and a digest of its key). A ticket
+// resumes only under the same name and while that authentication is unchanged: another name, a
+// name served by another identity or by none, a certificate renewed with listener::renew() or a
+// new PSK get a full handshake. False if nothing authenticates the listener (no ticket then).
 inline bool ticket_binding(const engine_config& c, std::string_view name, digest& out) noexcept {
     const auto* identity = select_identity(c, name);
-    if (!identity) return false;
+    if (!identity && !c.psk) return false;
     name = without_root(name);
     sha256 h;
     const std::array<byte, 2> length{static_cast<byte>(name.size() >> 8), static_cast<byte>(name.size())};
@@ -183,8 +184,20 @@ inline bool ticket_binding(const engine_config& c, std::string_view name, digest
         const std::array<byte, 1> b{static_cast<byte>(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch)};
         h.update(b);
     }
-    const auto leaf = identity->leaf_certificate();
-    h.update(view(reinterpret_cast<const byte*>(leaf.data()), leaf.size()));
+    if (identity) {
+        const std::array<byte, 1> kind{0}; // a certificate
+        h.update(kind);
+        const auto leaf = identity->leaf_certificate();
+        h.update(view(reinterpret_cast<const byte*>(leaf.data()), leaf.size()));
+    } else {
+        const std::array<byte, 1> kind{1}; // an external PSK
+        h.update(kind);
+        const std::array<byte, 2> size{static_cast<byte>(c.psk.identity.size() >> 8), static_cast<byte>(c.psk.identity.size())};
+        h.update(size);
+        h.update(bytes(c.psk.identity));
+        const auto key = std::as_bytes(std::span(c.psk.key));
+        h.update(hash(view(reinterpret_cast<const byte*>(key.data()), key.size())));
+    }
     out = h.result();
     return true;
 }

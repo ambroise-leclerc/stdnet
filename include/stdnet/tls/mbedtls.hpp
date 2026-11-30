@@ -771,7 +771,7 @@ private:
     // resumed only under the server_name it was issued for (parsed before the pre_shared_key, so
     // known here) and while the identity this listener presents for that name is unchanged.
     detail::digest ticket_binding(const unsigned char* ticket, std::size_t size) const noexcept {
-        detail::digest name{}; // zeros without an identity: parse_ticket refuses that case first
+        detail::digest name{}; // zeros when nothing authenticates the listener: parse_ticket refuses that case first
         detail::ticket_binding(*config_, requested_name_, name);
         return detail::hmac(detail::view(reinterpret_cast<const detail::byte*>(tickets_->binding.data()), tickets_->binding.size()),
                             {name, detail::view(reinterpret_cast<const detail::byte*>(ticket), size)});
@@ -791,7 +791,8 @@ private:
     static int parse_ticket(void* self_pointer, mbedtls_ssl_session* session, unsigned char* buffer, std::size_t size) {
         auto* self = static_cast<mbedtls_engine*>(self_pointer);
         constexpr std::size_t tag = 32;
-        if (size <= tag || !detail::select_identity(*self->config_, self->requested_name_)) return MBEDTLS_ERR_SSL_INVALID_MAC;
+        detail::digest unused{};
+        if (size <= tag || !detail::ticket_binding(*self->config_, self->requested_name_, unused)) return MBEDTLS_ERR_SSL_INVALID_MAC;
         std::lock_guard lock(self->tickets_->mutex);
         const auto binding = self->ticket_binding(buffer, size - tag);
         if (!detail::equal_secret(binding, detail::view(reinterpret_cast<const detail::byte*>(buffer + size - tag), tag)))

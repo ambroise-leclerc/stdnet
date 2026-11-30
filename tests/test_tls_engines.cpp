@@ -400,7 +400,8 @@ void external_psk() {
         server.set_role(tls::role::server);
         pump(client, server);
         CHECK(client.failed() && server.failed());
-        CHECK(server.error() == tls::errc::handshake_failure);
+        // handshake_failure from the built-in server; OpenSSL's alert depends on its version.
+        if (std::is_same_v<S, tls::builtin_engine>) CHECK(server.error() == tls::errc::handshake_failure);
     }
 }
 
