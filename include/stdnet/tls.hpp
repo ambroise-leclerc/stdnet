@@ -53,6 +53,10 @@ public:
     static certificate from_pem(Args&&...) = delete;
     template <class... Args>
     static certificate from_der(Args&&...) = delete;
+    template <class... Args>
+    static certificate all_from_pem(Args&&...) = delete;
+    template <class... Args>
+    static certificate all_from_pem_file(Args&&...) = delete;
 };
 
 namespace detail {

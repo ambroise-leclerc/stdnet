@@ -102,7 +102,8 @@ namespace std::net {
     enum class errc { /* one value per TLS alert (RFC 8446 §6), then local conditions */ };
     const error_category& tls_category() noexcept;
     class credentials;               // from_pem, from_der: certificate chain and private key
-    class certificate;               // from_pem, from_der: one certificate, e.g. a pinned server certificate
+    class certificate;               // from_pem, from_der: one certificate (a pinned server certificate);
+                                     // all_from_pem, all_from_pem_file: a bundle (trust anchors)
     struct trust_request;            // server name and certificate chain given to trust verification
     class trust_verifier;            // trust_request -> sender of bool (RFC 9622 trust verification)
     inline constexpr bool available;

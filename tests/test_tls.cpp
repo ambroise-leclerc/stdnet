@@ -519,6 +519,48 @@ TEST("tls: a certificate loads from PEM and DER and exposes its public key") {
     CHECK(!tls::certificate{});
 }
 
+TEST("tls: all_from_pem loads a bundle, ignoring the text outside CERTIFICATE blocks (#41)") {
+    const auto cert = read_file(fixtures + "/cert.pem");
+    const auto other = read_file(fixtures + "/other-cert.pem");
+    const auto ca = read_file(fixtures + "/ca-cert.pem");
+    std::error_code ec;
+    // A bundle as distributions ship them: comments, then blocks; another block type is skipped.
+    const std::string bundle = "# Issuer: CN=stdnet test\n" + cert + "\n# second\n" + other +
+                               "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n" + ca + "trailing text";
+    const auto all = tls::certificate::all_from_pem(bundle, ec);
+    REQUIRE(!ec && all.size() == 3);
+    CHECK(std::ranges::equal(all[0].der(), tls::certificate::from_pem(cert).der()));
+    CHECK(std::ranges::equal(all[1].der(), tls::certificate::from_pem(other).der()));
+    CHECK(std::ranges::equal(all[2].der(), tls::certificate::from_pem(ca).der()));
+    CHECK(tls::certificate::all_from_pem(cert, ec).size() == 1 && !ec);
+    // Refusals: no block, a malformed block, an unterminated block, a block that is not a certificate.
+    CHECK(tls::certificate::all_from_pem("# only comments\n", ec).empty() && ec == tls::errc::invalid_credentials);
+    CHECK(tls::certificate::all_from_pem("", ec).empty() && ec == tls::errc::invalid_credentials);
+    CHECK(tls::certificate::all_from_pem(cert + "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n", ec).empty() &&
+          ec == tls::errc::invalid_credentials);
+    CHECK(tls::certificate::all_from_pem(cert + "-----BEGIN CERTIFICATE-----\nMIIB\n", ec).empty() &&
+          ec == tls::errc::invalid_credentials);
+    CHECK(tls::certificate::all_from_pem("-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n", ec).empty() &&
+          ec == tls::errc::invalid_credentials);
+    // The size limit is the bundle's, larger than the one of a single certificate.
+    std::string large(tls::certificate::max_bundle_bytes - cert.size(), '#');
+    CHECK(tls::certificate::all_from_pem(large + cert, ec).size() == 1 && !ec);
+    CHECK(tls::certificate::all_from_pem(large + cert + "#", ec).empty() && ec == tls::errc::invalid_credentials);
+    // From a file.
+    const auto from_file = tls::certificate::all_from_pem_file(fixtures + "/ca-cert.pem", ec);
+    CHECK(!ec && from_file.size() == 1);
+    CHECK(tls::certificate::all_from_pem_file(fixtures + "/missing.pem", ec).empty() && ec == tls::errc::invalid_credentials);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    bool threw = false;
+    try {
+        (void)tls::certificate::all_from_pem("nothing");
+    } catch (const std::system_error& e) {
+        threw = e.code() == tls::errc::invalid_credentials;
+    }
+    CHECK(threw);
+#endif
+}
+
 namespace {
 
 std::shared_ptr<tls::engine_config> client_config(std::vector<std::string> alpn = {}, const char* pin = "/cert.pem") {

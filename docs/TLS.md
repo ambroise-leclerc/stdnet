@@ -61,6 +61,7 @@ net::preconnection pc(net::remote_endpoint().with_hostname("example.com").with_p
                       net::transport_properties::reliable_stream(),
                       net::security_parameters{}.alpn({"http/1.1"}));        // Web PKI (OpenSSL)
 auto sp = net::security_parameters{}.trust_anchors({net::tls::certificate::from_pem(my_root_pem)});
+auto ca = net::security_parameters{}.trust_anchors(net::tls::certificate::all_from_pem_file("/etc/my-ca/bundle.pem"));
 ```
 
 This is the forward-compatible surface: the names come from RFC 9622 §6.3, which P3482 builds on.
@@ -151,6 +152,12 @@ the DER structure of every certificate and that the leaf matches the key, not th
 or the chain's trust (the client does). `credentials` is an immutable value: to renew, build new
 credentials and listen with them; existing connections keep their keys. `from_pem_files` is a
 hosted convenience.
+
+Certificates (pins, trust anchors): `certificate::from_pem` takes exactly one `CERTIFICATE` block;
+`certificate::all_from_pem` takes a bundle (a private CA chain, a system CA file) and returns every
+`CERTIFICATE` block in order, ignoring the text around them (comments, blocks of other types) as
+OpenSSL does. A bundle may hold up to 4 MiB (`certificate::max_bundle_bytes`); no block, or a
+malformed one, is `invalid_credentials`. `all_from_pem_file` is its hosted convenience.
 
 ## Engines
 

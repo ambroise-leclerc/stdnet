@@ -114,20 +114,12 @@ inline int base64_digit(char character) noexcept {
     return static_cast<int>((value & valid) | ~valid);
 }
 
-// Decodes the next PEM block with the given label. Returns false on a malformed block; `found`
-// is false when only whitespace remains. The decoding of the base64 digits is constant time; the
-// layout (line breaks, padding) is not secret.
-inline bool pem_block(std::string_view& source, std::string_view label, std::vector<byte>& decoded, bool& found) {
+// Decodes the body of a PEM block, `source` starting just after its BEGIN line, up to and
+// including its END line. Returns false on a malformed block. The decoding of the base64 digits is
+// constant time; the layout (line breaks, padding) is not secret.
+inline bool pem_body(std::string_view& source, std::string_view label, std::vector<byte>& decoded) {
     constexpr std::string_view whitespace = " \r\n\t";
-    decoded.clear();
-    found = false;
-    const auto first = source.find_first_not_of(whitespace);
-    if (first == source.npos) return true;
-    source.remove_prefix(first);
-    const std::string begin = "-----BEGIN " + std::string(label) + "-----";
     const std::string end = "-----END " + std::string(label) + "-----";
-    if (!source.starts_with(begin)) return false;
-    source.remove_prefix(begin.size());
     const auto stop = source.find(end);
     if (stop == source.npos) return false;
     decoded.reserve(stop / 4 * 3 + 3);
@@ -149,7 +141,51 @@ inline bool pem_block(std::string_view& source, std::string_view label, std::vec
     }
     if (decoded.empty() || count != 2 * padding || padding > 2 || (bits & ((1u << count) - 1)) != 0) return false;
     source.remove_prefix(stop + end.size());
+    return true;
+}
+
+// Decodes the next PEM block with the given label. Returns false on a malformed block, or on text
+// other than whitespace before it; `found` is false when only whitespace remains.
+inline bool pem_block(std::string_view& source, std::string_view label, std::vector<byte>& decoded, bool& found) {
+    decoded.clear();
+    found = false;
+    const auto first = source.find_first_not_of(" \r\n\t");
+    if (first == source.npos) return true;
+    source.remove_prefix(first);
+    const std::string begin = "-----BEGIN " + std::string(label) + "-----";
+    if (!source.starts_with(begin)) return false;
+    source.remove_prefix(begin.size());
+    if (!pem_body(source, label, decoded)) return false;
     found = true;
+    return true;
+}
+
+// Decodes the next PEM block with the given label anywhere in `source`, skipping the text before
+// it (the comments of a CA bundle, blocks of other types), as OpenSSL does when it reads a bundle.
+// Returns false on a malformed block; `found` is false when no such block remains.
+inline bool next_pem_block(std::string_view& source, std::string_view label, std::vector<byte>& decoded, bool& found) {
+    decoded.clear();
+    found = false;
+    const std::string begin = "-----BEGIN " + std::string(label) + "-----";
+    const auto at = source.find(begin);
+    if (at == source.npos) {
+        source = {};
+        return true;
+    }
+    source.remove_prefix(at + begin.size());
+    if (!pem_body(source, label, decoded)) return false;
+    found = true;
+    return true;
+}
+
+// Reads a whole file of at most `limit` bytes (hosted).
+inline bool read_file(const std::filesystem::path& path, std::size_t limit, std::string& contents) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+    contents.resize(limit + 1);
+    file.read(contents.data(), static_cast<std::streamsize>(contents.size()));
+    if (!file.eof() || file.bad()) return false;
+    contents.resize(static_cast<std::size_t>(file.gcount()));
     return true;
 }
 
@@ -267,7 +303,8 @@ public:
             std::string& s;
             ~erase() { detail::wipe(s.data(), s.size()); }
         } erase_key{key_pem};
-        if (!read_file(chain, chain_pem) || !read_file(key, key_pem)) {
+        if (!detail::read_file(chain, detail::max_credential_bytes, chain_pem) ||
+            !detail::read_file(key, detail::max_credential_bytes, key_pem)) {
             ec = make_error_code(errc::invalid_credentials);
             return {};
         }
@@ -297,16 +334,6 @@ public:
 private:
     explicit credentials(std::shared_ptr<const detail::identity> id) noexcept : identity_(std::move(id)) {}
 
-    static bool read_file(const std::filesystem::path& path, std::string& contents) {
-        std::ifstream file(path, std::ios::binary);
-        if (!file) return false;
-        contents.resize(detail::max_credential_bytes + 1);
-        file.read(contents.data(), static_cast<std::streamsize>(contents.size()));
-        if (!file.eof() || file.bad()) return false;
-        contents.resize(static_cast<std::size_t>(file.gcount()));
-        return true;
-    }
-
     std::shared_ptr<const detail::identity> identity_;
 };
 
@@ -333,6 +360,57 @@ public:
         return c;
     }
 #endif
+    // Every CERTIFICATE block of a PEM text, in order: a CA bundle, a private CA chain. The text
+    // outside CERTIFICATE blocks (comments, blocks of other types) is ignored, as OpenSSL does.
+    // Fails with invalid_credentials if there is no block, if one is malformed, or if the text is
+    // larger than max_bundle_bytes (a system bundle holds some 150 roots in about 200 KiB).
+    static constexpr std::size_t max_bundle_bytes = 4 * 1024 * 1024;
+    static std::vector<certificate> all_from_pem(std::string_view pem, std::error_code& ec) {
+        ec = make_error_code(errc::invalid_credentials);
+        if (pem.size() > max_bundle_bytes) return {};
+        std::vector<certificate> result;
+        for (;;) {
+            std::vector<detail::byte> der;
+            bool found = false;
+            if (!detail::next_pem_block(pem, "CERTIFICATE", der, found)) break;
+            if (!found) {
+                if (result.empty()) break;
+                ec.clear();
+                return result;
+            }
+            std::error_code certificate_ec;
+            auto c = make(std::move(der), certificate_ec);
+            if (certificate_ec) break;
+            result.push_back(std::move(c));
+        }
+        return {}; // no block, or a malformed one: ec is still invalid_credentials
+    }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) // the throwing overloads need exceptions
+    static std::vector<certificate> all_from_pem(std::string_view pem) {
+        std::error_code ec;
+        auto c = all_from_pem(pem, ec);
+        if (ec) throw std::system_error(ec, "tls::certificate::all_from_pem");
+        return c;
+    }
+#endif
+    // Hosted convenience: every certificate of a PEM file of at most max_bundle_bytes.
+    static std::vector<certificate> all_from_pem_file(const std::filesystem::path& path, std::error_code& ec) {
+        std::string text;
+        if (!detail::read_file(path, max_bundle_bytes, text)) {
+            ec = make_error_code(errc::invalid_credentials);
+            return {};
+        }
+        return all_from_pem(text, ec);
+    }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) // the throwing overloads need exceptions
+    static std::vector<certificate> all_from_pem_file(const std::filesystem::path& path) {
+        std::error_code ec;
+        auto c = all_from_pem_file(path, ec);
+        if (ec) throw std::system_error(ec, "tls::certificate::all_from_pem_file");
+        return c;
+    }
+#endif
+
     static certificate from_der(std::span<const std::byte> der, std::error_code& ec) {
         const auto* p = reinterpret_cast<const detail::byte*>(der.data());
         return make(std::vector<detail::byte>(p, p + der.size()), ec);
