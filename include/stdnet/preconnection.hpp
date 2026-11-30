@@ -820,6 +820,13 @@ struct initiate_impl {
             post_settle();
             return;
         }
+        // The attempts that failed or lost are done (their completions have returned): their
+        // sockets close now, not at the end of the race (descriptors, a configured local port).
+        for (auto& a : attempts)
+            if (!a->running && a.get() != winner && a->sock) {
+                a->op.reset();
+                a->sock.reset();
+            }
         const bool quiet = running == 0 && !timer_running;
         if (resolve_stopped || resolve_error || winner || stopped) {
             if (!quiet) return; // the losers and the timer complete first
@@ -836,14 +843,13 @@ struct initiate_impl {
             if (delay != std::chrono::milliseconds::zero() && clock_type::now() - last_start >= delay) start_next = true;
         }
         if (running == 0) start_next = true; // nothing in flight: the first attempt, or the next one
-        std::vector<attempt*> to_start;
-        while (start_next && next < candidates.size()) {
+        attempt* to_start = nullptr; // at most one per settle: a prepared attempt clears start_next
+        while (start_next && next < candidates.size() && !to_start) {
             start_next = false;
-            attempt* a = prepare_attempt(); // false: bind failed or out of memory; start_next is set again
-            if (a) to_start.push_back(a);
+            to_start = prepare_attempt(); // nullptr: bind failed or out of memory; start_next is set again
         }
         start_next = false;
-        if (running == 0 && to_start.empty() && next >= candidates.size()) {
+        if (running == 0 && !to_start && next >= candidates.size()) {
             if (timer_running) {
                 timer_stop.request_stop(); // completes, then settles again
                 return;
@@ -860,12 +866,12 @@ struct initiate_impl {
             arm = true;
         }
         const auto deadline = last_start + delay;
-        if (to_start.empty() && !arm) return;
+        if (!to_start && !arm) return;
         // The operations start outside the mutex (a completion may run inline); until they have,
         // the other settles wait (starting), so that none can finish and destroy them meanwhile.
         starting = true;
         lock.unlock();
-        for (attempt* a : to_start) a->op->start();
+        if (to_start) to_start->op->start();
         if (arm) {
             timer.emplace(emplacer{[&] { return ex::connect(async_resume_at(ctx->get_scheduler(), deadline), timer_rcvr{this}); }});
             timer->start();
