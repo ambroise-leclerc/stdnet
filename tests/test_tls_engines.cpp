@@ -439,6 +439,53 @@ void server_asks_client_certificate() {
     }
 }
 
+// Several identities chosen by the client's server_name (#49).
+template <class C, class S>
+void sni_identities() {
+    const auto server = tls::credentials::from_pem(read_file(fixtures + "/cert.pem"), read_file(fixtures + "/key.pem"));
+    const auto other = client_identity(); // other.test
+    const auto run = [&](const char* name, const char* pin, bool with_default) {
+        auto sc = std::make_shared<tls::engine_config>();
+        sc->identities = {{"localhost", server}, {"*.test", other}};
+        if (with_default) sc->identity = server;
+        auto cc = client_config({}, pin);
+        cc->server_name = name;
+        auto c = std::make_unique<C>(cc);
+        auto s = std::make_unique<S>(sc);
+        c->set_role(tls::role::client);
+        s->set_role(tls::role::server);
+        pump(*c, *s);
+        return std::pair{std::move(c), std::move(s)};
+    };
+    {
+        auto [c, s] = run("localhost", "/cert.pem", false);
+        CHECK(c->handshake_complete() && s->handshake_complete());
+        CHECK(s->requested_server_name() == "localhost" && c->requested_server_name() == "localhost");
+    }
+    {
+        auto [c, s] = run("other.test", "/other-cert.pem", false); // the wildcard
+        CHECK(c->handshake_complete() && s->handshake_complete());
+        CHECK(s->requested_server_name() == "other.test");
+    }
+    {
+        auto [c, s] = run("LocalHost", "/cert.pem", false); // ASCII case
+        CHECK(c->handshake_complete() && s->handshake_complete());
+    }
+    {
+        auto [c, s] = run("a.b.test", "/other-cert.pem", false); // one label only
+        CHECK(s->failed() && s->error() == tls::errc::unrecognized_name);
+    }
+    {
+        auto [c, s] = run("unknown.example", "/cert.pem", false);
+        CHECK(s->failed() && s->error() == tls::errc::unrecognized_name);
+        CHECK(c->failed());
+    }
+    {
+        auto [c, s] = run("unknown.example", "/cert.pem", true); // the default identity
+        CHECK(c->handshake_complete() && s->handshake_complete());
+    }
+}
+
 template <class C, class S>
 void truncation() {
     C client(client_config());
@@ -561,6 +608,7 @@ bool engine_pair(const char* label) {
     add("handshake, ALPN, data both ways and close_notify", &handshake_data_close<C, S>);
     add("the end of the transport without close_notify is a truncation", &truncation<C, S>);
     add("the handshake and the data delivered one byte at a time", &fragmented<C, S>);
+    add("identities chosen by the client's server_name (#49)", &sni_identities<C, S>);
     add("allowed protocols, suites, groups and signature schemes honoured (#45)", &restricted<C, S>);
     add("records committed without draining the output: back pressure, nothing lost", &back_pressure<C, S>);
     add("a pin that does not match is unknown_ca", &wrong_pin<C, S>);

@@ -128,6 +128,7 @@ struct client_hello {
     // pre_shared_key (RFC 8446 §4.2.11, #46): the identities and the binders, and the offset in
     // the message of the binders list (its length prefix), where the truncated ClientHello that the
     // binders sign ends. psk_dhe: psk_key_exchange_modes offers psk_dhe_ke.
+    view server_name; // server_name (RFC 6066), the host_name entry, empty if absent (#49)
     view psk_identities;
     view psk_binders;
     std::size_t binders_offset = 0;
@@ -213,6 +214,17 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
         case 42: // early_data
             result.early_data = true;
             break;
+        case 0: { // server_name (RFC 6066 §3): the host_name, kept for the choice of identity (#49)
+            reader names{extension.vector(2)};
+            if (!extension.ok() || names.empty()) return errc::decode_error;
+            while (!names.empty()) {
+                const auto type = names.number(1);
+                const auto name = names.vector(2);
+                if (!names.ok() || name.empty()) return errc::decode_error;
+                if (type == 0 && result.server_name.empty()) result.server_name = name;
+            }
+            break;
+        }
         case 45: { // psk_key_exchange_modes
             const auto modes = extension.vector(1);
             if (modes.empty()) return errc::decode_error;
@@ -255,7 +267,8 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
         default: break;
         }
         if (found < 0) return errc::decode_error;
-        if (kind == 43 || kind == 13 || kind == 10 || kind == 51 || kind == 42 || kind == 45 || kind == 16 || kind == 28 || kind == 41)
+        if (kind == 43 || kind == 13 || kind == 10 || kind == 51 || kind == 42 || kind == 45 || kind == 16 || kind == 28 || kind == 41 ||
+            kind == 0)
             if (!extension.end()) return errc::decode_error;
         if (kind != 51 && kind != 21 && kind != 41 && kind != 42)
             invariant.update(encoded.first(encoded.size() - extensions.remaining.size()));

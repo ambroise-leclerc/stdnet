@@ -1413,3 +1413,55 @@ TEST("taps: a listener that requires client certificates (#48)") {
     owned.reset();
     ctx.run_for(std::chrono::milliseconds(200));
 }
+
+TEST("taps: identities by server name, and a listener renewed while it runs (#49)") {
+    stdnet::io_context ctx;
+    using namespace std::chrono_literals;
+    const auto loopback = stdnet::local_endpoint().with_address(stdnet::ip::address_v4::loopback());
+    const auto cert = tls::certificate::from_pem(read_file(fixtures + "/cert.pem"));
+    const auto other_cert = tls::certificate::from_pem(read_file(fixtures + "/other-cert.pem"));
+    const auto other_id = tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
+    // Only a named identity: "localhost".
+    auto owned = std::make_unique<stdnet::listener>(
+        ctx, stdnet::preconnection(loopback, {}, stdnet::security_parameters{}.local_identity("localhost", test_identity())));
+    const auto remote = stdnet::remote_endpoint().with_hostname("localhost").with_port(owned->local_port());
+    const auto connect = [&](const tls::certificate& pin) {
+        test::running accepted(stdnet::async_accept(*owned));
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(),
+                                                 stdnet::preconnection(remote, {}, stdnet::security_parameters{}
+                                                                                       .pinned_server_certificate({pin})
+                                                                                       .handshake_timeout(5s))));
+        std::optional<stdnet::connection> server;
+        if (r.value && test::drive_until(ctx, [&] { return accepted.out.done; }, 5s) && accepted.out.value)
+            server.emplace(std::move(std::get<0>(*accepted.out.value)));
+        else {
+            accepted.stop.request_stop();
+            test::drive_until(ctx, [&] { return accepted.out.done; });
+        }
+        return std::pair{std::move(r), std::move(server)};
+    };
+    auto [first, first_server] = connect(cert);
+    REQUIRE(first.value && first_server);
+    CHECK(first_server->requested_server_name() == "localhost");
+    CHECK(std::get<0>(*first.value).requested_server_name() == "localhost");
+    // Renewed: another identity for every name. New connections get it, the first one keeps its keys.
+    owned->renew(other_id);
+    auto [second, second_server] = connect(other_cert);
+    CHECK(second.value.has_value() && second_server.has_value());
+    auto [refused, refused_server] = connect(cert); // the old certificate is not served any more
+    CHECK(!refused.value && refused.error && *refused.error == tls::errc::unknown_ca);
+    char buf[8] = {};
+    test::running receive(stdnet::async_receive(*first_server, stdnet::buffer(buf)));
+    CHECK(test::run(ctx, stdnet::async_send(std::get<0>(*first.value), stdnet::buffer(std::string_view("old")))).value.has_value());
+    REQUIRE(test::drive_until(ctx, [&] { return receive.out.done; }));
+    CHECK(receive.out.value && std::string_view(buf, std::get<0>(*receive.out.value)) == "old");
+    bool threw = false;
+    try {
+        owned->renew({});
+    } catch (const std::system_error& e) {
+        threw = e.code() == tls::errc::no_local_identity;
+    }
+    CHECK(threw);
+    owned.reset();
+    ctx.run_for(std::chrono::milliseconds(200));
+}

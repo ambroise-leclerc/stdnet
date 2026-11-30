@@ -114,6 +114,8 @@ public:
         mbedtls_ssl_init(&ssl_);
         mbedtls_ssl_config_init(&conf_);
         mbedtls_x509_crt_init(&own_chain_);
+        mbedtls_x509_crt_init(&sni_chain_);
+        mbedtls_pk_init(&sni_key_);
         mbedtls_x509_crt_init(&anchors_);
         mbedtls_pk_init(&own_key_);
     }
@@ -123,6 +125,8 @@ public:
         mbedtls_ssl_free(&ssl_);
         mbedtls_ssl_config_free(&conf_);
         mbedtls_x509_crt_free(&own_chain_);
+        mbedtls_x509_crt_free(&sni_chain_);
+        mbedtls_pk_free(&sni_key_);
         mbedtls_x509_crt_free(&anchors_);
         mbedtls_pk_free(&own_key_);
         if (app_) detail::wipe(app_->data(), app_->size());
@@ -212,7 +216,8 @@ public:
         role_chosen_ = true;
         role_ = r;
         state_ = state::handshake;
-        if (r == tls::role::server && (!config_ || (!config_->identity && !config_->psk))) return fail(errc::no_local_identity), true;
+        if (r == tls::role::server && (!config_ || (!detail::has_identity(*config_) && !config_->psk)))
+            return fail(errc::no_local_identity), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
         if (!supports(*config_)) return fail(errc::unsupported_parameters), true;
         if (const int e = setup(); e != 0) {
@@ -336,6 +341,7 @@ public:
     // mbedTLS 3.6 has no public accessor for the negotiated group.
     named_group negotiated_group() const noexcept { return named_group::none; }
     bool resumed() const noexcept { return handshake_complete() && resumed_; }
+    std::string_view requested_server_name() const noexcept { return role_ == tls::role::client ? std::string_view(host_) : requested_name_; }
     // A client certificate is the local identity, given before the handshake (#47): no challenge.
     bool identity_pending() const noexcept { return false; }
     identity_request pending_identity_request() const noexcept { return {}; }
@@ -443,6 +449,7 @@ private:
             if (int e = mbedtls_ssl_conf_alpn_protocols(&conf_, alpn_list_.data())) return e;
         }
         if (role_ == tls::role::server) {
+            if (!config_->identities.empty()) mbedtls_ssl_conf_sni(&conf_, &mbedtls_engine::server_name, this); // #49
             if (int e = config_->identity ? use_identity(*config_->identity.native()) : 0) {
                 fail(errc::invalid_credentials);
                 return e;
@@ -521,6 +528,26 @@ private:
     // The certificate chain (from the TLS Certificate message built when the credentials were
     // loaded) and the P-256 key (as a SEC 1 ECPrivateKey).
     int use_identity(const detail::identity& id) noexcept {
+        if (int e = load_identity(id, own_chain_, own_key_)) return e;
+        return mbedtls_ssl_conf_own_cert(&conf_, &own_chain_, &own_key_);
+    }
+
+    // Server: the identity for the name the client asked for (#49), loaded for this handshake.
+    static int server_name(void* self_pointer, mbedtls_ssl_context* ssl, const unsigned char* name, std::size_t size) {
+        auto* self = static_cast<mbedtls_engine*>(self_pointer);
+        try {
+            self->requested_name_.assign(reinterpret_cast<const char*>(name), size);
+        } catch (...) {
+            return -1;
+        }
+        const auto* chosen = detail::select_identity(*self->config_, self->requested_name_);
+        if (!chosen) return self->config_->psk ? 0 : -1; // unrecognized_name, unless a PSK may agree
+        if (chosen == &self->config_->identity) return 0; // the configured one
+        if (self->load_identity(*chosen->native(), self->sni_chain_, self->sni_key_) != 0) return -1;
+        return mbedtls_ssl_set_hs_own_cert(ssl, &self->sni_chain_, &self->sni_key_);
+    }
+
+    int load_identity(const detail::identity& id, mbedtls_x509_crt& chain, mbedtls_pk_context& key) noexcept {
         detail::reader message{id.certificate_message};
         message.number(1);
         detail::reader body{message.vector(3)};
@@ -530,7 +557,7 @@ private:
             const auto der = list.vector(3);
             list.vector(2);
             if (!list.ok()) return MBEDTLS_ERR_X509_INVALID_FORMAT;
-            if (int e = mbedtls_x509_crt_parse_der(&own_chain_, der.data(), der.size())) return e;
+            if (int e = mbedtls_x509_crt_parse_der(&chain, der.data(), der.size())) return e;
         }
         // SEC 1 ECPrivateKey with the public key, which mbedTLS's parser requires for P-256.
         std::array<detail::byte, 121> sec1{0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20};
@@ -543,10 +570,9 @@ private:
         if (point.size() != 64) return MBEDTLS_ERR_X509_INVALID_FORMAT;
         sec1[56] = 4;
         std::ranges::copy(point, sec1.begin() + 57);
-        const int e = mbedtls_pk_parse_key(&own_key_, sec1.data(), sec1.size(), nullptr, 0, &mbedtls_engine::random, this);
+        const int e = mbedtls_pk_parse_key(&key, sec1.data(), sec1.size(), nullptr, 0, &mbedtls_engine::random, this);
         detail::wipe(sec1.data(), sec1.size());
-        if (e) return e;
-        return mbedtls_ssl_conf_own_cert(&conf_, &own_chain_, &own_key_);
+        return e;
     }
 
     void drive() noexcept {
@@ -779,6 +805,9 @@ private:
     std::vector<int> suites_;
     bool resumed_ = false, offered_ = false; // a ticket or an external PSK was used / offered (#46)
     std::vector<std::byte> cached_leaf_;     // the certificate of the session offered
+    std::string requested_name_;             // server: the client's server_name (#49)
+    mbedtls_x509_crt sni_chain_;             // the identity chosen for it
+    mbedtls_pk_context sni_key_;
     std::shared_ptr<detail::mbedtls_ticket_keys> tickets_;
     std::vector<std::uint16_t> groups_, signatures_;
     std::string host_;

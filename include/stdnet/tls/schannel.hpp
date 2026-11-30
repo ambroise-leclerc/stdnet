@@ -279,6 +279,9 @@ public:
     named_group negotiated_group() const noexcept { return handshake_complete() ? negotiated_.group : named_group::none; }
     // Schannel resumes within one credentials handle; each engine has its own (#46): never.
     bool resumed() const noexcept { return false; }
+    std::string_view requested_server_name() const noexcept {
+        return config_ ? detail::web_pki_name(config_->server_name) : std::string_view{};
+    }
     // No client certificate (#47): supports() refuses an identity or a challenge.
     bool identity_pending() const noexcept { return false; }
     identity_request pending_identity_request() const noexcept { return {}; }

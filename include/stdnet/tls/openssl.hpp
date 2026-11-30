@@ -261,7 +261,8 @@ public:
         role_chosen_ = true;
         role_ = r;
         state_ = state::handshake;
-        if (r == tls::role::server && (!config_ || (!config_->identity && !config_->psk))) return fail(errc::no_local_identity), true;
+        if (r == tls::role::server && (!config_ || (!detail::has_identity(*config_) && !config_->psk)))
+            return fail(errc::no_local_identity), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
         if (!supports(*config_)) return fail(errc::unsupported_parameters), true;
         if (!setup()) {
@@ -401,6 +402,10 @@ public:
         return detail::openssl_group(SSL_get_negotiated_group(ssl_));
     }
     bool resumed() const noexcept { return handshake_complete() && SSL_session_reused(ssl_) == 1; }
+    std::string_view requested_server_name() const noexcept {
+        if (role_ == tls::role::client) return config_ ? detail::web_pki_name(config_->server_name) : std::string_view{};
+        return requested_name_;
+    }
 
     SSL* native_handle() const noexcept { return ssl_; }
 
@@ -487,6 +492,11 @@ private:
             if (config_->identity && !use_identity(*config_->identity.native())) {
                 fail(errc::invalid_credentials);
                 return false;
+            }
+            // Identities by name (#49): chosen when the ClientHello's server_name is known.
+            if (!config_->identities.empty()) {
+                SSL_CTX_set_tlsext_servername_callback(ctx_, &openssl_engine::server_name);
+                SSL_CTX_set_tlsext_servername_arg(ctx_, this);
             }
             if (config_->client_auth == client_authentication::none) {
                 SSL_set_verify(ssl_, SSL_VERIFY_NONE, nullptr);
@@ -594,6 +604,32 @@ private:
         }
         self->state_ = state::wait_identity;
         return -1; // suspended: SSL_ERROR_WANT_X509_LOOKUP
+    }
+
+    // Server: the identity for the name the client asked for (#49).
+    static int server_name(SSL* ssl, int* alert, void* arg) {
+        auto* self = static_cast<openssl_engine*>(arg);
+        const char* name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+        try {
+            self->requested_name_ = name ? name : "";
+        } catch (...) {
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+        const auto* chosen = detail::select_identity(*self->config_, self->requested_name_);
+        if (!chosen) {
+            if (self->config_->psk) return SSL_TLSEXT_ERR_OK; // a PSK may still agree
+            *alert = SSL_AD_UNRECOGNIZED_NAME;
+            self->reason_ = errc::unrecognized_name;
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+        if (chosen != &self->config_->identity) {
+            SSL_certs_clear(ssl);
+            if (!self->use_identity(*chosen->native())) {
+                *alert = SSL_AD_INTERNAL_ERROR;
+                return SSL_TLSEXT_ERR_ALERT_FATAL;
+            }
+        }
+        return SSL_TLSEXT_ERR_OK;
     }
 
     // ---- resumption and external PSK (#46)
@@ -948,6 +984,7 @@ private:
     std::vector<std::vector<std::byte>> chain_der_;
     std::vector<std::span<const std::byte>> chain_;
     bool identity_decided_ = false;                     // #47
+    std::string requested_name_;                        // server: the client's server_name (#49)
     bool trusted_ = false;                              // the trust decision accepted the server
     std::vector<signature_scheme> request_schemes_;
     std::vector<std::vector<std::byte>> request_ca_der_;

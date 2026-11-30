@@ -134,7 +134,8 @@ Handshake messages may span records, up to 16 KiB each (`STDNET_TLS_MAX_HANDSHAK
 may carry several of them.
 
 **Server.** The server's ALPN order wins; an offer with no common protocol gets
-`no_application_protocol`. SNI is ignored. With a session cache it issues one ticket per handshake
+`no_application_protocol`. The client's server_name chooses among named identities (see
+[Identities by name](#identities-by-name-and-renewal)). With a session cache it issues one ticket per handshake
 and resumes the sessions of its tickets (see [Resumption](#resumption-and-external-psk)); no 0-RTT
 (offered early data is skipped, up to 64 KiB). It asks for client certificates when configured
 (see [Client certificates](#client-certificates)).
@@ -169,7 +170,8 @@ Credentials: an ECDSA P-256 certificate chain, leaf first, and its unencrypted p
 (`CERTIFICATE` blocks, then one `PRIVATE KEY` or `EC PRIVATE KEY` block) or DER. The loader checks
 the DER structure of every certificate and that the leaf matches the key, not the validity dates
 or the chain's trust (the client does). `credentials` is an immutable value: to renew, build new
-credentials and listen with them; existing connections keep their keys. `from_pem_files` is a
+credentials and give them to the listener with `listener::renew` (#49); existing connections keep
+their keys. `from_pem_files` is a
 hosted convenience.
 
 Certificates (pins, trust anchors): `certificate::from_pem` takes exactly one `CERTIFICATE` block;
@@ -306,6 +308,32 @@ It is tested on Linux with the distribution's mbedTLS (every engine against ever
 TAPS layer against OpenSSL). On ESP32 it is the path to ESP-TLS and its hardware AES, SHA and
 ECC; its footprint there, and on an RP2040, still has to be measured with the target SDKs (ESP-IDF,
 pico-sdk): the measurements below are those of the built-in engine.
+
+## Identities by name and renewal
+
+A listener may hold several identities, chosen by the server name the client asks for (SNI,
+RFC 6066), and they can be replaced while it runs (#49):
+
+```cpp
+auto sp = net::security_parameters{}
+              .local_identity("api.example.com", api_id)       // an exact name
+              .local_identity("*.example.com", wildcard_id)    // any single label in the domain
+              .local_identity(default_id);                     // everything else (optional)
+net::listener l(ctx, net::preconnection(local, {}, sp));
+// ... later, renewed certificates, without closing the listener:
+l.renew(new_default_id, {{"api.example.com", new_api_id}});
+```
+
+* Exact names first, then `*.domain` (one label), case-insensitive, a trailing dot ignored; then
+  the identity without a name. Without it, an unknown name (or no name) fails with
+  `unrecognized_name`.
+* `connection::requested_server_name()` (and `tls::stream`'s, and the engine's) is the name the
+  client asked for on an accepted connection, the name sent on an initiated one.
+* `listener::renew` swaps the identities for the handshakes that start afterwards; the connections
+  already accepted or in progress keep theirs. A selection sender (certificates loaded on demand)
+  is not provided: renew the listener when the set changes.
+* Every engine with a server role chooses by name: the built-in engine from the ClientHello,
+  OpenSSL in its servername callback, mbedTLS in its SNI callback.
 
 ## Client certificates
 
