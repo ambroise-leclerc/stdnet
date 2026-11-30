@@ -19,6 +19,7 @@
 #include "tls/default_engine.hpp"
 #include "tls/engine.hpp"
 #include "tls/stream.hpp"
+#include "tls/system_trust.hpp"
 #endif
 
 namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls {
@@ -65,6 +66,9 @@ struct unavailable {
     static_assert(sizeof(T*) == 0, "TLS is not available in this configuration (STDNET_TLS_ENGINE=none)");
 };
 } // namespace detail
+
+template <class... Args>
+void system_trust_anchors(Args&&...) = delete;
 
 template <class Stream, class Engine = void>
 class stream : detail::unavailable<Stream> {};

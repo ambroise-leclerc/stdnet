@@ -561,6 +561,32 @@ TEST("tls: all_from_pem loads a bundle, ignoring the text outside CERTIFICATE bl
 #endif
 }
 
+TEST("tls: system_trust_anchors returns the platform's roots (#42)") {
+    // Every hosted CI machine has a trust store (the ROOT store on Windows, a bundle elsewhere).
+    std::error_code ec;
+    const auto roots = tls::system_trust_anchors(ec);
+    CHECK(!ec);
+    CHECK(roots.size() >= 10);
+    CHECK(std::ranges::all_of(roots, [](const tls::certificate& c) { return c && !c.public_key_info().empty(); }));
+#if !defined(_WIN32)
+    // SSL_CERT_FILE names the bundle to use, as with OpenSSL; a missing file is ignored.
+    const auto with = [](const std::string& value, auto&& body) {
+        const char* old = std::getenv("SSL_CERT_FILE");
+        const std::string saved = old ? old : "";
+        ::setenv("SSL_CERT_FILE", value.c_str(), 1);
+        body();
+        if (old) ::setenv("SSL_CERT_FILE", saved.c_str(), 1);
+        else ::unsetenv("SSL_CERT_FILE");
+    };
+    with(fixtures + "/ca-cert.pem", [&] {
+        const auto one = tls::system_trust_anchors(ec);
+        CHECK(!ec && one.size() == 1);
+        CHECK(one.size() == 1 && std::ranges::equal(one[0].der(), tls::certificate::from_pem(read_file(fixtures + "/ca-cert.pem")).der()));
+    });
+    with(fixtures + "/no-such-file.pem", [&] { CHECK(tls::system_trust_anchors(ec).size() == roots.size() && !ec); });
+#endif
+}
+
 namespace {
 
 std::shared_ptr<tls::engine_config> client_config(std::vector<std::string> alpn = {}, const char* pin = "/cert.pem") {

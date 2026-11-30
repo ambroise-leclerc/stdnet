@@ -122,6 +122,7 @@ using stdnet::tls::errc;
 using stdnet::tls::make_error_code;
 using stdnet::tls::role;
 using stdnet::tls::stream;
+using stdnet::tls::system_trust_anchors;
 using stdnet::tls::tls_category;
 using stdnet::tls::trust_request;
 using stdnet::tls::trust_verifier;

@@ -29,8 +29,9 @@ if(NOT STDNET_TLS_ENGINE STREQUAL "none")
     else()
         target_compile_options(stdnet_tls_engine_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
-    # OpenSSL: Linux and macOS (the Windows runners carry partial OpenSSL installations).
-    if(NOT WIN32)
+    # OpenSSL: Linux and macOS; on Windows only when it is the configured engine (the runners carry
+    # partial OpenSSL installations; the tls-openssl-windows job brings vcpkg's, #42).
+    if(NOT WIN32 OR STDNET_TLS_ENGINE STREQUAL "openssl")
         find_package(OpenSSL 3.0 QUIET)
     endif()
     if(OPENSSL_FOUND)

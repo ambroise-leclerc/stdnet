@@ -61,7 +61,7 @@ target_compile_features(stdnet INTERFACE cxx_std_23)
 find_package(Threads REQUIRED)
 target_link_libraries(stdnet INTERFACE Threads::Threads)
 if(WIN32)
-    target_link_libraries(stdnet INTERFACE ws2_32 bcrypt)
+    target_link_libraries(stdnet INTERFACE ws2_32 bcrypt crypt32)
 endif()
 if(MSVC)
     # Required by stdexec (and by any std::execution implementation relying on __VA_OPT__):

@@ -5,7 +5,8 @@
 // socket. What it adds to the built-in engine:
 //
 //  * Web PKI validation: with neither a pinned certificate nor a trust-verification sender, a
-//    client validates the server's chain against the system's trust store (or the configured
+//    client validates the server's chain against the system's trust store: OpenSSL's own
+//    locations and the platform's roots, see system_trust.hpp (or the configured
 //    trust_anchors), checks the validity dates and the server's name (DNS name or IP address);
 //  * every suite and group OpenSSL enables for TLS 1.3 (AES-GCM, ChaCha20-Poly1305; X25519,
 //    P-256, the hybrid post-quantum groups...), RSA and ECDSA certificates from servers.
@@ -24,6 +25,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "system_trust.hpp"
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -68,14 +70,44 @@ inline bool ip_literal(std::string_view name) noexcept {
     return !name.empty() && (name.find(':') != name.npos || name.find_first_not_of("0123456789.") == name.npos);
 }
 
-// The system's trust store, loaded once per process and shared by every engine (reference counted).
+// Adds certificates to a store; false if one cannot be added.
+inline bool add_to_store(X509_STORE* store, const std::vector<certificate>& certificates) noexcept {
+    for (const auto& c : certificates) {
+        const auto der = c.der();
+        const auto* p = reinterpret_cast<const unsigned char*>(der.data());
+        X509* x = d2i_X509(nullptr, &p, static_cast<long>(der.size()));
+        if (!x) return false;
+        const int ok = X509_STORE_add_cert(store, x); // a duplicate is not an error
+        X509_free(x);
+        if (ok != 1) return false;
+    }
+    return true;
+}
+
+// The system's trust store, loaded once per process and shared by every engine (reference counted):
+// OpenSSL's own locations (OPENSSLDIR, SSL_CERT_FILE, SSL_CERT_DIR) and the platform's roots
+// (system_trust_anchors: the Windows ROOT store, /etc/ssl/cert.pem on macOS, the distribution's
+// bundle). With OpenSSL linked statically, OPENSSLDIR is a directory of the build machine, which
+// usually does not exist where the program runs, and Windows keeps its roots in a store that
+// OpenSSL does not read: without the platform's roots every Web PKI handshake failed (#42).
 inline X509_STORE* openssl_default_store() noexcept {
     static X509_STORE* store = [] {
         X509_STORE* s = X509_STORE_new();
-        if (s && X509_STORE_set_default_paths(s) != 1) {
+        if (!s) return s;
+        ERR_set_mark();
+        (void)X509_STORE_set_default_paths(s); // missing locations are not an error
+        ERR_pop_to_mark();
+        std::vector<certificate> roots;
+        try {
+            std::error_code ec;
+            roots = system_trust_anchors(ec);
+        } catch (...) {
+        }
+        if (!add_to_store(s, roots)) {
             X509_STORE_free(s);
             s = nullptr;
         }
+        ERR_clear_error();
         return s;
     }();
     return store;
@@ -302,15 +334,7 @@ private:
                 X509_STORE* store = X509_STORE_new();
                 if (!store) return false;
                 SSL_CTX_set_cert_store(ctx_, store); // owned by the context from here
-                for (const auto& anchor : config_->trust_anchors) {
-                    const auto der = anchor.der();
-                    const auto* p = reinterpret_cast<const unsigned char*>(der.data());
-                    X509* x = d2i_X509(nullptr, &p, static_cast<long>(der.size()));
-                    if (!x) return fail(errc::invalid_credentials), false;
-                    const int ok = X509_STORE_add_cert(store, x);
-                    X509_free(x);
-                    if (ok != 1) return false;
-                }
+                if (!detail::add_to_store(store, config_->trust_anchors)) return fail(errc::invalid_credentials), false;
             }
             X509_VERIFY_PARAM* param = SSL_get0_param(ssl_);
             const std::string host(detail::web_pki_name(name));

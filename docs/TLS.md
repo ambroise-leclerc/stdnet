@@ -219,8 +219,33 @@ memory BIOs between OpenSSL and the adaptors, TLS 1.3 only, every suite and grou
 (AES-GCM, ChaCha20-Poly1305; X25519, P-256, the hybrid post-quantum groups), RSA and ECDSA server
 certificates. Server credentials are the same `tls::credentials` (an ECDSA P-256 chain). No session
 resumption, no tickets. `engine_config::random` is not used (OpenSSL has its own generator). The
-system trust store is loaded once per process; `SSL_CERT_FILE` and `SSL_CERT_DIR` apply. Each
-connection allocates OpenSSL objects and four 16 KiB staging buffers.
+system trust store is loaded once per process (see [Trust stores](#trust-stores)). Each
+connection allocates OpenSSL objects and four 16 KiB staging buffers. Built and tested on Linux,
+on Windows with MSVC (vcpkg's OpenSSL, static and as DLLs) and on macOS (Homebrew's, static).
+
+### Trust stores
+
+`tls::system_trust_anchors(ec)` (hosted) returns the platform's roots as `tls::certificate`s,
+for `security_parameters::trust_anchors` or any engine:
+
+| Platform | Source |
+|---|---|
+| Windows | the `ROOT` system store (`CertOpenSystemStoreW`): the roots of Windows Update and those an administrator installed |
+| macOS | `/etc/ssl/cert.pem`, maintained by Apple (roots added to the keychain by an administrator are not in it) |
+| Linux, BSDs | `SSL_CERT_FILE` if it names a file, else the first bundle found among the distributions' locations (Go's list: `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, ...) |
+
+What a Web PKI client trusts when it is given no `trust_anchors`:
+
+| Engine | Linux, BSDs | macOS | Windows |
+|---|---|---|---|
+| built-in | no Web PKI (`no_trust_policy`) | same | same |
+| OpenSSL | OpenSSL's locations (`OPENSSLDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) and `system_trust_anchors()` | same | same |
+| mbedTLS | `no_trust_policy`: give it `trust_anchors` (for instance `system_trust_anchors()`) | same | same |
+
+With OpenSSL linked statically, `OPENSSLDIR` is a directory of the build machine and usually does
+not exist where the program runs; the platform's roots make Web PKI work there anyway. The CI jobs
+`tls-openssl-windows` and `tls-openssl-macos` check it against a public server with OpenSSL's own
+locations made empty.
 
 ### mbedTLS engine (spike for RP2040 and ESP32)
 

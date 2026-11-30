@@ -106,6 +106,7 @@ namespace std::net {
                                      // all_from_pem, all_from_pem_file: a bundle (trust anchors)
     struct trust_request;            // server name and certificate chain given to trust verification
     class trust_verifier;            // trust_request -> sender of bool (RFC 9622 trust verification)
+    vector<certificate> system_trust_anchors(error_code&);  // hosted: the platform's roots
     inline constexpr bool available;
     // engines (§9.5, extension): sans-I/O state machines driven by the adaptors
     struct engine_config;            // identity, ALPN, server name, pins, trust verifier, trust anchors, random
