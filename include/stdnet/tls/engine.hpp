@@ -1549,13 +1549,16 @@ private:
         }
         const auto leaf = detail::certificate_public_key(leaf_certificate());
         if (leaf.empty()) return fail(errc::bad_certificate);
+        // A P-256 or an RSA key (2048 to 4096 bits, #51), whose CertificateVerify scheme this side
+        // offered: a scheme the configuration excludes is not accepted from the peer.
         const auto point = detail::p256_public_key(leaf);
         peer_rsa_ = point.empty();
-        if (peer_rsa_) { // an RSA key of 2048 to 4096 bits (#51), if this side verifies RSA-PSS
+        const auto schemes = verify_schemes();
+        const auto expected = peer_rsa_ ? detail::rsa_pss_scheme : detail::signature_scheme;
+        if (std::ranges::find(schemes, expected) == schemes.end()) return fail(errc::unsupported_certificate);
+        if (peer_rsa_) {
             detail::rsa::public_key key;
-            const auto schemes = verify_schemes();
-            if (!detail::rsa::parse(leaf, key) || std::ranges::find(schemes, detail::rsa_pss_scheme) == schemes.end())
-                return fail(errc::unsupported_certificate);
+            if (!detail::rsa::parse(leaf, key)) return fail(errc::unsupported_certificate);
         } else {
             std::ranges::copy(point, peer_key_.begin());
         }
@@ -1573,8 +1576,12 @@ private:
         const auto scheme = body.number(2);
         const auto signature = body.vector(2);
         if (!body.end()) return fail(errc::decode_error);
-        // The scheme of the certificate's key (rsa_pkcs1_sha256 never signs a CertificateVerify).
-        if (scheme != (peer_rsa_ ? detail::rsa_pss_scheme : detail::signature_scheme)) return fail(errc::illegal_parameter);
+        // The scheme of the certificate's key, offered by this side (checked with the certificate);
+        // rsa_pkcs1_sha256 never signs a CertificateVerify.
+        const auto offered = verify_schemes();
+        if (scheme != (peer_rsa_ ? detail::rsa_pss_scheme : detail::signature_scheme) ||
+            std::ranges::find(offered, scheme) == offered.end())
+            return fail(errc::illegal_parameter);
         const bool server = role_ == tls::role::server;
         const auto content = verify_content(server ? client_context : server_context, transcript_.result());
         if (peer_rsa_) {

@@ -10,7 +10,9 @@
 
 #include "wire.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -74,7 +76,8 @@ inline void multiply(const public_key& k, const std::uint32_t* a, const std::uin
         t[s - 1] = static_cast<std::uint32_t>(carry);
         t[s] = t[s + 1] + static_cast<std::uint32_t>(carry >> 32);
     }
-    if (t[s] != 0 || compare(t.data(), k.n.data(), s) >= 0) subtract(t.data(), k.n.data(), s + 1);
+    // t < 2n: one subtraction over the modulus' limbs; its borrow cancels t[s] when it is set.
+    if (t[s] != 0 || compare(t.data(), k.n.data(), s) >= 0) subtract(t.data(), k.n.data(), s);
     for (std::size_t i = 0; i != s; ++i) out[i] = t[i];
 }
 

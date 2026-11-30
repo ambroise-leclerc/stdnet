@@ -481,27 +481,33 @@ path). Their size comes from two build options, written to `<stdnet/config_site.
 `tls::basic_builtin_engine<Record, Handshake>` is the engine with other limits; `builtin_engine`
 uses the configured ones. On x86-64 the default engine takes about 68 KiB.
 
-Measured on Cortex-M by `tests/embedded/run.py` (GCC 14, `-Os`, Thumb, newlib-nano, `-fno-exceptions
--fno-rtti`; the test program completes a TLS 1.3 handshake between two engines, exchanges data and
-closes; code size of the whole program, without the start-up code's few hundred bytes):
+Measured on Cortex-M by `tests/embedded/run.py` (xPack GCC 15.2.1, `-Os`, Thumb, newlib-nano,
+`-fno-exceptions -fno-rtti`, with #51; the test program completes a TLS 1.3 handshake between two
+engines, exchanges data and closes; code size of the whole program, without the start-up code's few
+hundred bytes):
 
 | Target | Limits (record / handshake) | Code (.text) | Constants (.rodata) | RAM per engine | Peak stack | Heap |
 |---|---|---|---|---|---|---|
-| Cortex-M0+ (RP2040, built only) | 16384 / 16384 | 34.0 KiB | 6.7 KiB | 67.7 KiB | – | – |
-| Cortex-M0+ (RP2040, built only) | 2048 / 4096 | 33.9 KiB | 6.7 KiB | 17.5 KiB | – | – |
-| Cortex-M3 (QEMU mps2-an385) | 16384 / 16384 | 34.8 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
-| Cortex-M4 (QEMU mps2-an386) | 16384 / 16384 | 35.2 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
-| Cortex-M4 (QEMU mps2-an386) | 2048 / 4096 | 35.2 KiB | 6.2 KiB | 17.5 KiB | 3.4 KiB | 1.7 KiB |
-| Cortex-M33 (QEMU mps2-an505) | 16384 / 16384 | 34.7 KiB | 6.2 KiB | 67.7 KiB | 3.4 KiB | 1.7 KiB |
-| Cortex-M33 (QEMU mps2-an505) | 2048 / 4096 | 34.6 KiB | 6.2 KiB | 17.5 KiB | 3.4 KiB | 1.7 KiB |
+| Cortex-M0+ (RP2040, built only) | 16384 / 16384 | 50.4 KiB | 6.5 KiB | 74.5 KiB | – | – |
+| Cortex-M0+ (RP2040, built only) | 2048 / 4096 | 50.4 KiB | 6.5 KiB | 24.2 KiB | – | – |
+| Cortex-M3 (QEMU mps2-an385) | 16384 / 16384 | 49.7 KiB | 6.5 KiB | 74.5 KiB | 3.7 KiB | 2.2 KiB |
+| Cortex-M3 (QEMU mps2-an385) | 2048 / 4096 | 49.8 KiB | 6.5 KiB | 24.2 KiB | 3.6 KiB | 2.2 KiB |
+| Cortex-M4 (QEMU mps2-an386) | 16384 / 16384 | 49.8 KiB | 6.5 KiB | 74.5 KiB | 3.7 KiB | 2.2 KiB |
+| Cortex-M4 (QEMU mps2-an386) | 2048 / 4096 | 49.9 KiB | 6.5 KiB | 24.2 KiB | 3.6 KiB | 2.2 KiB |
+| Cortex-M33 (QEMU mps2-an505) | 16384 / 16384 | 49.7 KiB | 6.5 KiB | 74.5 KiB | 3.7 KiB | 2.2 KiB |
+| Cortex-M33 (QEMU mps2-an505) | 2048 / 4096 | 49.7 KiB | 6.5 KiB | 24.2 KiB | 3.6 KiB | 2.2 KiB |
 
 The heap holds the configurations and the credentials (loaded once); the handshakes and records
-do not allocate. The peak stack is the deepest one of the whole run (ECDSA signing on the server).
-The CI job `embedded` prints the full report (every target, both limits) in its summary.
+do not allocate. The peak stack is the deepest one of the whole run (ECDSA signing on the server);
+the test program's peer has an ECDSA certificate, and the verification of an RSA one adds about
+4 KiB (a 4096-bit key) while it runs. The CI job `embedded` prints the full report (every target,
+both limits) in its summary. Its traces stream through a pipe: on the Cortex-M0 and M3, whose long
+multiplications are calls, they run to several gigabytes.
 
-The code (X25519, P-256 signing and verification, SHA-256, HMAC, ChaCha20-Poly1305, both roles)
-fits the 2 MiB flash of an RP2040 and the 4 MiB of an ESP32 many times over. With the default
-limits, one connection needs 68 KiB of RAM (an RP2040 has 264 KiB); with 2048 / 4096, 17.5 KiB.
+The code (X25519 and P-256 ECDHE, P-256 signing and verification, RSA-PSS and PKCS#1 v1.5
+verification, SHA-256, HMAC, ChaCha20-Poly1305, AES-128-GCM, both roles) fits the 2 MiB flash of an
+RP2040 and the 4 MiB of an ESP32 many times over. With the default limits, one connection needs
+75 KiB of RAM (an RP2040 has 264 KiB); with 2048 / 4096, 24 KiB.
 On the ESP32 (Xtensa) only the mbedTLS path is planned; the built-in engine is portable C++ and
 should compile there unchanged, unmeasured.
 

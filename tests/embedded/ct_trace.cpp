@@ -58,9 +58,12 @@ constexpr d::digest secret_b{0x25, 0x94, 0xb6, 0xa9, 0x2e, 0xbf, 0xb1, 0xc3, 0x3
     fold(point.data(), sizeof(point));
 }
 
-// ECDHE on secp256r1 (#51): a secret scalar times a public point (the same in both runs).
+// ECDHE on secp256r1 (#51): a secret scalar times a public point, the same in both runs and
+// computed before them (a function-local static would be initialised in the first run only).
+std::array<d::byte, d::p256_share_size> ecdh_peer{};
+
 [[gnu::noinline]] void run_p256_ecdh(const d::digest& scalar) {
-    static const auto peer = d::p256_share(d::integer{0x12345678, 0x9abcdef0, 7});
+    const auto& peer = ecdh_peer;
     d::digest shared{};
     if (!d::p256_ecdh(d::decode(opaque(scalar)), peer, shared)) embedded::exit(9);
     fold(shared.data(), shared.size());
@@ -143,6 +146,7 @@ void twice(Fn fn) {
 } // namespace
 
 int main() {
+    ecdh_peer = d::p256_share(d::integer{0x12345678, 0x9abcdef0, 7}); // public, before any measured run
     run_pem(secret_b); // warms the allocator up: both measured runs then find the same free blocks
     twice(run_x25519);
     twice(run_p256_base);
