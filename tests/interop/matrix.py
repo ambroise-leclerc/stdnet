@@ -39,17 +39,60 @@ def free_port():
         return s.getsockname()[1]
 
 
+def listening(port):
+    """Whether a socket listens on port, read from /proc/net (Linux) without connecting: some example
+    servers (wolfSSL's) take a probe connection for their client and exit when it fails. None when
+    /proc/net is not there."""
+    tables = [Path("/proc/net/tcp"), Path("/proc/net/tcp6")]
+    if not any(t.exists() for t in tables):
+        return None
+    for table in tables:
+        try:
+            rows = table.read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            fields = row.split()
+            if len(fields) > 3 and fields[3] == "0A" and int(fields[1].rsplit(":", 1)[1], 16) == port:
+                return True
+    return False
+
+
 def wait_for_port(port, process, timeout=15):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
             return False
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        state = listening(port)
+        if state:
             return True
-        except OSError:
-            time.sleep(0.1)
+        if state is None:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                return True
+            except OSError:
+                pass
+        time.sleep(0.1)
     return False
+
+
+def make_identity(args):
+    """A test CA and a localhost certificate it issued (ECDSA P-256), in the work directory: rustls
+    (webpki) refuses a CA certificate as an end entity, as the self-signed fixture is. The peers
+    trust ca.pem; the built-in client pins cert.pem."""
+    out = Path(args.work) / "identity"
+    out.mkdir()
+    ssl = lambda *a: subprocess.run([args.openssl, *a], check=True, capture_output=True, cwd=out)
+    ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "ca-key.pem",
+        "-out", "ca.pem", "-subj", "/CN=stdnet interop CA", "-days", "7",
+        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
+    ssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "key.pem", "-out", "leaf.csr",
+        "-subj", "/CN=localhost")
+    (out / "leaf.ext").write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                                  "extendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n")
+    ssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca-key.pem", "-CAcreateserial", "-days", "7",
+        "-extfile", "leaf.ext", "-out", "cert.pem")
+    return out
 
 
 class Peer:
@@ -58,15 +101,23 @@ class Peer:
     suites = SUITES  # those its command line can select; None: not selectable (the peer chooses)
     groups = GROUPS
 
+    # The peer's server ends without close_notify: the built-in client then reports the truncation
+    # after the response ("[no close_notify]"), which passes for this peer only.
+    closes_without_notify = False
+    # The peer's client does not exit after the response: a timeout after a complete response
+    # passes for this peer only, and the report says so.
+    lingers = False
+
     def __init__(self, args):
         self.args = args
-        self.fixtures = Path(args.fixtures)
+        self.fixtures = Path(args.identity)  # cert.pem and key.pem, issued by ca.pem
+        self.ca = self.fixtures / "ca.pem"
 
     def available(self):
         return True
 
     def client(self, port, suite, group):
-        """(command, standard input) of a client that GETs / from 127.0.0.1:port, trusting cert.pem."""
+        """(command, standard input) of a client that GETs / from 127.0.0.1:port, trusting ca.pem."""
         raise NotImplementedError
 
     def server(self, port, suite, group):
@@ -89,7 +140,7 @@ class GoPeer(Peer):
         return bool(self.args.go_peer) and Path(self.args.go_peer).exists()
 
     def client(self, port, suite, group):
-        return [self.args.go_peer, "-mode", "client", "-addr", f"127.0.0.1:{port}", "-ca", str(self.fixtures / "cert.pem"),
+        return [self.args.go_peer, "-mode", "client", "-addr", f"127.0.0.1:{port}", "-ca", str(self.ca),
                 *(["-group", group] if group else [])], b""
 
     def server(self, port, suite, group):
@@ -114,7 +165,7 @@ class GnuTLSPeer(Peer):
         return p
 
     def client(self, port, suite, group):
-        return ["gnutls-cli", "--port", str(port), "--x509cafile", str(self.fixtures / "cert.pem"),
+        return ["gnutls-cli", "--port", str(port), "--x509cafile", str(self.ca),
                 "--verify-hostname", "localhost", "--priority", self.priority(suite, group), "127.0.0.1"], REQUEST
 
     def server(self, port, suite, group):
@@ -125,6 +176,7 @@ class GnuTLSPeer(Peer):
 class BoringSSLPeer(Peer):
     name = "BoringSSL"
     suites = None  # bssl does not choose TLS 1.3 suites
+    closes_without_notify = True  # bssl server -www
     CURVES = {"x25519": "X25519", "p256": "P-256"}
 
     def available(self):
@@ -132,7 +184,7 @@ class BoringSSLPeer(Peer):
 
     def client(self, port, suite, group):
         return [self.args.bssl, "client", "-connect", f"127.0.0.1:{port}", "-server-name", "localhost",
-                "-root-certs", str(self.fixtures / "cert.pem"), "-min-version", "tls1.3",
+                "-root-certs", str(self.ca), "-min-version", "tls1.3",
                 *(["-curves", self.CURVES[group]] if group else [])], REQUEST
 
     def server(self, port, suite, group):
@@ -154,7 +206,7 @@ class WolfSSLPeer(Peer):
 
     def client(self, port, suite, group):
         return [str(Path(self.args.wolfssl) / "examples/client/client"), "-h", "127.0.0.1", "-p", str(port), "-v", "4",
-                "-A", str(self.fixtures / "cert.pem"), "-g", *(["-l", self.CIPHERS[suite]] if suite else [])], b""
+                "-A", str(self.ca), "-g", *(["-l", self.CIPHERS[suite]] if suite else [])], b""
 
     def server(self, port, suite, group):
         return [str(Path(self.args.wolfssl) / "examples/server/server"), "-p", str(port), "-v", "4", "-i", "-g", "-d",
@@ -177,7 +229,7 @@ class RustlsPeer(Peer):
         return bool(self.args.rustls) and (Path(self.args.rustls) / "tlsclient-mio").exists()
 
     def client(self, port, suite, group):
-        return [str(Path(self.args.rustls) / "tlsclient-mio"), "--cafile", str(self.fixtures / "cert.pem"), "--protover", "1.3",
+        return [str(Path(self.args.rustls) / "tlsclient-mio"), "--cafile", str(self.ca), "--protover", "1.3",
                 *(["--suite", self.CIPHERS[suite]] if suite else []), "--http", "--port", str(port), "127.0.0.1"], b""
 
     def server(self, port, suite, group):
@@ -194,6 +246,7 @@ class NSSPeer(Peer):
     database built in the work directory."""
     name = "NSS"
     CIPHERS = {"chacha20": ":1303", "aes128": ":1301"}  # -c takes IANA code points
+    lingers = True  # tstclnt prints the whole response, then waits (CI, #53)
     GROUPS_ = {"x25519": "x25519", "p256": "P256"}
 
     def tool(self, name):
@@ -216,7 +269,7 @@ class NSSPeer(Peer):
         run(self.args.openssl, "pkcs12", "-export", "-in", str(self.fixtures / "cert.pem"), "-inkey",
             str(self.fixtures / "key.pem"), "-name", "server", "-out", str(p12), "-passout", "pass:")
         run("pk12util", "-i", str(p12), "-d", f"sql:{db}", "-W", "")
-        run("certutil", "-M", "-d", f"sql:{db}", "-n", "server", "-t", "CT,,")
+        run("certutil", "-A", "-d", f"sql:{db}", "-n", "ca", "-t", "CT,,", "-a", "-i", str(self.ca))
         return db
 
     def client(self, port, suite, group):
@@ -244,7 +297,7 @@ def combinations(peer):
 
 
 def run_peer(peer, args, results):
-    fixtures = Path(args.fixtures)
+    fixtures = Path(args.identity)
     # The built-in server against the peer's client.
     server = subprocess.Popen([args.server, str(fixtures / "cert.pem"), str(fixtures / "key.pem"), "taps", "10000", "16"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -252,13 +305,19 @@ def run_peer(peer, args, results):
     try:
         for suite, group in combinations(peer):
             command, data = peer.client(port, suite, group)
+            note = ""
             try:
-                result = subprocess.run(command, input=data, capture_output=True, timeout=30, cwd=peer.cwd())
+                result = subprocess.run(command, input=data, capture_output=True, timeout=10 if peer.lingers else 30,
+                                        cwd=peer.cwd())
                 ok = peer.client_succeeded(result)
                 detail = (result.stdout + result.stderr)[-600:]
             except subprocess.TimeoutExpired as e:
-                ok, detail = False, b"timeout " + (e.stdout or b"")[-300:]
-            results.append((peer.name, "built-in server", suite, group, ok, detail))
+                output = (e.stdout or b"") + (e.stderr or b"")
+                received = e.stdout or b""
+                ok = peer.lingers and b" 200 " in received and received.rstrip().endswith(b"hello")
+                note = "the client did not exit after the complete response" if ok else ""
+                detail = b"timeout " + output[-600:]
+            results.append((peer.name, "built-in server", suite, group, ok, detail, note))
     finally:
         server.stdin.close()
         server.wait(timeout=30)
@@ -272,19 +331,22 @@ def run_peer(peer, args, results):
             if isinstance(peer, GoPeer):
                 port = int(process.stdout.readline())
             if not wait_for_port(port, process):
-                ok, detail = False, b"the peer's server did not start: " + (process.stdout.read() if process.poll() is not None else b"")
+                ok, note = False, ""
+                detail = b"the peer's server did not start: " + (process.stdout.read() if process.poll() is not None else b"")
             else:
                 try:
                     result = subprocess.run([args.client, "taps", "localhost", str(port), str(fixtures / "cert.pem"), "http/1.1", "/"],
                                             capture_output=True, timeout=30)
-                    ok = result.returncode == 0 and b" 200" in result.stdout
+                    truncated = b"[no close_notify]" in result.stdout
+                    ok = result.returncode == 0 and b" 200" in result.stdout and (peer.closes_without_notify or not truncated)
+                    note = "the server ended without close_notify" if ok and truncated else ""
                     detail = (result.stdout + result.stderr)[-600:]
                 except subprocess.TimeoutExpired:
                     ok, detail = False, b"timeout"
         finally:
             process.kill()
             process.wait()
-        results.append((peer.name, "built-in client", suite, group, ok, detail))
+        results.append((peer.name, "built-in client", suite, group, ok, detail, note))
 
 
 def main():
@@ -309,6 +371,7 @@ def main():
         args.go_peer = str(Path(args.go_peer).resolve())
     with tempfile.TemporaryDirectory() as work:
         args.work = work
+        args.identity = str(make_identity(args))
         results, skipped = [], []
         for key in args.peers.split(","):
             peer = PEERS[key](args)
@@ -320,9 +383,9 @@ def main():
     report = ["## TLS interoperability matrix (built-in engine)", "",
               "| Peer | Direction | Suite | Group | Result |", "|---|---|---|---|---|"]
     failures = []
-    for name, direction, suite, group, ok, detail in results:
+    for name, direction, suite, group, ok, detail, note in results:
         expected = EXPECTED_FAILURES.get((name, direction, suite, group))
-        verdict = "pass" if ok else (f"expected failure: {expected}" if expected else "**fail**")
+        verdict = (f"pass ({note})" if note else "pass") if ok else (f"expected failure: {expected}" if expected else "**fail**")
         report.append(f"| {name} | {direction} | {suite or 'peer default'} | {group or 'peer default'} | {verdict} |")
         if not ok and not expected:
             failures.append(f"{name}, {direction}, {suite}, {group}: {detail.decode(errors='replace')}")
