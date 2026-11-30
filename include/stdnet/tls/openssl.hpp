@@ -441,6 +441,9 @@ private:
         if (config_->sessions && role_ == tls::role::server) {
             SSL_CTX_set_num_tickets(ctx_, 1);
             SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx_, &openssl_engine::ticket_key);
+            // The cache's lifetime bounds the sessions (the advertised ticket lifetime and their
+            // acceptance), whatever the key rotation allows.
+            SSL_CTX_set_timeout(ctx_, static_cast<long>(config_->sessions->lifetime.count()));
             constexpr unsigned char context[] = "stdnet";
             SSL_CTX_set_session_id_context(ctx_, context, sizeof(context) - 1);
         } else {
