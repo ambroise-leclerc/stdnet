@@ -517,7 +517,7 @@ struct initiate_impl {
     using outer_callback = std::conditional_t<stoppable, op_slot<ex::stop_callback_for_t<outer_token, forward_stop>>, no_callback>;
 
     // RFC 8305 §4: the families alternate, starting with the first one the resolver returned.
-    static ip::resolve_results<Protocol> interleave(ip::resolve_results<Protocol> results) {
+    static ip::resolve_results<Protocol> interleave(const ip::resolve_results<Protocol>& results) {
         if (results.size() < 3) return results;
         std::vector<endpoint_type> first, second;
         const bool v6_first = results[0].address().is_v6();
@@ -591,7 +591,7 @@ struct initiate_impl {
     bool start_next = false;         // an attempt failed, or the delay elapsed: start the next one
     bool timer_running = false, timer_due = false;
     bool settle_posted = false;
-    bool starting = false, settle_again = false; // a settle is starting operations outside the mutex
+    bool dirty = false;                          // an event arrived while a settle was posted or running
     std::atomic<int> callbacks{0};               // completions of attempts or of the timer still running
     clock_type::time_point last_start{};
     ex::inplace_stop_source timer_stop;
@@ -667,7 +667,7 @@ struct initiate_impl {
             resolve_stopped = was_stopped;
             if (results) {
                 try {
-                    candidates = interleave(std::move(*results));
+                    candidates = interleave(*results); // the results stay intact if it throws
                 } catch (...) {
                     candidates = std::move(*results); // the resolver's order
                 }
@@ -721,8 +721,16 @@ struct initiate_impl {
         if (resolved) post_settle(); // a resolution in progress completes with set_stopped by itself
     }
 
+    // One settle at a time: while one is posted or running, an event only marks the state dirty,
+    // and that settle runs its decisions again before it ends (several threads may run the
+    // io_context: two settles could otherwise overlap, one finishing while the other still uses
+    // the state).
     void post_settle() noexcept { // under the mutex
-        if (settle_posted || finished) return;
+        if (finished) return;
+        if (settle_posted) {
+            dirty = true;
+            return;
+        }
         settle_posted = true;
         ctx->post(&settler);
     }
@@ -731,81 +739,85 @@ struct initiate_impl {
 
     void settle() noexcept {
         std::unique_lock lock(mutex);
-        settle_posted = false;
-        if (finished || !resolved) return;
-        // Another settle is starting operations outside the mutex: it settles again when done.
-        if (starting) {
-            settle_again = true;
-            return;
-        }
-        // A completion of an attempt or of the timer has posted this settle but has not returned
-        // yet (several threads run the io_context): nothing it may still touch is destroyed or
-        // reused until it has.
-        if (callbacks.load(std::memory_order_acquire) != 0) {
-            post_settle();
-            return;
-        }
-        // The attempts that failed or lost are done (their completions have returned): their
-        // sockets close now, not at the end of the race (descriptors, a configured local port).
-        for (auto& a : attempts)
-            if (!a->running && a.get() != winner && a->sock) {
-                a->op.reset();
-                a->sock.reset();
-            }
-        const bool quiet = running == 0 && !timer_running;
-        if (resolve_stopped || resolve_error || winner || stopped) {
-            if (!quiet) return; // the losers and the timer complete first
-            finished = true;
-            lock.unlock();
-            outer_cb.reset();
-            if (resolve_stopped || stopped) return ex::set_stopped(std::move(*rcvr)); // a winner's socket closes
-            if (resolve_error) return finish_error(resolve_error);
-            return deliver(*winner->sock);
-        }
-        const auto delay = attempt_delay();
-        if (timer_due) {
-            timer_due = false;
-            if (delay != std::chrono::milliseconds::zero() && clock_type::now() - last_start >= delay) start_next = true;
-        }
-        if (running == 0) start_next = true; // nothing in flight: the first attempt, or the next one
-        attempt* to_start = nullptr; // at most one per settle: a prepared attempt clears start_next
-        while (start_next && next < candidates.size() && !to_start) {
-            start_next = false;
-            to_start = prepare_attempt(); // nullptr: bind failed or out of memory; start_next is set again
-        }
-        start_next = false;
-        if (running == 0 && !to_start && next >= candidates.size()) {
-            if (timer_running) {
-                timer_stop.request_stop(); // completes, then settles again
+        for (;;) {
+            dirty = false;
+            if (finished) return;
+            if (!resolved) { // resolve_done settles again
+                settle_posted = false;
                 return;
             }
-            finished = true;
-            lock.unlock();
-            outer_cb.reset();
-            return finish_error(last_error);
-        }
-        // The next attempt after the delay, if addresses remain.
-        bool arm = false;
-        if (delay != std::chrono::milliseconds::zero() && next < candidates.size() && !timer_running && !stopped) {
-            timer_running = true;
-            arm = true;
-        }
-        const auto deadline = last_start + delay;
-        if (!to_start && !arm) return;
-        // The operations start outside the mutex (a completion may run inline); until they have,
-        // the other settles wait (starting), so that none can finish and destroy them meanwhile.
-        starting = true;
-        lock.unlock();
-        if (to_start) to_start->op->start();
-        if (arm) {
-            timer.emplace(emplacer{[&] { return ex::connect(async_resume_at(ctx->get_scheduler(), deadline), timer_rcvr{this}); }});
-            timer->start();
-        }
-        lock.lock();
-        starting = false;
-        if (settle_again) {
-            settle_again = false;
-            post_settle();
+            // A completion of an attempt or of the timer has posted this settle but has not
+            // returned yet: nothing it may still touch is destroyed or reused until it has. The
+            // settle runs again later (settle_posted stays set: no other one starts meanwhile).
+            if (callbacks.load(std::memory_order_acquire) != 0) {
+                ctx->post(&settler);
+                return;
+            }
+            // The attempts that failed or lost are done (their completions have returned): their
+            // sockets close now, not at the end of the race (descriptors, a configured local port).
+            for (auto& a : attempts)
+                if (!a->running && a.get() != winner && a->sock) {
+                    a->op.reset();
+                    a->sock.reset();
+                }
+            const bool quiet = running == 0 && !timer_running;
+            if (resolve_stopped || resolve_error || winner || stopped) {
+                if (!quiet) { // the losers and the timer complete first, then settle again
+                    settle_posted = false;
+                    return;
+                }
+                finished = true;
+                lock.unlock();
+                outer_cb.reset();
+                if (resolve_stopped || stopped) return ex::set_stopped(std::move(*rcvr)); // a winner's socket closes
+                if (resolve_error) return finish_error(resolve_error);
+                return deliver(*winner->sock);
+            }
+            const auto delay = attempt_delay();
+            if (timer_due) {
+                timer_due = false;
+                if (delay != std::chrono::milliseconds::zero() && clock_type::now() - last_start >= delay) start_next = true;
+            }
+            if (running == 0) start_next = true; // nothing in flight: the first attempt, or the next one
+            attempt* to_start = nullptr;         // at most one per pass: a prepared attempt clears start_next
+            while (start_next && next < candidates.size() && !to_start) {
+                start_next = false;
+                to_start = prepare_attempt(); // nullptr: bind failed or out of memory; start_next is set again
+            }
+            start_next = false;
+            if (running == 0 && !to_start && next >= candidates.size()) {
+                if (timer_running) { // completes, then settles again
+                    timer_stop.request_stop();
+                    settle_posted = false;
+                    return;
+                }
+                finished = true;
+                lock.unlock();
+                outer_cb.reset();
+                return finish_error(last_error);
+            }
+            // The next attempt after the delay, if addresses remain.
+            bool arm = false;
+            if (delay != std::chrono::milliseconds::zero() && next < candidates.size() && !timer_running && !stopped) {
+                timer_running = true;
+                arm = true;
+            }
+            const auto deadline = last_start + delay;
+            if (to_start || arm) {
+                // The operations start outside the mutex (a completion may run inline); no other
+                // settle can run meanwhile (settle_posted is set), so none finishes under them.
+                lock.unlock();
+                if (to_start) to_start->op->start();
+                if (arm) {
+                    timer.emplace(emplacer{[&] { return ex::connect(async_resume_at(ctx->get_scheduler(), deadline), timer_rcvr{this}); }});
+                    timer->start();
+                }
+                lock.lock();
+            }
+            if (!dirty) {
+                settle_posted = false;
+                return;
+            }
         }
     }
 
