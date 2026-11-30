@@ -360,7 +360,7 @@ TEST("tls: signature_algorithms may be left out of a ClientHello that offers a P
     CHECK(d::parse_client_hello(h, false, parsed) == tls::errc::missing_extension); // no PSK: required
 }
 
-TEST("tls: a ClientHello may carry any number of unknown extensions, but no known one twice (#53)") {
+TEST("tls: a ClientHello may carry any number of unknown extensions, but no type twice (#53)") {
     const auto with = [](const bytes_t& extra) {
         auto h = trace_hello();
         h.insert(h.end(), extra.begin(), extra.end());
@@ -376,7 +376,8 @@ TEST("tls: a ClientHello may carry any number of unknown extensions, but no know
     for (unsigned i = 0; i != 200; ++i) // tlsfuzzer's large-number-of-extensions sends a thousand
         many.insert(many.end(), {static_cast<d::byte>((1000 + i) >> 8), static_cast<d::byte>(1000 + i), 0, 1, 0x42});
     CHECK(d::parse_client_hello(with(many), false, parsed) == d::no_error);
-    CHECK(d::parse_client_hello(with(hex("03e8000003e80000")), false, parsed) == d::no_error); // unknown, twice: ignored
+    CHECK(d::parse_client_hello(with(hex("03e8000003e80000")), false, parsed) == tls::errc::illegal_parameter); // unknown, twice
+    CHECK(d::parse_client_hello(with(hex("03e8000007e80000")), false, parsed) == d::no_error); // same bucket (mod 1024), distinct
     CHECK(d::parse_client_hello(with(hex("001c00024001")), false, parsed) == tls::errc::illegal_parameter); // record_size_limit again
 }
 
