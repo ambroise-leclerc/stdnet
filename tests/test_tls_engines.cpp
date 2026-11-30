@@ -1300,6 +1300,26 @@ void key_update_from_openssl() {
     CHECK(transfer(server, client, "again") == "again");
     CHECK(!client.failed() && !server.failed());
 }
+// The answer to a KeyUpdate(update_requested) leaves without waiting for the application's next
+// record (#53): a peer may wait for it before sending the rest of its request.
+template <class C>
+void key_update_answered_without_data() {
+    C client(client_config());
+    tls::openssl_engine server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    REQUIRE(SSL_key_update(server.native_handle(), SSL_KEY_UPDATE_REQUESTED) == 1);
+    auto room = server.write_buffer();
+    REQUIRE(room.size() >= 3);
+    std::memcpy(room.data(), "GET", 3);
+    server.commit(3);
+    feed(client, drain(server));
+    CHECK(receive_text(client) == "GET");
+    CHECK(!drain(client).empty()); // the client's KeyUpdate, with no application data written
+    CHECK(!client.failed());
+}
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::openssl_engine, "openssl -> openssl")
 TEST("tls engines openssl -> openssl: an Ed25519 server (#52)") {
     const auto ed25519 = identity_of("/ed25519-cert.pem", "/ed25519-key.pem");
@@ -1359,6 +1379,7 @@ TEST("tls engines openssl -> openssl: an external PSK (#46)") { external_psk<tls
 TEST("tls engines builtin -> openssl: an external PSK (#46)") { external_psk<tls::builtin_engine, tls::openssl_engine>(); }
 TEST("tls engines openssl -> builtin: an external PSK (#46)") { external_psk<tls::openssl_engine, tls::builtin_engine>(); }
 TEST("tls engines builtin -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::builtin_engine>(); }
+TEST("tls engines builtin -> openssl: a requested KeyUpdate is answered before any data (#53)") { key_update_answered_without_data<tls::builtin_engine>(); }
 TEST("tls engines openssl -> openssl: TLS 1.2 when both allow only it, suites and groups as restricted (#45)") {
     auto cc = client_config({"http/1.1"});
     auto sc = server_config({"http/1.1"});
