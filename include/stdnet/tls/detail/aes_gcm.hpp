@@ -212,21 +212,29 @@ struct ghash {
         for (unsigned i = 0; i != 8; ++i) p[i] = static_cast<byte>(x >> (56 - 8 * i));
     }
 
-    // Y = (Y xor X) * H
+    // Y = (Y xor X) * H, on 32-bit words (w[0] the most significant) with 32-bit masks from
+    // selection_mask, opaque to the optimiser. With 64-bit words, GCC builds a mask duplicated in
+    // both halves, or 0xE1... & (0 - bit), with a multiplication: a UMULL, which terminates early on
+    // the Cortex-M3 (tests/embedded found it).
     void block(const byte* x) noexcept {
         const std::uint64_t x_hi = y_hi ^ load_be(x), x_lo = y_lo ^ load_be(x + 8);
-        std::uint64_t z_hi = 0, z_lo = 0, v_hi = h_hi, v_lo = h_lo;
+        const std::array<std::uint32_t, 4> in{static_cast<std::uint32_t>(x_hi >> 32), static_cast<std::uint32_t>(x_hi),
+                                              static_cast<std::uint32_t>(x_lo >> 32), static_cast<std::uint32_t>(x_lo)};
+        std::array<std::uint32_t, 4> z{}, v{static_cast<std::uint32_t>(h_hi >> 32), static_cast<std::uint32_t>(h_hi),
+                                           static_cast<std::uint32_t>(h_lo >> 32), static_cast<std::uint32_t>(h_lo)};
         for (unsigned i = 0; i != 128; ++i) {
-            const std::uint64_t bit = i < 64 ? (x_hi >> (63 - i)) & 1 : (x_lo >> (127 - i)) & 1;
-            const std::uint64_t take = 0 - bit;
-            z_hi ^= v_hi & take;
-            z_lo ^= v_lo & take;
-            const std::uint64_t carry = 0 - (v_lo & 1);
-            v_lo = (v_lo >> 1) | (v_hi << 63);
-            v_hi = (v_hi >> 1) ^ (0xE100000000000000ull & carry);
+            const std::uint32_t take = selection_mask((in[i / 32] >> (31 - i % 32)) & 1);
+            for (unsigned k = 0; k != 4; ++k) z[k] ^= v[k] & take;
+            const std::uint32_t carry = selection_mask(v[3] & 1);
+            v[3] = (v[3] >> 1) | (v[2] << 31);
+            v[2] = (v[2] >> 1) | (v[1] << 31);
+            v[1] = (v[1] >> 1) | (v[0] << 31);
+            v[0] = (v[0] >> 1) ^ (0xE1000000u & carry);
         }
-        y_hi = z_hi;
-        y_lo = z_lo;
+        y_hi = std::uint64_t{z[0]} << 32 | z[1];
+        y_lo = std::uint64_t{z[2]} << 32 | z[3];
+        wipe(z.data(), sizeof(z));
+        wipe(v.data(), sizeof(v));
     }
     // Absorbs data, zero-padded to a block.
     void update(std::span<const byte> data) noexcept {
