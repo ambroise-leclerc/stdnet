@@ -119,6 +119,22 @@ TEST("tls: the P-256 signature matches RFC 6979 A.2.5") {
                                    "022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")));
 }
 
+TEST("tls: a ticket's binding follows the name and what authenticates the listener (#49)") {
+    namespace tls = stdnet::tls;
+    tls::engine_config psk_only;
+    psk_only.psk = {"device-17", std::vector<std::byte>(32, std::byte{0x17})};
+    d::digest a{}, b{}, c{}, e{};
+    REQUIRE(d::ticket_binding(psk_only, "Device.Example.", a)); // a PSK-only listener still issues tickets
+    REQUIRE(d::ticket_binding(psk_only, "device.example", b));
+    CHECK(a == b); // the name, without case or trailing dot
+    REQUIRE(d::ticket_binding(psk_only, "other.example", c));
+    CHECK(a != c);
+    psk_only.psk.key[0] = std::byte{0x18}; // a new PSK: earlier tickets do not resume
+    REQUIRE(d::ticket_binding(psk_only, "device.example", e));
+    CHECK(a != e);
+    CHECK(!d::ticket_binding(tls::engine_config{}, "device.example", a)); // nothing authenticates it
+}
+
 TEST("tls: ChaCha20-Poly1305 matches RFC 8439 section 2.8.2") {
     const auto key = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
     const auto nonce = hex("070000004041424344454647");
