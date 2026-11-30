@@ -230,7 +230,7 @@ for `security_parameters::trust_anchors` or any engine:
 
 | Platform | Source |
 |---|---|
-| Windows | the `ROOT` system store (`CertOpenSystemStoreW`): the roots of Windows Update and those an administrator installed |
+| Windows | the `ROOT` system store (`CertOpenSystemStoreW`): the roots an administrator installed and those Windows Update has downloaded (Windows fetches a public root the first time a chain needs it; stdnet's engines never fetch anything, being sans-I/O), without the Disallowed ones and those restricted from server authentication |
 | macOS | `/etc/ssl/cert.pem`, maintained by Apple (roots added to the keychain by an administrator are not in it) |
 | Linux, BSDs | `SSL_CERT_FILE` if it names a file, else the first bundle found among the distributions' locations (Go's list: `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, ...) |
 

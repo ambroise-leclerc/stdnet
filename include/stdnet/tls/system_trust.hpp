@@ -167,10 +167,11 @@ inline errc chain_policy_alert(DWORD error) noexcept {
 }
 
 // Web PKI with Windows' chain engine: the server's chain (DER, leaf first) and the name it must
-// carry (DNS name or IP address). Without anchors, the system's roots, including those Windows
-// Update downloads on demand when a chain needs them (which enumerating ROOT cannot see), the
-// Disallowed store and the usages an administrator set; with anchors, exclusively those roots.
-// Revocation is not checked. Returns no_error, or the alert to send.
+// carry (DNS name or IP address). Without anchors, the system's roots, the Disallowed store, the
+// usages an administrator set and the intermediates Windows has cached; with anchors, exclusively
+// those roots. Nothing is fetched from the network (the engines must not block), so a public root
+// that Windows' automatic root update has not downloaded yet on this machine is unknown, as with
+// system_trust_anchors(). Revocation is not checked. Returns no_error, or the alert to send.
 inline errc windows_web_pki(std::span<const std::span<const std::byte>> chain, std::string_view name,
                             const std::vector<certificate>& anchors) noexcept {
     if (chain.empty() || name.empty() || name.size() > 255) return name.empty() ? errc::no_trust_policy : errc::bad_certificate;
@@ -219,7 +220,10 @@ inline errc windows_web_pki(std::span<const std::span<const std::byte>> chain, s
     parameters.RequestedUsage.Usage.cUsageIdentifier = 1;
     parameters.RequestedUsage.Usage.rgpszUsageIdentifier = server_usage;
     PCCERT_CHAIN_CONTEXT built = nullptr;
-    if (!CertGetCertificateChain(engine.e, leaf.c, nullptr, sent.handle, &parameters, 0, nullptr, &built) || !built)
+    // Never the network: the engines are sans-I/O and must not block (no AIA fetch, no download of
+    // a root by the automatic root update). What Windows has cached is used.
+    constexpr DWORD offline = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE;
+    if (!CertGetCertificateChain(engine.e, leaf.c, nullptr, sent.handle, &parameters, offline, nullptr, &built) || !built)
         return errc::bad_certificate;
     struct chain_guard {
         PCCERT_CHAIN_CONTEXT c;

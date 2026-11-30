@@ -471,9 +471,8 @@ private:
             if (ok != 1) {
                 const auto error = X509_STORE_CTX_get_error(store);
 #if defined(_WIN32)
-                // Windows downloads the public roots on demand, when a chain needs one: a root not
-                // used yet on this machine is not in the ROOT store that was enumerated. Windows'
-                // chain engine decides then, with the same name (#42).
+                // Windows' chain engine, offline, with the same name: the intermediates Windows has
+                // cached, and the roots added to its stores since the process loaded them (#42).
                 if (self->config_->trust_anchors.empty() &&
                     (error == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY || error == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT ||
                      error == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN)) {
