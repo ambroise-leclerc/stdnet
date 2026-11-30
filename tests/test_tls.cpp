@@ -202,6 +202,17 @@ TEST("tls: a ticket's binding follows the name and what authenticates the listen
     REQUIRE(d::ticket_binding(psk_only, "device.example", e));
     CHECK(a != e);
     CHECK(!d::ticket_binding(tls::engine_config{}, "device.example", a)); // nothing authenticates it
+    // A certificate and a PSK: rotating either one changes the binding.
+    tls::engine_config both;
+    both.identity = test_identity();
+    both.psk = {"device-17", std::vector<std::byte>(32, std::byte{0x17})};
+    REQUIRE(d::ticket_binding(both, "localhost", a));
+    both.psk.key[0] = std::byte{0x18};
+    REQUIRE(d::ticket_binding(both, "localhost", b));
+    CHECK(a != b);
+    both.identity = tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
+    REQUIRE(d::ticket_binding(both, "localhost", c));
+    CHECK(b != c);
 }
 
 TEST("tls: RSA-PSS and PKCS#1 v1.5 verification match Wycheproof's vectors (#51)") {
@@ -1680,6 +1691,14 @@ TEST("taps: identities by server name, and a listener renewed while it runs (#49
     const auto cert = tls::certificate::from_pem(read_file(fixtures + "/cert.pem"));
     const auto other_cert = tls::certificate::from_pem(read_file(fixtures + "/other-cert.pem"));
     const auto other_id = tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
+    // Named identities without credentials cannot serve anything: refused at listen().
+    bool refused_empty = false;
+    try {
+        stdnet::listener empty(ctx, stdnet::preconnection(loopback, {}, stdnet::security_parameters{}.local_identity("localhost", tls::credentials{})));
+    } catch (const std::system_error& e) {
+        refused_empty = e.code() == tls::errc::no_local_identity;
+    }
+    CHECK(refused_empty);
     // Only a named identity: "localhost".
     auto owned = std::make_unique<stdnet::listener>(
         ctx, stdnet::preconnection(loopback, {}, stdnet::security_parameters{}.local_identity("localhost", test_identity())));

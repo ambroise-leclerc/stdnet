@@ -167,12 +167,14 @@ inline const credentials* select_identity(const engine_config& c, std::string_vi
     return c.identity ? &c.identity : nullptr;
 }
 // What a ticket is bound to (#49): SHA-256 of the requested server_name (its length, then the name
-// in ASCII lower case without its trailing dot; empty without server_name) and of what
-// authenticates this listener for it: the leaf certificate of the identity it presents, or, for a
-// listener with only an external PSK, that PSK (its identity and a digest of its key). A ticket
-// resumes only under the same name and while that authentication is unchanged: another name, a
-// name served by another identity or by none, a certificate renewed with listener::renew() or a
-// new PSK get a full handshake. False if nothing authenticates the listener (no ticket then).
+// in ASCII lower case without its trailing dot; empty without server_name) and of everything that
+// authenticates this listener for it: the leaf certificate of the identity it presents and its
+// external PSK (its identity and a digest of its key), whichever it has. Both, when it has both: a
+// ticket may come from a handshake authenticated either way, and rotating either credential must
+// end the sessions it authenticated. A ticket resumes only under the same name and while those
+// credentials are unchanged: another name, a name served by another identity or by none, a
+// certificate renewed with listener::renew() or a new PSK get a full handshake. False if nothing
+// authenticates the listener (no ticket then).
 inline bool ticket_binding(const engine_config& c, std::string_view name, digest& out) noexcept {
     const auto* identity = select_identity(c, name);
     if (!identity && !c.psk) return false;
@@ -188,8 +190,12 @@ inline bool ticket_binding(const engine_config& c, std::string_view name, digest
         const std::array<byte, 1> kind{0}; // a certificate
         h.update(kind);
         const auto leaf = identity->leaf_certificate();
+        const std::array<byte, 4> size{static_cast<byte>(leaf.size() >> 24), static_cast<byte>(leaf.size() >> 16),
+                                       static_cast<byte>(leaf.size() >> 8), static_cast<byte>(leaf.size())};
+        h.update(size);
         h.update(view(reinterpret_cast<const byte*>(leaf.data()), leaf.size()));
-    } else {
+    }
+    if (c.psk) {
         const std::array<byte, 1> kind{1}; // an external PSK
         h.update(kind);
         const std::array<byte, 2> size{static_cast<byte>(c.psk.identity.size() >> 8), static_cast<byte>(c.psk.identity.size())};
@@ -324,8 +330,12 @@ public:
         return detail::allows(c.protocols, protocol_version::tls1_3) &&
                (c.cipher_suites.empty() || std::ranges::any_of(c.cipher_suites, [](cipher_suite s) { return supported_suite(s); })) &&
                (c.groups.empty() || std::ranges::any_of(c.groups, [](named_group g) { return supported_group(static_cast<unsigned>(g)); })) &&
-               (c.signature_algorithms.empty() ||
-                std::ranges::any_of(c.signature_algorithms, [](signature_scheme s) { return supported_scheme(static_cast<unsigned>(s)); }));
+               // At least one scheme that signs a TLS 1.3 CertificateVerify (rsa_pkcs1_sha256 alone
+               // covers certificates only, RFC 8446 §4.2.3).
+               (c.signature_algorithms.empty() || detail::allows(c.signature_algorithms, signature_scheme::ecdsa_secp256r1_sha256) ||
+                detail::allows(c.signature_algorithms, signature_scheme::rsa_pss_rsae_sha256)) &&
+               // It signs with ECDSA P-256 only: an identity to present needs that scheme allowed.
+               (!detail::has_identity(c) || detail::allows(c.signature_algorithms, signature_scheme::ecdsa_secp256r1_sha256));
     }
 
     // x25519 and secp256r1 (#51).
@@ -1766,19 +1776,32 @@ private:
         std::size_t size() const noexcept { return count; }
         unsigned front() const noexcept { return items[0]; }
     };
-    // The groups in this engine's order (#51): x25519, then secp256r1, those the configuration allows.
-    code_list group_preference() const noexcept {
+    // The configured codes this engine supports, in the configured order, else its defaults (#51).
+    template <class Code, class Supported>
+    static code_list preference(const std::vector<Code>& configured, std::initializer_list<unsigned> defaults, Supported supported) noexcept {
         code_list list;
-        for (const unsigned g : {detail::group, detail::group_p256})
-            if (!config_ || detail::allows(config_->groups, static_cast<named_group>(g))) list.items[list.count++] = g;
+        const auto add = [&](unsigned c) {
+            if (list.count != list.items.size() && std::ranges::find(list, c) == list.end()) list.items[list.count++] = c;
+        };
+        if (configured.empty()) {
+            for (const auto c : defaults) add(c);
+        } else {
+            for (const auto c : configured)
+                if (supported(static_cast<unsigned>(c))) add(static_cast<unsigned>(c));
+        }
         return list;
     }
-    // The signature schemes this engine verifies (#51), those the configuration allows.
+    // The groups in this engine's order (#51): the configured ones, else x25519 then secp256r1.
+    code_list group_preference() const noexcept {
+        static const std::vector<named_group> none;
+        return preference(config_ ? config_->groups : none, {detail::group, detail::group_p256}, supported_group);
+    }
+    // The signature schemes this engine verifies (#51): the configured ones, else ECDSA P-256,
+    // RSA-PSS, PKCS#1 v1.5.
     code_list verify_schemes() const noexcept {
-        code_list list;
-        for (const unsigned s : {detail::signature_scheme, detail::rsa_pss_scheme, detail::rsa_pkcs1_scheme})
-            if (!config_ || detail::allows(config_->signature_algorithms, static_cast<signature_scheme>(s))) list.items[list.count++] = s;
-        return list;
+        static const std::vector<signature_scheme> none;
+        return preference(config_ ? config_->signature_algorithms : none,
+                          {detail::signature_scheme, detail::rsa_pss_scheme, detail::rsa_pkcs1_scheme}, supported_scheme);
     }
     static view share_for(const detail::client_hello& hello, unsigned g) noexcept {
         return g == detail::group ? hello.share : g == detail::group_p256 ? hello.share_p256 : view{};

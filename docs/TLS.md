@@ -97,7 +97,7 @@ of the TAPS layer.
 
   | Engine | Protocols | Suites, groups, signature schemes |
   |---|---|---|
-  | built-in | TLS 1.3 | ChaCha20-Poly1305 and AES-128-GCM (#50), x25519 and secp256r1 (#51), in the order given; ECDSA P-256 (signs and verifies), RSA-PSS and PKCS#1 v1.5 with SHA-256 (verifies, #51) |
+  | built-in | TLS 1.3 | ChaCha20-Poly1305 and AES-128-GCM (#50), x25519 and secp256r1 (#51), in the order given; ECDSA P-256 (signs and verifies), RSA-PSS and PKCS#1 v1.5 with SHA-256 (verifies, #51); with an identity to present, `ecdsa_secp256r1_sha256` must be allowed (the only scheme it signs with) |
   | OpenSSL | TLS 1.3, and TLS 1.2 when allowed explicitly | what this OpenSSL build has (probed by `supports`; ML-KEM hybrids from OpenSSL 3.5); with TLS 1.2, the suites restrict both versions (TLS 1.2 ones by IANA code point), and a version left without a suite is disabled |
   | mbedTLS | TLS 1.3 | the TLS 1.3 suites; secp256r1/384r1/521r1, x25519, x448; no EdDSA |
   | Schannel | TLS 1.3, and TLS 1.2 when allowed explicitly | not restrictable (the system's policy): refused |
@@ -374,9 +374,9 @@ l.renew(new_default_id, {{"api.example.com", new_api_id}});
   an initiated one, empty for an IP literal, which is not sent (RFC 6066 §3). The exception is
   mbedTLS checking an IP address against the certificate (Web PKI): it sends what it checks, and
   the accessor then reports it.
-* A session ticket is bound to the name it was issued for and to the certificate that served it
-  (for a listener with only an external PSK, to that PSK): it is resumed only under that name and
-  while the listener presents the same certificate (or PSK) for it,
+* A session ticket is bound to the name it was issued for and to the listener's credentials for
+  it, its certificate and its external PSK (whichever it has, both if it has both): it is resumed
+  only under that name and while the listener has the same certificate and PSK for it,
   so a ticket cannot carry a client from one identity to another, to a name the listener no longer
   serves, or past a renewal (`listener::renew`) through a shared session cache. The built-in engine
   keeps the binding in the encrypted ticket, OpenSSL in the ticket's application data, mbedTLS in
