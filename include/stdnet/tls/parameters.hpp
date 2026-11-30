@@ -61,6 +61,10 @@ enum class signature_scheme : std::uint16_t {
     rsa_pss_pss_sha512 = 0x080b,
 };
 
+// Whether a server asks the client for a certificate (#48): not at all, if it has one (an empty
+// Certificate is accepted), or always (an empty Certificate fails with certificate_required).
+enum class client_authentication : unsigned char { none, request, require };
+
 // The IANA names, for diagnostics; empty for a value this enumeration does not name.
 constexpr std::string_view name(protocol_version v) noexcept {
     switch (v) {

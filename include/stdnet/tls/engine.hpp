@@ -107,6 +107,9 @@ struct engine_config {
     // Client (#47): asked which identity to present when the server requests a certificate; without
     // it, `identity` is presented, if any (RFC 9622 §6.3.2 identity challenge).
     tls::identity_challenge identity_challenge;
+    // Server (#48): ask the client for a certificate, authenticated with pinned_certificates, the
+    // trust-verification sender, or trust_anchors (OpenSSL, mbedTLS) as for a server.
+    client_authentication client_auth = client_authentication::none;
 };
 
 namespace detail {
@@ -128,6 +131,9 @@ concept engine = std::constructible_from<E, std::shared_ptr<const engine_config>
     // algorithms of the configuration (if not: unsupported_parameters, and not_supported for the
     // TAPS layer, which checks it before connecting or listening)
     { E::supports(config) } noexcept -> std::same_as<bool>;
+    // whether a server with this configuration can authenticate the certificate it asks clients
+    // for (#48): if not, listen() fails with errc::no_trust_policy
+    { E::can_authenticate_client(config) } noexcept -> std::same_as<bool>;
     // role, fixed before the handshake: false if the engine does not support it
     { e.set_role(r) } noexcept -> std::same_as<bool>;
     // transport -> engine
@@ -206,6 +212,11 @@ public:
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || static_cast<bool>(c.psk);
     }
 
+    // Client certificates (#48): pins and/or the trust-verification sender (no path validation).
+    static bool can_authenticate_client(const engine_config& c) noexcept {
+        return c.client_auth == client_authentication::none || !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust);
+    }
+
     // Its only protocol, suite, group and signature scheme must be allowed (#45).
     static bool supports(const engine_config& c) noexcept {
         return detail::allows(c.protocols, protocol_version::tls1_3) &&
@@ -227,6 +238,7 @@ public:
         if (r == tls::role::server) {
             state_ = state::wait_hello;
             if (!config_ || (!config_->identity && !config_->psk)) fail(errc::no_local_identity, false);
+            else if (!can_authenticate_client(*config_)) fail(errc::no_trust_policy, false);
         } else if (!config_ || !can_authenticate_server(*config_)) {
             // Secure by default: with no way to authenticate the server, no handshake.
             fail(errc::no_trust_policy, false);
@@ -305,13 +317,15 @@ public:
         flight_count_ = flight_index_ = flight_offset_ = 0; // nothing more of an unfinished handshake
     }
 
-    // ---- trust (client): the server is authenticated, the trust-verification sender decides
+    // ---- trust: the peer is authenticated (the server; on a server, the client's certificate,
+    // #48), the trust-verification sender decides
     bool trust_pending() const noexcept { return state_ == state::wait_trust; }
     void verified(bool accepted) noexcept {
         if (state_ != state::wait_trust) return;
         if (!accepted) return fail(errc::certificate_unknown);
-        finish_client_handshake();
-        process(); // records the server sent after its Finished
+        if (role_ == tls::role::server) state_ = state::wait_finished; // the client's Finished
+        else finish_client_handshake();
+        process(); // records received behind
     }
 
     // ---- identity (client, #47): the server asked for a certificate, the challenge decides
@@ -366,6 +380,8 @@ private:
         wait_hello,
         wait_second_hello,
         wait_finished,
+        wait_client_certificate, // #48
+        wait_client_verify,
         // client
         wait_server_hello,
         wait_extensions,
@@ -530,6 +546,8 @@ private:
         case state::wait_hello:
         case state::wait_second_hello: on_client_hello(message); return true;
         case state::wait_finished: on_finished(message); return true;
+        case state::wait_client_certificate: on_certificate(message); return false;
+        case state::wait_client_verify: on_certificate_verify(message); return false;
         case state::established: return on_post_handshake(message);
         case state::wait_server_hello: on_server_hello(message); return true;
         case state::wait_extensions: on_encrypted_extensions(message); return false;
@@ -638,7 +656,10 @@ private:
                 if (config_->psk && std::ranges::equal(offer.identity, detail::bytes(config_->psk.identity))) {
                     external = true;
                     psk_index = static_cast<int>(i);
-                } else if (config_->sessions && open_ticket(offer.identity, psk)) {
+                } else if (config_->sessions && config_->client_auth == client_authentication::none && open_ticket(offer.identity, psk)) {
+                    // A server asking for client certificates neither issues nor accepts tickets
+                    // (#48): every connection authenticates its client, and `peer_certificates()`
+                    // always holds it.
                     psk_index = static_cast<int>(i);
                 }
                 if (psk_index < 0) continue;
@@ -655,7 +676,9 @@ private:
         }
         if (psk_index < 0 && !id) return fail(errc::handshake_failure); // a PSK-only server, no PSK agreed
         resumed_ = psk_index >= 0;
-        tickets_allowed_ = hello.psk_dhe; // tickets only for the modes the client listed (RFC 8446 §4.2.9)
+        // Tickets only for the modes the client listed (RFC 8446 §4.2.9), and not when client
+        // certificates are asked for (#48).
+        tickets_allowed_ = hello.psk_dhe && config_->client_auth == client_authentication::none;
         if (!resumed_) early_ = early_secret(detail::zeros);
         transcript_.update(message);
         detail::digest random{}, public_key{};
@@ -705,6 +728,23 @@ private:
         const auto extensions_size = scratch_.size() - extensions_at;
         transcript_.update(view(scratch_.data() + extensions_at, extensions_size));
 
+        // CertificateRequest (#48): an empty context, the scheme this engine verifies. Not on a
+        // PSK handshake (RFC 8446 §4.3.2).
+        const auto request_at = scratch_.size();
+        requested_client_certificate_ = !resumed_ && config_->client_auth != client_authentication::none;
+        if (requested_client_certificate_) {
+            scratch_.put(13, 1);
+            scratch_.put(1 + 2 + 2 + 2 + 2 + 2, 3);
+            scratch_.put(0, 1);  // certificate_request_context
+            scratch_.put(8, 2);  // extensions
+            scratch_.put(13, 2); // signature_algorithms
+            scratch_.put(4, 2);
+            scratch_.put(2, 2);
+            scratch_.put(detail::signature_scheme, 2);
+            transcript_.update(view(scratch_.data() + request_at, scratch_.size() - request_at));
+        }
+        const auto request_size = scratch_.size() - request_at;
+
         // Certificate and CertificateVerify (RFC 8446 §4.4.3), unless a PSK authenticates.
         const auto verify_at = scratch_.size();
         if (!resumed_) {
@@ -733,18 +773,20 @@ private:
         const auto after_finished = transcript_.result();
         read_secret_ = {detail::expand_label(master_, "c ap traffic", after_finished)};
         write_secret_ = {detail::expand_label(master_, "s ap traffic", after_finished)};
-        const detail::secret<> client_finished_key{detail::expand_label(client_handshake, "finished")};
-        expected_finished_ = {detail::hmac(client_finished_key, {after_finished})};
+        // The client's Finished covers its Certificate and CertificateVerify, if any (#48):
+        // computed when it arrives.
+        client_finished_key_ = {detail::expand_label(client_handshake, "finished")};
 
         queue({scratch_.data() + hello_at, hello_size, detail::handshake_record, false, false});
         if (!retry && !hello.session.empty()) queue({compatibility_ccs.data(), 1, detail::change_cipher_spec, false, false});
         queue({scratch_.data() + extensions_at, extensions_size, detail::handshake_record, true, false});
+        if (request_size != 0) queue({scratch_.data() + request_at, request_size, detail::handshake_record, true, false});
         if (!resumed_) {
             queue({id->certificate_message.data(), id->certificate_message.size(), detail::handshake_record, true, false});
             queue({scratch_.data() + verify_at, verify_size, detail::handshake_record, true, false});
         }
         queue({scratch_.data() + finished_at, 4 + 32, detail::handshake_record, true, true});
-        state_ = state::wait_finished;
+        state_ = requested_client_certificate_ ? state::wait_client_certificate : state::wait_finished;
     }
 
     bool server_hello(view session, view random, view public_key, int psk_index = -1) noexcept {
@@ -781,7 +823,8 @@ private:
         if (failed()) return;
         const auto verification = body.take(32);
         if (!body.end()) return fail(errc::decode_error);
-        if (!detail::equal_secret(expected_finished_, verification)) return fail(errc::decrypt_error);
+        const detail::secret<> expected{detail::hmac(client_finished_key_, {transcript_.result()})};
+        if (!detail::equal_secret(expected, verification)) return fail(errc::decrypt_error);
         read_.install(read_secret_);
         state_ = state::established;
         // A ticket for the next connection (#46): the resumption secret covers the client's Finished.
@@ -1301,9 +1344,11 @@ private:
         state_ = state::wait_certificate;
     }
 
+    // The peer's Certificate: the server's (client role), or the client's (server role, #48).
     void on_certificate(view message) noexcept {
+        const bool server = role_ == tls::role::server;
         // The server declined the PSK of a client that has no other way to authenticate it.
-        if (config_->pinned_certificates.empty() && !config_->verify_trust) return fail(errc::no_trust_policy, false);
+        if (!server && config_->pinned_certificates.empty() && !config_->verify_trust) return fail(errc::no_trust_policy, false);
         // Kept for peer_certificates() and the trust-verification sender: copied out of hs_.
         std::ranges::copy(message, certificate_.begin());
         const view stored(certificate_.data(), message.size());
@@ -1313,7 +1358,13 @@ private:
         detail::reader list{body.vector(3)};
         if (!body.end()) return fail(errc::decode_error);
         if (!context.empty()) return fail(errc::illegal_parameter);
-        if (list.empty()) return fail(errc::decode_error); // a server must present a certificate
+        if (list.empty()) {
+            if (!server) return fail(errc::decode_error); // a server must present a certificate
+            if (config_->client_auth == client_authentication::require) return fail(errc::certificate_required);
+            transcript_.update(message);
+            state_ = state::wait_finished; // no certificate, as the client may
+            return;
+        }
         while (!list.empty()) {
             const auto der = list.vector(3);
             list.vector(2); // CertificateEntry extensions (OCSP, SCT): not used
@@ -1327,7 +1378,7 @@ private:
         if (point.empty()) return fail(errc::unsupported_certificate);
         std::ranges::copy(point, peer_key_.begin());
         transcript_.update(message);
-        state_ = state::wait_verify;
+        state_ = server ? state::wait_client_verify : state::wait_verify;
     }
 
     view leaf_certificate() const noexcept {
@@ -1341,10 +1392,21 @@ private:
         const auto signature = body.vector(2);
         if (!body.end()) return fail(errc::decode_error);
         if (scheme != detail::signature_scheme) return fail(errc::illegal_parameter);
-        if (!detail::verify_signature(peer_key_, verify_content(server_context, transcript_.result()), signature))
+        const bool server = role_ == tls::role::server;
+        if (!detail::verify_signature(peer_key_, verify_content(server ? client_context : server_context, transcript_.result()), signature))
             return fail(errc::decrypt_error);
         transcript_.update(message);
-        state_ = state::wait_server_finished;
+        if (!server) {
+            state_ = state::wait_server_finished;
+            return;
+        }
+        // The client proved it holds the key of its certificate (#48): pins, then the sender.
+        if (const auto& pins = config_->pinned_certificates; !pins.empty()) {
+            const auto key = std::as_bytes(detail::certificate_public_key(leaf_certificate()));
+            if (!std::ranges::any_of(pins, [&](const certificate& c) { return std::ranges::equal(c.public_key_info(), key); }))
+                return fail(errc::unknown_ca);
+        }
+        state_ = config_->verify_trust ? state::wait_trust : state::wait_finished;
     }
 
     void on_server_finished(view message) noexcept {
@@ -1535,7 +1597,8 @@ private:
 
     // server
     detail::digest first_invariant_{};
-    detail::secret<> expected_finished_{};
+    detail::secret<> client_finished_key_{};
+    bool requested_client_certificate_ = false; // #48
 
     // PSK and resumption (#46)
     enum class psk_offer : unsigned char { none, external, ticket };

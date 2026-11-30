@@ -118,6 +118,7 @@ using stdnet::tls::async_shutdown;
 using stdnet::tls::available;
 using stdnet::tls::certificate;
 using stdnet::tls::cipher_suite;
+using stdnet::tls::client_authentication;
 using stdnet::tls::credentials;
 using stdnet::tls::errc;
 using stdnet::tls::identity_challenge;

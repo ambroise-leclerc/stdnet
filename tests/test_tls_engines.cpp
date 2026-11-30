@@ -59,6 +59,11 @@ std::shared_ptr<tls::engine_config> client_config(std::vector<std::string> alpn 
     return c;
 }
 
+// The identity of a client (#47, #48): the second fixture identity.
+tls::credentials client_identity() {
+    return tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
+}
+
 template <class E>
 std::vector<std::byte> drain(E& e) {
     std::vector<std::byte> out;
@@ -381,6 +386,62 @@ void external_psk() {
     }
 }
 
+// A server that asks for client certificates (#48), authenticated by a pin or by the sender.
+template <class C, class S>
+void server_asks_client_certificate() {
+    const auto run = [](tls::client_authentication mode, bool present, const char* pin, bool sender, bool accept) {
+        auto sc = server_config();
+        sc->client_auth = mode;
+        if (pin) sc->pinned_certificates = {pem_certificate(pin)};
+        if (sender) sc->verify_trust = [](const tls::trust_request&) { return stdnet::ex::just(true); };
+        auto cc = client_config();
+        if (present) cc->identity = client_identity();
+        CHECK(S::can_authenticate_client(*sc));
+        auto client = std::make_unique<C>(cc);
+        auto server = std::make_unique<S>(sc);
+        client->set_role(tls::role::client);
+        server->set_role(tls::role::server);
+        pump(*client, *server);
+        if (server->trust_pending()) {
+            CHECK(server->peer_certificates().size() >= 1 &&
+                  std::ranges::equal(server->peer_certificates()[0], client_identity().leaf_certificate()));
+            server->verified(accept);
+            pump(*client, *server);
+        }
+        return std::pair{std::move(client), std::move(server)};
+    };
+    using mode = tls::client_authentication;
+    {
+        auto [client, server] = run(mode::require, true, "/other-cert.pem", false, true);
+        REQUIRE(client->handshake_complete() && server->handshake_complete());
+        REQUIRE(server->peer_certificates().size() >= 1);
+        CHECK(std::ranges::equal(server->peer_certificates()[0], client_identity().leaf_certificate()));
+        CHECK(transfer(*client, *server, "mutual") == "mutual");
+        CHECK(transfer(*server, *client, "tls") == "tls");
+    }
+    {
+        auto [client, server] = run(mode::require, false, "/other-cert.pem", false, true); // no certificate
+        CHECK(server->failed() && server->error() == tls::errc::certificate_required);
+    }
+    {
+        auto [client, server] = run(mode::require, true, "/cert.pem", false, true); // another key pinned
+        CHECK(server->failed() && !server->handshake_complete());
+    }
+    {
+        auto [client, server] = run(mode::request, false, "/other-cert.pem", false, true); // asked, none: accepted
+        CHECK(client->handshake_complete() && server->handshake_complete() && server->peer_certificates().empty());
+    }
+    for (const bool accept : {true, false}) { // the sender decides
+        auto [client, server] = run(mode::require, true, nullptr, true, accept);
+        if (accept) {
+            CHECK(server->handshake_complete());
+            CHECK(transfer(*client, *server, "trusted") == "trusted");
+        } else {
+            CHECK(server->failed() && server->error() == tls::errc::certificate_unknown);
+        }
+    }
+}
+
 template <class C, class S>
 void truncation() {
     C client(client_config());
@@ -490,6 +551,54 @@ void system_store_default() {
     CHECK(client.failed() && client.error() == tls::errc::unknown_ca);
 }
 
+// Two listeners share a session cache (#48): the first lets clients in without a certificate and
+// issues a ticket, the second requires one. The ticket must not let a client without a
+// certificate into the second: it gets a full handshake and certificate_required.
+template <class C, class S>
+void no_ticket_across_client_auth() {
+    tls::session_cache client_cache, server_cache;
+    auto cc = client_config();
+    cc->sessions = client_cache.native();
+    if (!C::supports(*cc)) return; // a client without session resumption (Schannel)
+    auto open = server_config();
+    open->sessions = server_cache.native();
+    auto strict = server_config();
+    strict->sessions = server_cache.native();
+    strict->client_auth = tls::client_authentication::require;
+    strict->pinned_certificates = {pem_certificate("/other-cert.pem")};
+    {
+        C client(cc);
+        S server(open);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        CHECK(transfer(server, client, "ticket") == "ticket"); // the ticket arrives with the data
+    }
+    C client(cc);
+    S server(strict);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(!server.handshake_complete() || !client.handshake_complete());
+    CHECK(server.failed());
+    CHECK(!server.resumed());
+}
+
+// A server engine used directly (#48): client certificates asked for without pins, verifier or
+// anchors is refused when the role is set, as listen() refuses it.
+template <class C, class S>
+void client_auth_without_policy() {
+    for (const auto mode : {tls::client_authentication::request, tls::client_authentication::require}) {
+        auto sc = server_config();
+        sc->client_auth = mode;
+        REQUIRE(!S::can_authenticate_client(*sc));
+        S server(sc);
+        server.set_role(tls::role::server);
+        CHECK(server.failed() && server.error() == tls::errc::no_trust_policy);
+    }
+}
+
 } // namespace
 
 // Registers the tests of one client engine against one server engine.
@@ -508,12 +617,48 @@ bool engine_pair(const char* label) {
     add("a pin that does not match is unknown_ca", &wrong_pin<C, S>);
     add("no common ALPN protocol", &no_common_alpn<C, S>);
     add("the trust decision accepts or rejects the server", &trust_decision<C, S>);
+    add("a server asking for client certificates without a trust policy is refused (#48)", &client_auth_without_policy<C, S>);
+    add("a ticket from a listener without client authentication does not skip it (#48)", &no_ticket_across_client_auth<C, S>);
     return true;
 }
 
 #define STDNET_ENGINE_PAIR(C, S, label) [[maybe_unused]] static const bool CHECK_CAT(pair_, __LINE__) = engine_pair<C, S>(label);
 
 STDNET_ENGINE_PAIR(tls::builtin_engine, tls::builtin_engine, "builtin -> builtin")
+TEST("tls engines builtin -> builtin: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::builtin_engine, tls::builtin_engine>(); }
+// A built-in server that asks for client certificates neither issues nor accepts tickets: the
+// client authenticates on every connection, and its certificate is always the peer's.
+template <class C>
+void no_resumption_with_client_certificates() {
+    tls::session_cache client_cache, server_cache;
+    auto sc = server_config();
+    sc->sessions = server_cache.native();
+    sc->client_auth = tls::client_authentication::require;
+    sc->pinned_certificates = {pem_certificate("/other-cert.pem")};
+    auto cc = client_config();
+    cc->sessions = client_cache.native();
+    cc->identity = client_identity();
+    for (int round = 0; round != 2; ++round) {
+        C client(cc);
+        tls::builtin_engine server(sc);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        CHECK(transfer(server, client, "t") == "t");
+        CHECK(!client.resumed() && !server.resumed());
+        CHECK(server.peer_certificates().size() == 1);
+    }
+}
+TEST("tls engines builtin -> builtin: no ticket when client certificates are asked for (#48)") { no_resumption_with_client_certificates<tls::builtin_engine>(); }
+TEST("tls engines builtin: asking for client certificates needs a pin or a sender (#48)") {
+    auto sc = server_config();
+    sc->client_auth = tls::client_authentication::require;
+    CHECK(!tls::builtin_engine::can_authenticate_client(*sc));
+    tls::builtin_engine server(sc);
+    CHECK(server.set_role(tls::role::server));
+    CHECK(server.failed() && server.error() == tls::errc::no_trust_policy);
+}
 TEST("tls engines builtin -> builtin: session resumption with a session cache (#46)") { resumption<tls::builtin_engine, tls::builtin_engine>(); }
 TEST("tls engines builtin -> builtin: an external PSK (#46)") { external_psk<tls::builtin_engine, tls::builtin_engine>(); }
 TEST("tls engines builtin: a resumed session is checked against the current pins (#46)") {
@@ -601,9 +746,6 @@ std::vector<std::byte> openssl_peer_der(const tls::openssl_engine& server) {
 }
 void require_client_certificate(tls::openssl_engine& server) {
     SSL_set_verify(server.native_handle(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, [](int, X509_STORE_CTX*) { return 1; });
-}
-tls::credentials client_identity() {
-    return tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
 }
 
 template <class C>
@@ -730,6 +872,40 @@ STDNET_ENGINE_PAIR(tls::builtin_engine, tls::openssl_engine, "builtin -> openssl
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::builtin_engine, "openssl -> builtin")
 TEST("tls engines openssl: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::openssl_engine>(); }
 TEST("tls engines openssl -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::openssl_engine, tls::builtin_engine>(); }
+TEST("tls engines openssl -> openssl: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::openssl_engine, tls::openssl_engine>(); }
+TEST("tls engines builtin -> openssl: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::builtin_engine, tls::openssl_engine>(); }
+TEST("tls engines openssl -> builtin: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::openssl_engine, tls::builtin_engine>(); }
+TEST("tls engines openssl -> builtin: no ticket when client certificates are asked for (#48)") { no_resumption_with_client_certificates<tls::openssl_engine>(); }
+TEST("tls engines openssl -> openssl: a client certificate validated against trust anchors (#48)") {
+    // The client's self-signed certificate as an anchor (the test CA's key was discarded, and its
+    // leaf is a server certificate, refused for client authentication), or another anchor.
+    for (const bool anchored : {true, false}) {
+        auto sc = server_config();
+        sc->client_auth = tls::client_authentication::require;
+        sc->trust_anchors = {pem_certificate(anchored ? "/other-cert.pem" : "/ca-cert.pem")};
+        auto cc = client_config();
+        cc->identity = client_identity();
+        tls::openssl_engine client(cc);
+        tls::openssl_engine server(sc);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        CHECK(server.handshake_complete() == anchored);
+        if (!anchored) CHECK(server.failed() && server.error() == tls::errc::unknown_ca);
+    }
+    // The server certificate of the test CA: refused for client authentication (its purpose).
+    auto sc = server_config();
+    sc->client_auth = tls::client_authentication::require;
+    sc->trust_anchors = {pem_certificate("/ca-cert.pem")};
+    auto cc = client_config();
+    cc->identity = tls::credentials::from_pem(read_file(fixtures + "/ca-leaf-cert.pem"), read_file(fixtures + "/ca-leaf-key.pem"));
+    tls::openssl_engine client(cc);
+    tls::openssl_engine server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(server.failed() && !server.handshake_complete());
+}
 TEST("tls engines openssl -> openssl: session resumption (#46)") { resumption<tls::openssl_engine, tls::openssl_engine>(); }
 TEST("tls engines builtin -> openssl: session resumption (#46)") { resumption<tls::builtin_engine, tls::openssl_engine>(); }
 TEST("tls engines openssl -> builtin: session resumption (#46)") { resumption<tls::openssl_engine, tls::builtin_engine>(); }
@@ -834,6 +1010,9 @@ TEST("tls engines mbedtls: no trust policy without a pin, a verifier or trust an
     auto c = client_config({}, nullptr); // a name but no anchors: mbedTLS has no system store
     CHECK(!tls::mbedtls_engine::can_authenticate_server(*c));
 }
+TEST("tls engines mbedtls -> mbedtls: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::mbedtls_engine, tls::mbedtls_engine>(); }
+TEST("tls engines builtin -> mbedtls: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::builtin_engine, tls::mbedtls_engine>(); }
+TEST("tls engines mbedtls -> builtin: a server asks for and checks client certificates (#48)") { server_asks_client_certificate<tls::mbedtls_engine, tls::builtin_engine>(); }
 TEST("tls engines mbedtls -> mbedtls: session resumption (#46)") { resumption<tls::mbedtls_engine, tls::mbedtls_engine>(); }
 TEST("tls engines builtin -> mbedtls: session resumption (#46)") { resumption<tls::builtin_engine, tls::mbedtls_engine>(); }
 TEST("tls engines mbedtls -> builtin: session resumption (#46)") { resumption<tls::mbedtls_engine, tls::builtin_engine>(); }

@@ -164,6 +164,19 @@ public:
         challenge_ = std::move(c);
         return *this;
     }
+    // Listener (#48): ask the clients for a certificate (request: an empty Certificate is accepted;
+    // require: it fails with certificate_required). The certificate is authenticated as a server's
+    // is by a client: pinned_client_certificate (its public key), the trust-verification sender
+    // (given the chain), or trust_anchors (OpenSSL, mbedTLS: the chain, without a name). With
+    // none of them listen() fails with tls::errc::no_trust_policy.
+    security_parameters& client_authentication(tls::client_authentication mode) noexcept {
+        client_auth_ = mode;
+        return *this;
+    }
+    security_parameters& pinned_client_certificate(std::vector<tls::certificate> certificates) {
+        client_pins_ = std::move(certificates);
+        return *this;
+    }
 
     bool is_disabled() const noexcept { return disabled_; }
     const tls::credentials& local_identity() const noexcept { return identity_; }
@@ -180,6 +193,8 @@ public:
     const std::optional<tls::session_cache>& session_cache() const noexcept { return cache_; }
     const tls::pre_shared_key& pre_shared_key() const noexcept { return psk_; }
     const tls::identity_challenge& identity_challenge() const noexcept { return challenge_; }
+    tls::client_authentication client_authentication() const noexcept { return client_auth_; }
+    const std::vector<tls::certificate>& pinned_client_certificate() const noexcept { return client_pins_; }
 
 #if defined(STDNET_LIB_TLS)
     // Copies the RFC 9622 restrictions into an engine configuration.
@@ -219,6 +234,8 @@ private:
     std::optional<tls::session_cache> cache_;
     tls::pre_shared_key psk_;
     tls::identity_challenge challenge_;
+    tls::client_authentication client_auth_ = tls::client_authentication::none;
+    std::vector<tls::certificate> client_pins_;
     tls::trust_verifier verify_;
     std::vector<tls::certificate> anchors_;
     std::chrono::milliseconds handshake_timeout_{10000};
@@ -395,7 +412,7 @@ public:
         return {};
     }
     // DER certificate presented by the peer: the server's leaf certificate on a connection from
-    // initiate(), empty on an accepted one (servers do not request client certificates).
+    // initiate(); on an accepted one, the client's, if the listener asked for one (#48).
     std::span<const std::byte> peer_certificate() const noexcept {
 #if defined(STDNET_LIB_TLS)
         if (auto* t = std::get_if<2>(&sock_)) return t->peer_certificate();
@@ -1166,6 +1183,11 @@ struct listener_state {
         c->identity = sp.local_identity();
         c->alpn = sp.alpn();
         sp.apply_restrictions(*c);
+        // Client certificates (#48): asked for, and authenticated like a server's.
+        c->client_auth = sp.client_authentication();
+        c->pinned_certificates = sp.pinned_client_certificate();
+        c->verify_trust = sp.trust_verification();
+        c->trust_anchors = sp.trust_anchors();
         config = std::move(c);
         timeout = sp.handshake_timeout();
         slots.resize(sp.max_concurrent_handshakes());
@@ -1391,6 +1413,10 @@ private:
                 return;
             }
             state_->init_secure(pc.security(), state_);
+            if (!tls::default_engine::can_authenticate_client(*state_->config)) { // nothing to check a client certificate with
+                ec = make_error_code(tls::errc::no_trust_policy);
+                return;
+            }
 #endif
         }
         auto& acc = state_->acc;
