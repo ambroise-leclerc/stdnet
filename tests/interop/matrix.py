@@ -76,6 +76,10 @@ class Peer:
     def client_succeeded(self, result):
         return result.returncode == 0 and b"200" in result.stdout
 
+    def cwd(self):
+        """The working directory of the peer's programs (None: the current one)."""
+        return None
+
 
 class GoPeer(Peer):
     name = "Go crypto/tls"
@@ -135,7 +139,8 @@ class BoringSSLPeer(Peer):
         # bssl server takes the key and the certificate chain in one PEM file.
         bundle = Path(self.args.work) / "bssl-identity.pem"
         bundle.write_bytes((self.fixtures / "key.pem").read_bytes() + (self.fixtures / "cert.pem").read_bytes())
-        return [self.args.bssl, "server", "-accept", str(port), "-key", str(bundle), "-min-version", "tls1.3", "-www",
+        # -loop: one connection per run otherwise (and the port probe would take it).
+        return [self.args.bssl, "server", "-accept", str(port), "-key", str(bundle), "-min-version", "tls1.3", "-www", "-loop",
                 *(["-curves", self.CURVES[group]] if group else [])]
 
 
@@ -159,6 +164,9 @@ class WolfSSLPeer(Peer):
     def client_succeeded(self, result):
         return result.returncode == 0 and (b"200" in result.stdout or b"HTTP" in result.stdout)
 
+    def cwd(self):
+        return self.args.wolfssl  # the examples look for their ./certs ("wolf root not found")
+
 
 class RustlsPeer(Peer):
     name = "rustls"
@@ -170,7 +178,7 @@ class RustlsPeer(Peer):
 
     def client(self, port, suite, group):
         return [str(Path(self.args.rustls) / "tlsclient-mio"), "--cafile", str(self.fixtures / "cert.pem"), "--protover", "1.3",
-                *(["--suite", self.CIPHERS[suite]] if suite else []), "--http", "--port", str(port), "localhost"], b""
+                *(["--suite", self.CIPHERS[suite]] if suite else []), "--http", "--port", str(port), "127.0.0.1"], b""
 
     def server(self, port, suite, group):
         return [str(Path(self.args.rustls) / "tlsserver-mio"), "--certs", str(self.fixtures / "cert.pem"), "--key",
@@ -185,7 +193,7 @@ class NSSPeer(Peer):
     """NSS's tstclnt and selfserv (Fedora's nss-tools, unsupported-tools), with a certificate
     database built in the work directory."""
     name = "NSS"
-    CIPHERS = {"chacha20": "TLS_CHACHA20_POLY1305_SHA256", "aes128": "TLS_AES_128_GCM_SHA256"}
+    CIPHERS = {"chacha20": ":1303", "aes128": ":1301"}  # -c takes IANA code points
     GROUPS_ = {"x25519": "x25519", "p256": "P256"}
 
     def tool(self, name):
@@ -245,7 +253,7 @@ def run_peer(peer, args, results):
         for suite, group in combinations(peer):
             command, data = peer.client(port, suite, group)
             try:
-                result = subprocess.run(command, input=data, capture_output=True, timeout=30)
+                result = subprocess.run(command, input=data, capture_output=True, timeout=30, cwd=peer.cwd())
                 ok = peer.client_succeeded(result)
                 detail = (result.stdout + result.stderr)[-600:]
             except subprocess.TimeoutExpired as e:
@@ -258,7 +266,7 @@ def run_peer(peer, args, results):
     for suite, group in combinations(peer):
         port = free_port()
         process = subprocess.Popen(peer.server(port, suite, group), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT)
+                                   stderr=subprocess.STDOUT, cwd=peer.cwd())
         try:
             # A server that prints its port (the Go peer) may not bind the one given.
             if isinstance(peer, GoPeer):
