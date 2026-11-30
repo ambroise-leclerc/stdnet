@@ -587,8 +587,6 @@ private:
         if (!read_encrypted_) {
             if (type == detail::application_data && early_skip_ != 0) return skip_early(payload.size());
             early_skip_ = 0; // rejected early data can only precede a ClientHello
-            // RFC 8446 §5.1: no zero-length Handshake or Alert fragment, as protected (§5.4).
-            if (payload.empty() && (type == detail::handshake_record || type == detail::alert)) return fail(errc::unexpected_message);
             if (type == detail::alert) return on_alert(payload);
             if (type != detail::handshake_record) return fail(errc::unexpected_message);
             return on_handshake_fragment(payload);

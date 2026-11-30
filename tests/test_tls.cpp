@@ -335,6 +335,16 @@ TEST("tls: P-256 ECDH matches RFC 5903 section 8.1 (#51)") {
     CHECK(!d::p256_ecdh(i, bad, a));
 }
 
+TEST("tls: zero-length Handshake and Alert records are unexpected_message, application data is not refused by its header (#53)") {
+    d::record_header_info info;
+    for (const bool encrypted : {false, true}) {
+        CHECK(d::parse_record_header(hex("1603030000"), encrypted, info) == tls::errc::unexpected_message);
+        CHECK(d::parse_record_header(hex("1503030000"), encrypted, info) == tls::errc::unexpected_message);
+    }
+    CHECK(d::parse_record_header(hex("1703030000"), false, info) == d::no_error); // the engine says unexpected_message
+    CHECK(d::parse_record_header(hex("1703030000"), true, info) == tls::errc::decode_error); // no room for a tag
+}
+
 TEST("tls: signature_algorithms may be left out of a ClientHello that offers a PSK, not otherwise (#53)") {
     auto h = trace_hello();
     const auto at = std::ranges::search(h, hex("000d0020001e"));
@@ -475,7 +485,7 @@ TEST("tls: record protection refuses oversized records and corrupted tags, accep
     d::record_header_info info;
     CHECK(d::parse_record_header(hex("1703034101"), true, info) == tls::errc::record_overflow);
     CHECK(d::parse_record_header(hex("1703020011"), true, info) == tls::errc::protocol_version);
-    CHECK(d::parse_record_header(hex("1603030000"), false, info) == tls::errc::decode_error);
+    CHECK(d::parse_record_header(hex("1603030000"), false, info) == tls::errc::unexpected_message); // RFC 8446 §5.1 (#53)
 
     d::traffic sender, receiver;
     sender.install(d::zeros);

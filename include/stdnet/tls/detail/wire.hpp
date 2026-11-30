@@ -346,10 +346,12 @@ inline errc parse_record_header(view header, bool encrypted, record_header_info&
     if (encrypted && out.type == application_data && version != 0x0303) return errc::protocol_version;
     const auto limit = encrypted && out.type == application_data ? max_body : std::min(max_plaintext, max_body);
     if (out.size > limit) return errc::record_overflow;
-    // Zero-length application data is allowed (RFC 8446 §5.1): unprotected, the engine refuses it
-    // as unexpected_message (tlsfuzzer's zero-length-data, #53); protected, it cannot hold a tag.
-    if ((out.size == 0 && (encrypted || out.type != application_data)) ||
-        (encrypted && out.type == application_data && out.size < record_overhead))
+    // RFC 8446 §5.1: no zero-length Handshake or Alert fragment (unexpected_message, as protected
+    // ones are by §5.4, #53). Zero-length application data is allowed: unprotected, the engine
+    // refuses it as unexpected_message (tlsfuzzer's zero-length-data); protected, it cannot hold a
+    // tag (decode_error).
+    if (out.size == 0 && (out.type == handshake_record || out.type == alert)) return errc::unexpected_message;
+    if ((out.size == 0 && encrypted) || (encrypted && out.type == application_data && out.size < record_overhead))
         return errc::decode_error;
     return no_error;
 }

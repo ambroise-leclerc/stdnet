@@ -109,7 +109,7 @@ def main():
     if args.scripts:
         scripts = {k: scripts[k] for k in args.scripts.split(",")}
     fixtures = Path(args.fixtures)
-    bootstrap = Path(__file__).with_name("tlsfuzzer_bootstrap.py")
+    bootstrap = Path(__file__).resolve().with_name("tlsfuzzer_bootstrap.py") # the scripts run in the tlsfuzzer checkout
     server = subprocess.Popen([args.server, str(fixtures / "cert.pem"), str(fixtures / "key.pem"), "taps", "10000", "64",
                                "tickets", f"psk={PSK_IDENTITY}:{PSK_HEX}"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
