@@ -120,13 +120,16 @@ def main():
     with Server(openssl, fixtures, [*tls13, "-www"]) as server:
         expect_error(run_client(program, mode, server.port, fixtures / "other-cert.pem"), "wrong pin", b"unknown_ca")
 
-    # A server without the client's suite (the built-in engine only has ChaCha20-Poly1305; OpenSSL
-    # and mbedTLS also offer AES-GCM), or a TLS 1.2 one: refused with the right alert.
+    # AES-128-GCM only (every engine has it, the built-in one since #50); a server without the
+    # client's suite (the built-in engine has no AES-256-GCM), or a TLS 1.2 one: refused with the
+    # right alert.
     with Server(openssl, fixtures, ["-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256", "-www"]) as server:
+        expect_ok(run_client(program, mode, server.port, pin), "AES-128-GCM suite", b"HTTP/1.0 200 ok")
+    with Server(openssl, fixtures, ["-tls1_3", "-ciphersuites", "TLS_AES_256_GCM_SHA384", "-www"]) as server:
         if engine == "builtin":
             expect_error(run_client(program, mode, server.port, pin), "no common suite", b"handshake_failure")
         else:
-            expect_ok(run_client(program, mode, server.port, pin), "AES-GCM suite", b"HTTP/1.0 200 ok")
+            expect_ok(run_client(program, mode, server.port, pin), "AES-256-GCM suite", b"HTTP/1.0 200 ok")
     with Server(openssl, fixtures, ["-tls1_2", "-www"]) as server:
         expect_error(run_client(program, mode, server.port, pin), "TLS 1.2 server", b"protocol_version")
 

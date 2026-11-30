@@ -155,8 +155,8 @@ def constant_time(args, out, target):
             elif current is not None and not any(start <= pc < end for start, end in harness):
                 current.append(pc)
     trace.unlink()
-    names = ["x25519", "p256_base", "ecdsa sign", "record (HKDF, ChaCha20-Poly1305, padding)", "Finished comparison",
-             "PEM base64"]
+    names = ["x25519", "p256_base", "ecdsa sign", "record (HKDF, ChaCha20-Poly1305, padding)",
+             "record (AES-128-GCM, padding)", "Finished comparison", "PEM base64"]
     failures, executed = [], set()
     if len(segments) != 2 * len(names) + 1:
         failures.append(f"{target}: {len(segments)} trace segments, expected {2 * len(names) + 1}")
@@ -239,7 +239,7 @@ def main():
 
     report = ["## Built-in TLS engine on Cortex-M", ""]
     report += ["### Constant time (QEMU traces)", "",
-               "| Target | Blocks per run (x25519 / P-256 / sign / record / compare / PEM) | Secret-dependent paths | Variable-time instructions |",
+               "| Target | Blocks per run (x25519 / P-256 / sign / record / AES-GCM record / compare / PEM) | Secret-dependent paths | Variable-time instructions |",
                "|---|---|---|---|"]
     all_failures = []
     for target in targets:

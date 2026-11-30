@@ -97,7 +97,7 @@ of the TAPS layer.
 
   | Engine | Protocols | Suites, groups, signature schemes |
   |---|---|---|
-  | built-in | TLS 1.3 | its single suite, group and scheme must be allowed |
+  | built-in | TLS 1.3 | ChaCha20-Poly1305 and AES-128-GCM (#50), in the order given; its single group and scheme must be allowed |
   | OpenSSL | TLS 1.3, and TLS 1.2 when allowed explicitly | what this OpenSSL build has (probed by `supports`; ML-KEM hybrids from OpenSSL 3.5); with TLS 1.2, the suites restrict both versions (TLS 1.2 ones by IANA code point), and a version left without a suite is disabled |
   | mbedTLS | TLS 1.3 | the TLS 1.3 suites; secp256r1/384r1/521r1, x25519, x448; no EdDSA |
   | Schannel | TLS 1.3, and TLS 1.2 when allowed explicitly | not restrictable (the system's policy): refused |
@@ -127,7 +127,8 @@ the limit bounds the work in progress, it is not a defence against denial of ser
 
 ## Supported profile (built-in engine)
 
-Both roles: TLS 1.3 only, `TLS_CHACHA20_POLY1305_SHA256`, x25519, ECDSA P-256 with SHA-256,
+Both roles: TLS 1.3 only, `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` (#50; the
+mandatory-to-implement suite of RFC 8446 §9.1), x25519, ECDSA P-256 with SHA-256,
 HelloRetryRequest, KeyUpdate, close_notify, the middlebox-compatibility change_cipher_spec, ALPN
 from `security_parameters::alpn()`, record size limit (RFC 8449, see [below](#record-size-limit-and-footprint)).
 Handshake messages may span records, up to 16 KiB each (`STDNET_TLS_MAX_HANDSHAKE`), and a record
@@ -140,8 +141,13 @@ and resumes the sessions of its tickets (see [Resumption](#resumption-and-extern
 (offered early data is skipped, up to 64 KiB). It asks for client certificates when configured
 (see [Client certificates](#client-certificates)).
 
-**Client.** It offers only the suite, group and signature scheme above, so it talks to servers
-with an ECDSA P-256 certificate that accept ChaCha20-Poly1305 (an RSA-only server fails with
+Its order of preference is the configured `cipher_suites`, else ChaCha20-Poly1305 then AES-128-GCM:
+ChaCha20 is fast in portable code, while the AES here is bitsliced (constant time, no table) and
+GHASH bit-serial, several times slower than ChaCha20-Poly1305 and than AES instructions; AES-128-GCM
+is there for the peers and the policies that require it.
+
+**Client.** It offers only the suites, group and signature scheme above, so it talks to servers
+with an ECDSA P-256 certificate that accept one of its suites (an RSA-only server fails with
 `handshake_failure`). SNI carries `with_hostname` (or `engine_config::server_name`) unless it is an
 IP literal. A HelloRetryRequest may only add a cookie (x25519 is always offered with its share).
 When the server asks for a certificate, the client presents its ECDSA P-256 identity (if the
@@ -499,7 +505,9 @@ The built-in engine is written so that no branch and no memory address depends o
 arithmetic with masks (`select`, `nonzero`, a `volatile` mask that keeps Clang from turning a
 selection back into a branch), the Montgomery ladder of X25519, a fixed double-and-add schedule
 for P-256 with masked selection, Fermat inversion with a public exponent, ChaCha20 and SHA-256
-without tables, Poly1305 in 26-bit limbs, constant-time comparison of tags and Finished messages.
+without tables, Poly1305 in 26-bit limbs, AES-128 bitsliced on 32-bit words (the Boyar-Peralta
+S-box circuit, BearSSL's aes_ct structure: no table, no multiplication) and GHASH bit by bit with
+masks (#50), constant-time comparison of tags and Finished messages.
 What the engine discloses on purpose (a signature, the outcome of a MAC check, the content type
 and length of a record, a rejected RFC 6979 candidate) is marked with `STDNET_TLS_DECLASSIFY`.
 
