@@ -119,6 +119,8 @@ namespace std::net {
     enum class protocol_version, cipher_suite, named_group, signature_scheme; // IANA code points (#45)
     class session_cache;             // tickets kept (client) and issued (server), shared (#46)
     struct pre_shared_key;           // an external PSK: identity and key (#46)
+    struct identity_request;         // what a server's CertificateRequest asks (#47)
+    class identity_challenge;        // identity_request -> sender of credentials (RFC 9622 identity challenge)
     using default_engine = /* the engine selected by STDNET_TLS_ENGINE */;
   }
 
@@ -322,8 +324,9 @@ verification cannot authenticate the server with the built-in engine: `initiate`
 engines then validate the server with the Web PKI (the server's name, the system's trust store or
 `trust_anchors`); without a name to check, they fail the same way.
 `session_cache(tls::session_cache)` and `pre_shared_key(tls::pre_shared_key)` (#46): resumption with
-tickets (psk_dhe_ke, no 0-RTT) and external PSKs; `connection::resumed()`. The identity-challenge
-callback is planned (§10). `allowed_protocols`, `cipher_suites`,
+tickets (psk_dhe_ke, no 0-RTT) and external PSKs; `connection::resumed()`. `identity_challenge(tls::identity_challenge)`
+(#47): a sender of `tls::credentials` asked when a server requests a client certificate; a client
+`local_identity` is presented otherwise. `allowed_protocols`, `cipher_suites`,
 `groups` and `signature_algorithms` (#45) restrict the handshake; one the engine cannot honour is
 `error::not_supported` (from `select()`, so `initiate` and `listen` too); `connection` reports
 `negotiated_version()`, `negotiated_cipher_suite()` and `negotiated_group()`.
@@ -399,8 +402,8 @@ standard TLS or a platform library: user code of §9.1 does not change with the 
 4. **TLS and QUIC** behind `security_parameters`; certificate and trust callbacks as senders.
    *Started* (#33): TLS 1.3 server through `listen` and `tls::stream`, client through `initiate`
    and `tls::stream` with pinned certificates, the trust-verification sender, and Web PKI with the
-   OpenSSL and mbedTLS engines; the RFC 9622 restrictions (#45), session cache and PSK (#46); client certificates and the
-   identity-challenge callback are next ([TLS.md](TLS.md)).
+   OpenSSL and mbedTLS engines; the RFC 9622 restrictions (#45), session cache and PSK (#46), client certificates and the identity-challenge
+   callback (#47); servers requesting client certificates are next ([TLS.md](TLS.md)).
 5. **Framers / message contexts** (TAPS) for message-oriented protocols over streams.
 6. **Completion-based backends** (io_uring, IOCP). The operation model (perform on readiness)
    would gain a "submit" path; nothing in the public API assumes readiness.

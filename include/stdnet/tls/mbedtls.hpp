@@ -191,8 +191,9 @@ public:
             default: return false;
             }
         };
+        // No identity challenge (#47): mbedTLS takes the client's certificate before the handshake.
         return detail::allows(c.protocols, protocol_version::tls1_3) && std::ranges::all_of(c.cipher_suites, suite) &&
-               std::ranges::all_of(c.groups, group) && std::ranges::all_of(c.signature_algorithms, scheme);
+               std::ranges::all_of(c.groups, group) && std::ranges::all_of(c.signature_algorithms, scheme) && !c.identity_challenge;
     }
 
     static bool can_authenticate_server(const engine_config& c) noexcept {
@@ -329,6 +330,10 @@ public:
     // mbedTLS 3.6 has no public accessor for the negotiated group.
     named_group negotiated_group() const noexcept { return named_group::none; }
     bool resumed() const noexcept { return handshake_complete() && resumed_; }
+    // A client certificate is the local identity, given before the handshake (#47): no challenge.
+    bool identity_pending() const noexcept { return false; }
+    identity_request pending_identity_request() const noexcept { return {}; }
+    void provide_identity(const credentials&) noexcept {}
     bool wants_input() const noexcept {
         return ready_ && state_ != state::failed && state_ != state::wait_trust && !eof_ && app_begin_ == app_end_ &&
                !peer_closed_ && in_end_ - in_begin_ != in_->size();
@@ -476,6 +481,13 @@ private:
                 if (int e = mbedtls_ssl_set_hostname(&ssl_, host_.c_str())) return e;
         }
         if (role_ == tls::role::client) offer_cached_session();
+        // A client certificate (#47): presented if the server asks.
+        if (role_ == tls::role::client && config_->identity) {
+            if (int e = use_identity(*config_->identity.native())) {
+                fail(errc::invalid_credentials);
+                return e;
+            }
+        }
         mbedtls_ssl_set_bio(&ssl_, this, &mbedtls_engine::send_callback, &mbedtls_engine::receive_callback, nullptr);
         ready_ = true;
         return 0;

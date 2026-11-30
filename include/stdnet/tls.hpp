@@ -72,6 +72,12 @@ struct unavailable {
 template <class... Args>
 void system_trust_anchors(Args&&...) = delete;
 
+class identity_challenge {
+public:
+    identity_challenge() = default;
+    explicit operator bool() const noexcept { return false; }
+};
+
 template <class Stream, class Engine = void>
 class stream : detail::unavailable<Stream> {};
 

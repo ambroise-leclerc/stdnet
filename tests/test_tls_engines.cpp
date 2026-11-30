@@ -589,6 +589,121 @@ TEST("tls engines builtin: restrictions it cannot honour are refused (#45)") {
 }
 
 #if defined(STDNET_TEST_OPENSSL)
+// Client certificates (#47): an OpenSSL server that requires one (configured through its native
+// handle; the TAPS listener asks for one with #48), and the DER of the certificate it received.
+std::vector<std::byte> openssl_peer_der(const tls::openssl_engine& server) {
+    X509* peer = SSL_get0_peer_certificate(server.native_handle());
+    if (!peer) return {};
+    std::vector<std::byte> der(static_cast<std::size_t>(i2d_X509(peer, nullptr)));
+    auto* p = reinterpret_cast<unsigned char*>(der.data());
+    i2d_X509(peer, &p);
+    return der;
+}
+void require_client_certificate(tls::openssl_engine& server) {
+    SSL_set_verify(server.native_handle(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, [](int, X509_STORE_CTX*) { return 1; });
+}
+tls::credentials client_identity() {
+    return tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
+}
+
+template <class C>
+void client_certificate_static() {
+    auto cc = client_config();
+    cc->identity = client_identity();
+    C client(cc);
+    tls::openssl_engine server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    require_client_certificate(server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(std::ranges::equal(openssl_peer_der(server), client_identity().leaf_certificate()));
+    CHECK(transfer(client, server, "mtls") == "mtls");
+    // Without an identity, a server that requires one refuses the handshake.
+    C anonymous(client_config());
+    tls::openssl_engine strict(server_config());
+    anonymous.set_role(tls::role::client);
+    strict.set_role(tls::role::server);
+    require_client_certificate(strict);
+    pump(anonymous, strict);
+    CHECK(strict.failed() && anonymous.failed());
+    CHECK(anonymous.error() == tls::errc::certificate_required);
+}
+
+template <class C>
+void client_certificate_challenge() {
+    for (const bool present : {true, false}) {
+        auto cc = client_config();
+        int asked = 0;
+        cc->identity_challenge = [&asked](const tls::identity_request&) {
+            ++asked;
+            return stdnet::ex::just(client_identity());
+        };
+        C client(cc);
+        tls::openssl_engine server(server_config());
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        require_client_certificate(server);
+        pump(client, server);
+        REQUIRE(client.identity_pending());
+        CHECK(!client.handshake_complete());
+        const auto request = client.pending_identity_request();
+        CHECK(request.server_name == "localhost");
+        CHECK(std::ranges::find(request.signature_algorithms, tls::signature_scheme::ecdsa_secp256r1_sha256) !=
+              request.signature_algorithms.end());
+        client.provide_identity(present ? client_identity() : tls::credentials{});
+        CHECK(!client.identity_pending());
+        pump(client, server);
+        if (present) {
+            REQUIRE(client.handshake_complete() && server.handshake_complete());
+            CHECK(std::ranges::equal(openssl_peer_der(server), client_identity().leaf_certificate()));
+            CHECK(transfer(client, server, "chosen") == "chosen");
+        } else {
+            CHECK(server.failed() && client.failed()); // an empty Certificate: refused
+        }
+    }
+    // A server that does not ask: the challenge is not asked either.
+    auto cc = client_config();
+    cc->identity_challenge = [](const tls::identity_request&) { return stdnet::ex::just(client_identity()); };
+    C client(cc);
+    tls::openssl_engine server(server_config());
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(!client.identity_pending() && client.handshake_complete());
+}
+
+// The trust decision comes before the identity challenge, and a rejected server is never offered
+// an identity (#47).
+template <class C>
+void trust_before_identity() {
+    for (const bool accept : {true, false}) {
+        auto cc = client_config({}, nullptr);
+        cc->verify_trust = [](const tls::trust_request&) { return stdnet::ex::just(true); };
+        cc->identity_challenge = [](const tls::identity_request&) { return stdnet::ex::just(client_identity()); };
+        C client(cc);
+        tls::openssl_engine server(server_config());
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        require_client_certificate(server);
+        pump(client, server);
+        REQUIRE(client.trust_pending());
+        CHECK(!client.identity_pending());
+        client.verified(accept);
+        pump(client, server);
+        if (!accept) {
+            CHECK(!client.identity_pending() && client.failed() && client.error() == tls::errc::certificate_unknown);
+            CHECK(openssl_peer_der(server).empty());
+            continue;
+        }
+        REQUIRE(client.identity_pending());
+        client.provide_identity(client_identity());
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        CHECK(std::ranges::equal(openssl_peer_der(server), client_identity().leaf_certificate()));
+    }
+}
+
 // A KeyUpdate(update_requested) from an OpenSSL server, delivered one byte at a time: the client
 // installs the new keys, answers with its own KeyUpdate, and the data flows both ways after it.
 template <class C>
@@ -701,6 +816,12 @@ TEST("tls engines builtin -> openssl: a server restricted to what the built-in c
     CHECK(client.failed() && client.error() == tls::errc::handshake_failure);
 }
 TEST("tls engines openssl -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::openssl_engine>(); }
+TEST("tls engines builtin -> openssl: a client certificate, the local identity (#47)") { client_certificate_static<tls::builtin_engine>(); }
+TEST("tls engines openssl -> openssl: a client certificate, the local identity (#47)") { client_certificate_static<tls::openssl_engine>(); }
+TEST("tls engines builtin -> openssl: the identity challenge chooses the client certificate (#47)") { client_certificate_challenge<tls::builtin_engine>(); }
+TEST("tls engines openssl -> openssl: the identity challenge chooses the client certificate (#47)") { client_certificate_challenge<tls::openssl_engine>(); }
+TEST("tls engines builtin -> openssl: the trust decision before the identity challenge (#47)") { trust_before_identity<tls::builtin_engine>(); }
+TEST("tls engines openssl -> openssl: the trust decision before the identity challenge (#47)") { trust_before_identity<tls::openssl_engine>(); }
 TEST("tls engines openssl: the system trust store is the default") { system_store_default<tls::openssl_engine, tls::builtin_engine>(); }
 #endif
 
@@ -719,6 +840,14 @@ TEST("tls engines mbedtls -> builtin: session resumption (#46)") { resumption<tl
 TEST("tls engines mbedtls -> mbedtls: an external PSK (#46)") { external_psk<tls::mbedtls_engine, tls::mbedtls_engine>(); }
 TEST("tls engines builtin -> mbedtls: an external PSK (#46)") { external_psk<tls::builtin_engine, tls::mbedtls_engine>(); }
 TEST("tls engines mbedtls -> builtin: an external PSK (#46)") { external_psk<tls::mbedtls_engine, tls::builtin_engine>(); }
+#if defined(STDNET_TEST_OPENSSL)
+TEST("tls engines mbedtls -> openssl: a client certificate, the local identity (#47)") { client_certificate_static<tls::mbedtls_engine>(); }
+#endif
+TEST("tls engines mbedtls: no identity challenge (#47)") {
+    auto c = client_config();
+    c->identity_challenge = [](const tls::identity_request&) { return stdnet::ex::just(tls::credentials{}); };
+    CHECK(!tls::mbedtls_engine::supports(*c));
+}
 TEST("tls engines mbedtls -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::mbedtls_engine, tls::builtin_engine>(); }
 #endif
 
@@ -740,6 +869,11 @@ TEST("tls engines schannel: suites, groups and signature schemes cannot be restr
     tls::schannel_engine client(c);
     CHECK(client.set_role(tls::role::client));
     CHECK(client.failed() && client.error() == tls::errc::unsupported_parameters);
+}
+TEST("tls engines schannel: no client certificate (#47)") {
+    auto c = client_config();
+    c->identity = tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
+    CHECK(!tls::schannel_engine::supports(*c));
 }
 TEST("tls engines schannel: the server role is not supported") {
     tls::schannel_engine server(server_config());

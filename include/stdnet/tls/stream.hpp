@@ -185,7 +185,7 @@ using stdnet::detail::emplacer;
 // Drives an engine with the next layer's async_receive/async_send. One child I/O operation at a
 // time; for a handshake with a deadline, a timer runs alongside and stops the I/O when it fires.
 template <op_kind Kind, class Stream, class Engine, class Seq, class Rcvr>
-struct tls_op final : trust_target {
+struct tls_op final : trust_target, identity_target {
     using state_type = stream_state<Engine>;
     using receive_sender = decltype(async_receive(std::declval<Stream&>(), std::declval<mutable_buffer>()));
     using send_sender = decltype(async_send(std::declval<Stream&>(), std::declval<const_buffer>()));
@@ -270,6 +270,9 @@ struct tls_op final : trust_target {
     bool needs_trust_ = false;                    // the engine waits for the trust decision
     trust_request trust_request_;                 // what the verification sender is given
     std::unique_ptr<trust_operation> trust_op_;   // the trust-verification sender, once started
+    bool needs_identity_ = false;                         // the engine waits for an identity (#47)
+    identity_request identity_request_;                   // what the identity challenge is given
+    std::unique_ptr<identity_operation> identity_op_;     // the identity challenge, once started
 
     tls_op(stream<Stream, Engine>& s, Seq bufs, std::chrono::steady_clock::duration timeout, Rcvr r, bool client = false)
         : stream_(&s), state_(&s.state()), bufs_(std::move(bufs)), rcvr_(std::move(r)), timeout_(timeout), client_(client) {
@@ -334,6 +337,7 @@ struct tls_op final : trust_target {
         }
         if constexpr (Kind == op_kind::handshake) {
             if (needs_trust_) return start_trust();
+            if (needs_identity_) return start_identity();
         }
         child_is_send_ = !to_send.empty();
         if (child_is_send_) {
@@ -379,6 +383,11 @@ struct tls_op final : trust_target {
             if (e.trust_pending()) {
                 needs_trust_ = !trust_op_; // started once; its completion advances the operation
                 if (!needs_trust_) return complete_error(make_error_code(errc::internal_error));
+                return false;
+            }
+            if (e.identity_pending()) {
+                needs_identity_ = !identity_op_; // started once, as the trust verification
+                if (!needs_identity_) return complete_error(make_error_code(errc::internal_error));
                 return false;
             }
         } else if constexpr (Kind == op_kind::receive) {
@@ -432,6 +441,28 @@ struct tls_op final : trust_target {
         advance();
     }
     void trust_stopped() noexcept override { on_io_stopped(); }
+
+    // ---- identity challenge (client handshake, #47): as the trust verification
+    void start_identity() noexcept {
+        needs_identity_ = false;
+        {
+            std::lock_guard lk(state_->mutex);
+            identity_request_ = state_->engine.pending_identity_request();
+        }
+        if (state_->config) identity_op_ = state_->config->identity_challenge.connect(identity_request_, *this);
+        if (!identity_op_) return identity_value({}); // no challenge, or it threw: no identity
+        identity_op_->start();                         // may complete (and destroy *this) at once
+    }
+    void identity_value(credentials identity) noexcept override {
+        {
+            std::lock_guard lk(state_->mutex);
+            state_->engine.provide_identity(identity);
+        }
+        advance();
+    }
+    void identity_stopped() noexcept override { on_io_stopped(); }
+    ex::inplace_stop_token identity_stop_token() const noexcept override { return io_stop_.get_token(); }
+    io_context& identity_context() const noexcept override { return stream_->context(); }
     ex::inplace_stop_token trust_stop_token() const noexcept override { return io_stop_.get_token(); }
     io_context& trust_context() const noexcept override { return stream_->context(); }
 

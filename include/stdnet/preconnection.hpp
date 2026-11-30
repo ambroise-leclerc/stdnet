@@ -157,6 +157,13 @@ public:
         psk_ = std::move(k);
         return *this;
     }
+    // RFC 9622 §6.3.2 "Identity challenge callback", as a sender (#47): when a server asks
+    // initiate() for a certificate, the identity to present (<stdnet/tls/identity_challenge.hpp>).
+    // Without it, local_identity() is presented, if set.
+    security_parameters& identity_challenge(tls::identity_challenge c) {
+        challenge_ = std::move(c);
+        return *this;
+    }
 
     bool is_disabled() const noexcept { return disabled_; }
     const tls::credentials& local_identity() const noexcept { return identity_; }
@@ -172,6 +179,7 @@ public:
     const std::vector<tls::signature_scheme>& signature_algorithms() const noexcept { return signatures_; }
     const std::optional<tls::session_cache>& session_cache() const noexcept { return cache_; }
     const tls::pre_shared_key& pre_shared_key() const noexcept { return psk_; }
+    const tls::identity_challenge& identity_challenge() const noexcept { return challenge_; }
 
 #if defined(STDNET_LIB_TLS)
     // Copies the RFC 9622 restrictions into an engine configuration.
@@ -182,13 +190,16 @@ public:
         c.signature_algorithms = signatures_;
         if (cache_) c.sessions = cache_->native();
         c.psk = psk_;
+        c.identity_challenge = challenge_;
     }
     // Whether the engine of the TAPS layer can honour them.
     bool restrictions_supported() const noexcept {
-        if (protocols_.empty() && suites_.empty() && groups_.empty() && signatures_.empty() && !psk_) return true;
+        if (protocols_.empty() && suites_.empty() && groups_.empty() && signatures_.empty() && !psk_ && !challenge_ && !identity_)
+            return true;
         try {
             tls::engine_config c;
             apply_restrictions(c);
+            c.identity = identity_;
             return tls::default_engine::supports(c);
         } catch (...) {
             return false;
@@ -207,6 +218,7 @@ private:
     std::vector<tls::signature_scheme> signatures_;
     std::optional<tls::session_cache> cache_;
     tls::pre_shared_key psk_;
+    tls::identity_challenge challenge_;
     tls::trust_verifier verify_;
     std::vector<tls::certificate> anchors_;
     std::chrono::milliseconds handshake_timeout_{10000};
@@ -1035,6 +1047,7 @@ struct initiate_op : op_base {
             c->pinned_certificates = sp.pinned_server_certificate();
             c->verify_trust = sp.trust_verification();
             c->trust_anchors = sp.trust_anchors();
+            c->identity = sp.local_identity(); // a client certificate, presented if the server asks (#47)
             sp.apply_restrictions(*c);
             if (!tls::default_engine::can_authenticate_server(*c)) {
                 error = make_error_code(tls::errc::no_trust_policy);

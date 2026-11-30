@@ -48,8 +48,8 @@ class Server:
         self.output = self.process.communicate()[0]
 
 
-def run_client(program, mode, port, pin, alpn="-", path="/"):
-    return subprocess.run([program, mode, "localhost", str(port), str(pin), alpn, path],
+def run_client(program, mode, port, pin, alpn="-", path="/", identity=()):
+    return subprocess.run([program, mode, "localhost", str(port), str(pin), alpn, path, *map(str, identity)],
                           capture_output=True, timeout=30)
 
 
@@ -97,6 +97,24 @@ def main():
     # CertificateRequest (-verify asks, does not require): the client answers with no certificate.
     with Server(openssl, fixtures, [*tls13, "-www", "-verify", "1"]) as server:
         expect_ok(run_client(program, mode, server.port, pin), "CertificateRequest", b"HTTP/1.0 200 ok")
+
+    # A client certificate (#47): s_server requires one (-Verify) and trusts the self-signed
+    # other-cert; the identity challenge is asked once and presents it.
+    identity = (fixtures / "other-cert.pem", fixtures / "other-key.pem")
+    requiring = [*tls13, "-www", "-Verify", "1", "-verify_return_error", "-CAfile", str(fixtures / "other-cert.pem")]
+    with Server(openssl, fixtures, requiring) as server:
+        result = run_client(program, mode, server.port, pin, identity=identity)
+        if engine == "mbedtls":  # no identity challenge with mbedTLS: refused before connecting
+            if result.returncode == 0:
+                fail("client certificate: mbedTLS accepted an identity challenge")
+        else:
+            expect_ok(result, "client certificate", b"HTTP/1.0 200 ok")
+            if b"identity asked: 1" not in result.stdout:
+                fail(f"client certificate: the challenge was not asked once: {result.stdout[:200]!r}")
+    # Required, and the client has none to present: the handshake fails.
+    with Server(openssl, fixtures, requiring) as server:
+        if run_client(program, mode, server.port, pin).returncode == 0:
+            fail("a required client certificate: the handshake succeeded without one")
 
     # A pin of another key: the server is refused (unknown_ca) before any data is sent.
     with Server(openssl, fixtures, [*tls13, "-www"]) as server:

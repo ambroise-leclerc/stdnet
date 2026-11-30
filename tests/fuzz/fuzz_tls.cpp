@@ -45,6 +45,7 @@ std::shared_ptr<const tls::engine_config> make_client_config() {
     ss << f.rdbuf();
     auto c = std::make_shared<tls::engine_config>(*make_config());
     c->identity = {};
+    c->identity = make_config()->identity; // presented if the input asks for a certificate (#47)
     c->psk = {};        // the deterministic ClientHello of the corpus: no PSK offered,
     c->sessions = {};   // no psk_key_exchange_modes
     c->server_name = "localhost";
