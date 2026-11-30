@@ -35,6 +35,16 @@
 #include <string_view>
 #include <vector>
 
+// Whether the standard library has threads (std::mutex): not a bare-metal newlib, nor a libc++
+// built without them. Single-threaded targets share a session cache without locking.
+#ifndef STDNET_TLS_THREADS
+#if (defined(__GLIBCXX__) && !defined(_GLIBCXX_HAS_GTHREADS)) || defined(_LIBCPP_HAS_NO_THREADS) ||     (defined(_LIBCPP_HAS_THREADS) && !_LIBCPP_HAS_THREADS)
+#define STDNET_TLS_THREADS 0
+#else
+#define STDNET_TLS_THREADS 1
+#endif
+#endif
+
 namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls {
 
 // A TLS 1.3 external pre-shared key (SHA-256 based suites): its identity and the key itself
@@ -63,9 +73,18 @@ inline std::uint64_t now_ms() noexcept {
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
+#if STDNET_TLS_THREADS
+using store_mutex = std::mutex;
+#else
+struct store_mutex { // a single thread: nothing to exclude
+    void lock() noexcept {}
+    void unlock() noexcept {}
+};
+#endif
+
 // The shared state of a session_cache. Every member is used under the mutex.
 struct session_store {
-    std::mutex mutex;
+    store_mutex mutex;
     std::size_t capacity;
     std::chrono::seconds lifetime;
     std::deque<cached_session> sessions; // oldest first
