@@ -631,6 +631,7 @@ private:
         }
         if (psk_index < 0 && !id) return fail(errc::handshake_failure); // a PSK-only server, no PSK agreed
         resumed_ = psk_index >= 0;
+        tickets_allowed_ = hello.psk_dhe; // tickets only for the modes the client listed (RFC 8446 §4.2.9)
         if (!resumed_) early_ = early_secret(detail::zeros);
         transcript_.update(message);
         detail::digest random{}, public_key{};
@@ -760,7 +761,7 @@ private:
         read_.install(read_secret_);
         state_ = state::established;
         // A ticket for the next connection (#46): the resumption secret covers the client's Finished.
-        if (config_->sessions) {
+        if (config_->sessions && tickets_allowed_) {
             transcript_.update(message);
             const detail::secret<> resumption{detail::expand_label(master_, "res master", transcript_.result())};
             issue_ticket(resumption);
@@ -1447,7 +1448,7 @@ private:
     // PSK and resumption (#46)
     enum class psk_offer : unsigned char { none, external, ticket };
     psk_offer offer_ = psk_offer::none;
-    bool resumed_ = false, have_resumption_ = false;
+    bool resumed_ = false, have_resumption_ = false, tickets_allowed_ = false;
     detail::secret<> early_{}, master_{}, resumption_{};
     std::array<byte, 1024> psk_identity_{}; // the identity offered: the external one, or a ticket
     std::size_t psk_identity_size_ = 0, resumed_leaf_size_ = 0;

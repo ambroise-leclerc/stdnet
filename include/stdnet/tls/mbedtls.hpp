@@ -438,7 +438,10 @@ private:
             }
             mbedtls_ssl_conf_authmode(&conf_, MBEDTLS_SSL_VERIFY_NONE);
         } else {
-            web_pki_ = config_->pinned_certificates.empty() && !config_->verify_trust;
+            // Web PKI when nothing else authenticates the server; a client with an external PSK and
+            // no anchors or no name relies on the PSK alone (#46): a certificate is then refused.
+            web_pki_ = config_->pinned_certificates.empty() && !config_->verify_trust &&
+                       !(config_->psk && (config_->trust_anchors.empty() || detail::web_pki_name(config_->server_name).empty()));
             if (web_pki_) {
                 for (const auto& anchor : config_->trust_anchors) {
                     const auto der = anchor.der();
@@ -597,6 +600,12 @@ private:
         if (self->web_pki_) return 0; // mbedTLS's own validation decides (flags)
         *flags = 0;                   // no chain validation: pins and the trust-verification sender
         if (depth != 0) return 0;
+        if (self->config_->pinned_certificates.empty() && !self->config_->verify_trust) {
+            // A client with only an external PSK, which the server declined (#46).
+            self->reason_ = errc::no_trust_policy;
+            *flags = MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+            return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+        }
         if (const auto& pins = self->config_->pinned_certificates; !pins.empty()) {
             const auto leaf = detail::certificate_public_key({certificate->raw.p, certificate->raw.len});
             const bool pinned = std::ranges::any_of(pins, [&](const tls::certificate& c) {

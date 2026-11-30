@@ -342,6 +342,18 @@ void external_psk() {
         CHECK(transfer(client, server, "psk") == "psk");
     }
     {
+        // No server name (an IP endpoint): the PSK alone authenticates.
+        auto unnamed = std::make_shared<tls::engine_config>(*cc);
+        unnamed->server_name.clear();
+        CHECK(C::can_authenticate_server(*unnamed));
+        C client(unnamed);
+        S server(sc);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        CHECK(client.handshake_complete() && server.handshake_complete() && client.resumed());
+    }
+    {
         auto wrong = std::make_shared<tls::engine_config>(*cc);
         wrong->psk.key = std::vector<std::byte>(32, std::byte{0xa5});
         C client(wrong);
