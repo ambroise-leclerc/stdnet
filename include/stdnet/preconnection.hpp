@@ -1448,7 +1448,10 @@ private:
         }
         if (!pc.security().is_disabled()) {
 #if defined(STDNET_LIB_TLS)
-            if (!pc.security().local_identity() && pc.security().named_identities().empty() && !pc.security().pre_shared_key()) {
+            // An identity, a named one that holds credentials (as renew() requires), or a PSK.
+            const auto& named = pc.security().named_identities();
+            if (!pc.security().local_identity() && !pc.security().pre_shared_key() &&
+                std::ranges::none_of(named, [](const tls::named_identity& n) { return static_cast<bool>(n.identity); })) {
                 ec = make_error_code(tls::errc::no_local_identity);
                 return;
             }

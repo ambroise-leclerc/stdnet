@@ -338,9 +338,9 @@ l.renew(new_default_id, {{"api.example.com", new_api_id}});
   an initiated one, empty for an IP literal, which is not sent (RFC 6066 §3). The exception is
   mbedTLS checking an IP address against the certificate (Web PKI): it sends what it checks, and
   the accessor then reports it.
-* A session ticket is bound to the name it was issued for and to the certificate that served it
-  (for a listener with only an external PSK, to that PSK): it is resumed only under that name and
-  while the listener presents the same certificate (or PSK) for it,
+* A session ticket is bound to the name it was issued for and to the listener's credentials for
+  it, its certificate and its external PSK (whichever it has, both if it has both): it is resumed
+  only under that name and while the listener has the same certificate and PSK for it,
   so a ticket cannot carry a client from one identity to another, to a name the listener no longer
   serves, or past a renewal (`listener::renew`) through a shared session cache. The built-in engine
   keeps the binding in the encrypted ticket, OpenSSL in the ticket's application data, mbedTLS in
