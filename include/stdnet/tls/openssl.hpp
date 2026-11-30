@@ -486,8 +486,8 @@ private:
                 self->reason_ = detail::verify_error_alert(error);
                 return 0;
             }
-            // The platform's explicit distrust of any certificate of the chain (Windows'
-            // Disallowed store), which a root store alone cannot express (#42).
+            // The platform's refusal of any certificate of the chain (Windows' Disallowed store, a root
+            // restricted from server authentication), which OpenSSL's own locations ignore (#42).
             if (!self->config_->trust_anchors.empty()) return 1;
             STACK_OF(X509)* chain = X509_STORE_CTX_get0_chain(store);
             for (int i = 0; chain && i < sk_X509_num(chain); ++i) {
