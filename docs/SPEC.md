@@ -293,7 +293,9 @@ them adaptors is a compatible extension (§10).
 `transport_properties` holds a `preference` for `reliability`, `preserve_order`,
 `preserve_msg_boundaries`, `congestion_control`, `multistreaming` (RFC 9622 defaults:
 reliable, ordered, congestion-controlled stream). `reliable_stream()` and
-`unreliable_datagram()` are named presets.
+`unreliable_datagram()` are named presets. `connection_attempt_delay` (default 250 ms, a stdnet
+extension: RFC 9622 leaves racing to the implementation) paces the Happy Eyeballs race of
+`initiate`; zero tries the addresses one after another.
 
 `security_parameters{}` means *a secure transport is required*;
 `security_parameters::disabled()` explicitly requests cleartext. Its members take their names and
@@ -334,8 +336,11 @@ TLS engine).
 ### 9.3 Establishment
 
 * `initiate(sch, preconnection)` → `set_value(connection)`. Resolves the remote endpoint if
-  it names a host, then attempts the candidate addresses in order until one succeeds; on
-  failure completes with the last error. With security, the TLS handshake follows the TCP
+  it names a host, then races the candidate addresses (Happy Eyeballs, RFC 8305 §4-5, stream
+  transports): the address families alternate, starting with the resolver's first; a new attempt
+  starts every `connection_attempt_delay` (or at once when the previous one fails) without
+  cancelling the pending ones; the first to connect wins and the others are stopped. When every
+  attempt fails, it completes with the last error. A stop request stops every attempt. With security, the TLS handshake follows the TCP
   connection (SNI from `with_hostname`, unless it is an IP literal) and the connection is
   delivered once the server is authenticated; a handshake failure is the operation's error.
 * `listen(ctx, preconnection)` returns a `listener` (dual-stack when no local address is
@@ -392,7 +397,9 @@ standard TLS or a platform library: user code of §9.1 does not change with the 
 5. **Framers / message contexts** (TAPS) for message-oriented protocols over streams.
 6. **Completion-based backends** (io_uring, IOCP). The operation model (perform on readiness)
    would gain a "submit" path; nothing in the public API assumes readiness.
-7. **Happy Eyeballs** (RFC 8305) racing of candidates in `initiate`, instead of sequential tries.
+7. **Happy Eyeballs** (RFC 8305) racing of candidates in `initiate`. *Done* (#44) for the
+   connection attempts; asynchronous AAAA/A resolution (§3) would need a resolver that returns
+   each family as it arrives.
 8. **Allocator propagation** for operation states that allocate (resolution, buffer copies).
 9. **`wrong_context`**: using an I/O object with another context's scheduler is currently not
    diagnosed, because I/O objects carry their own context.
