@@ -566,7 +566,7 @@ TEST("tls: system_trust_anchors returns the platform's roots (#42)") {
     std::error_code ec;
     const auto roots = tls::system_trust_anchors(ec);
     CHECK(!ec);
-    CHECK(roots.size() >= 10);
+    CHECK(!roots.empty()); // SSL_CERT_FILE may name a small private bundle
     CHECK(std::ranges::all_of(roots, [](const tls::certificate& c) { return c && !c.public_key_info().empty(); }));
 #if !defined(_WIN32)
     // SSL_CERT_FILE names the bundle to use, as with OpenSSL; a missing file is ignored.
