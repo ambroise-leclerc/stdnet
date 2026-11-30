@@ -581,7 +581,10 @@ private:
         if (e.registered && (!want_write || e.out_armed)) return;
         STDNET_DETAIL_STAT(interest_changes);
         ::epoll_event ev{};
-        ev.events = EPOLLIN | EPOLLET | (want_write ? EPOLLOUT : 0);
+        // EPOLLIN, EPOLLET and EPOLLOUT are enumerators of glibc's enum EPOLL_EVENTS: one type for both
+        // operands of the conditional (-Wextra, #40).
+        ev.events = static_cast<std::uint32_t>(EPOLLIN) | static_cast<std::uint32_t>(EPOLLET) |
+                    (want_write ? static_cast<std::uint32_t>(EPOLLOUT) : std::uint32_t{0});
         ev.data.fd = fd;
         ::epoll_ctl(epfd_, e.registered ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, fd, &ev);
         e.registered = true;
