@@ -14,3 +14,5 @@ CONFIG_MBEDTLS_ECP_DP_CURVE25519_ENABLED=y
 # The handshake runs on the main task: its stack holds the engines' work, not their buffers (heap).
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=24576
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+# The mbedTLS engine reports allocation failures through exceptions (ESP-IDF builds C++ without them by default).
+CONFIG_COMPILER_CXX_EXCEPTIONS=y
