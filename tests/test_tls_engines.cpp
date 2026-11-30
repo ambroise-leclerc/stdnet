@@ -766,6 +766,28 @@ void server_name_ip_literal() {
     CHECK(server.requested_server_name().empty());
 }
 
+// secp256r1 key exchange (#51): both sides limited to it, then a server limited to it and a
+// client with its default order (X25519 first): a HelloRetryRequest moves the client to P-256.
+template <class C, class S>
+void p256_key_exchange() {
+    for (const bool both : {true, false}) {
+        auto cc = client_config();
+        auto sc = server_config();
+        sc->groups = {tls::named_group::secp256r1};
+        if (both) cc->groups = {tls::named_group::secp256r1};
+        if (!C::supports(*cc) || !S::supports(*sc)) return; // an engine that refuses restrictions (Schannel)
+        C client(cc);
+        S server(sc);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        if (client.negotiated_group() != tls::named_group::none) CHECK(client.negotiated_group() == tls::named_group::secp256r1);
+        if (server.negotiated_group() != tls::named_group::none) CHECK(server.negotiated_group() == tls::named_group::secp256r1);
+        CHECK(transfer(client, server, "p-256") == "p-256");
+    }
+}
+
 // A server engine used directly (#48): client certificates asked for without pins, verifier or
 // anchors is refused when the role is set, as listen() refuses it.
 template <class C, class S>
@@ -803,6 +825,7 @@ bool engine_pair(const char* label) {
     add("a single identity still reports the client's server_name (#49)", &server_name_with_default_identity<C, S>);
     add("an IP literal is not a server_name (#49)", &server_name_ip_literal<C, S>);
     add("a ticket does not outlive a renewed certificate (#49)", &ticket_after_renewal<C, S>);
+    add("secp256r1 key exchange, directly or after a HelloRetryRequest (#51)", &p256_key_exchange<C, S>);
     add("a server asking for client certificates without a trust policy is refused (#48)", &client_auth_without_policy<C, S>);
     add("a ticket from a listener without client authentication does not skip it (#48)", &no_ticket_across_client_auth<C, S>);
     return true;

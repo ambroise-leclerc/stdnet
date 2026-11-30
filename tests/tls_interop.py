@@ -116,14 +116,22 @@ def exercise(port, openssl, certificate, mode, engine, diagnostics):
         # close_notify from the client: the server answers with its own.
         peer.unwrap()
 
-    # HelloRetryRequest: the client prefers P-256 and the built-in engine, which only has X25519,
-    # asks it to retry (OpenSSL and mbedTLS accept P-256 at once).
-    retry = subprocess.run(
-        [openssl, "s_client", "-connect", f"127.0.0.1:{port}", "-tls1_3", "-groups", "P-256:X25519",
+    # secp256r1 alone (#51): every engine accepts its share at once.
+    p256 = subprocess.run(
+        [openssl, "s_client", "-connect", f"127.0.0.1:{port}", "-tls1_3", "-groups", "P-256",
          "-CAfile", str(certificate), "-verify_return_error", "-quiet", "-msg"],
         input=CLOSE, capture_output=True, timeout=10)
-    hellos = 2 if engine == "builtin" else 1
-    if retry.stdout.count(b", ServerHello") != hellos or b"HTTP/1.1 200 OK" not in retry.stdout:
+    if p256.stdout.count(b", ServerHello") != 1 or b"HTTP/1.1 200 OK" not in p256.stdout:
+        fail(f"secp256r1: {p256.stdout[-2000:]!r} {p256.stderr[-2000:]!r}")
+
+    # HelloRetryRequest: the client sends an X448 share only and the built-in engine, which has
+    # X25519 and secp256r1, asks it to retry (OpenSSL accepts X448 at once; mbedTLS may retry).
+    retry = subprocess.run(
+        [openssl, "s_client", "-connect", f"127.0.0.1:{port}", "-tls1_3", "-groups", "X448:X25519",
+         "-CAfile", str(certificate), "-verify_return_error", "-quiet", "-msg"],
+        input=CLOSE, capture_output=True, timeout=10)
+    hellos = retry.stdout.count(b", ServerHello")
+    if (hellos != 2 if engine == "builtin" else hellos not in (1, 2)) or b"HTTP/1.1 200 OK" not in retry.stdout:
         fail(f"HelloRetryRequest: {retry.stdout[-2000:]!r} {retry.stderr[-2000:]!r}")
 
     # AES-128-GCM (#50): a client that offers only it gets it (every engine has it).
@@ -139,7 +147,7 @@ def exercise(port, openssl, certificate, mode, engine, diagnostics):
     if engine == "builtin":
         relay = relay_with_ccs(port, 3)
         repeated = subprocess.run(
-            [openssl, "s_client", "-connect", f"127.0.0.1:{relay}", "-tls1_3", "-groups", "P-256:X25519",
+            [openssl, "s_client", "-connect", f"127.0.0.1:{relay}", "-tls1_3", "-groups", "X448:X25519",
              "-CAfile", str(certificate), "-verify_return_error", "-quiet", "-msg"],
             input=CLOSE, capture_output=True, timeout=10)
         if b"HTTP/1.1 200 OK" not in repeated.stdout:

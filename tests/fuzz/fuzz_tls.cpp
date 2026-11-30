@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 
@@ -85,6 +86,32 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     std::array<std::uint8_t, 64> key{};
     std::copy_n(data, std::min(size, key.size()), key.begin());
     (void)d::verify_signature(key, d::hash(input), input);
+
+    // RSA (#51): the input as the contents of a SubjectPublicKeyInfo, and as a signature (padded to
+    // the modulus) under the RSA fixture's key, both schemes. P-256: the input as the peer's share.
+    d::rsa::public_key rsa;
+    (void)d::rsa::parse(input, rsa);
+    static const d::rsa::public_key fixture_rsa = [] {
+        d::rsa::public_key k;
+        std::error_code e;
+        std::ifstream f(std::string(STDNET_FUZZ_FIXTURES) + "/rsa-cert.pem", std::ios::binary);
+        const std::string pem((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const auto certificates = tls::certificate::all_from_pem(pem, e);
+        if (!certificates.empty()) {
+            const auto info = certificates[0].public_key_info();
+            (void)d::rsa::parse(d::view(reinterpret_cast<const d::byte*>(info.data()), info.size()), k);
+        }
+        return k;
+    }();
+    if (fixture_rsa.size != 0) {
+        std::array<d::byte, d::rsa::max_bytes> signature{};
+        std::copy_n(data, std::min(size, fixture_rsa.bytes()), signature.begin());
+        const auto s = d::view(signature).first(fixture_rsa.bytes());
+        (void)d::rsa::verify_pss(fixture_rsa, d::hash(input), s);
+        (void)d::rsa::verify_pkcs1(fixture_rsa, d::hash(input), s);
+    }
+    d::digest shared{};
+    (void)d::p256_ecdh(d::integer{3}, input, shared);
 
     // The engine in both roles, with the default record limits and with small ones (RFC 8449),
     // fed in fragments whose sizes come from the first byte; a pending trust decision is taken

@@ -24,11 +24,11 @@ def free_port():
 class Server:
     """An `openssl s_server` for one test case, listening on every address (IPv4 and IPv6)."""
 
-    def __init__(self, openssl, fixtures, options, cwd=None):
+    def __init__(self, openssl, fixtures, options, cwd=None, identity=("cert.pem", "key.pem")):
         self.port = free_port()
         self.process = subprocess.Popen(
-            [openssl, "s_server", "-accept", str(self.port), "-cert", str(fixtures / "cert.pem"),
-             "-key", str(fixtures / "key.pem"), *options],
+            [openssl, "s_server", "-accept", str(self.port), "-cert", str(fixtures / identity[0]),
+             "-key", str(fixtures / identity[1]), *options],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:  # ready once it accepts
@@ -115,6 +115,16 @@ def main():
     with Server(openssl, fixtures, requiring) as server:
         if run_client(program, mode, server.port, pin).returncode == 0:
             fail("a required client certificate: the handshake succeeded without one")
+
+    # An RSA server (#51): RSA-PSS CertificateVerify, pinned on its RSA key, for every engine.
+    with Server(openssl, fixtures, [*tls13, "-www"], identity=("rsa-cert.pem", "rsa-key.pem")) as server:
+        expect_ok(run_client(program, mode, server.port, fixtures / "rsa-cert.pem"), "RSA server", b"HTTP/1.0 200 ok")
+    with Server(openssl, fixtures, [*tls13, "-www"], identity=("rsa-cert.pem", "rsa-key.pem")) as server:
+        expect_error(run_client(program, mode, server.port, pin), "RSA server, ECDSA pin", b"unknown_ca")
+
+    # A server with secp256r1 only (#51): a client whose first share is X25519 retries with P-256.
+    with Server(openssl, fixtures, [*tls13, "-groups", "P-256", "-www"]) as server:
+        expect_ok(run_client(program, mode, server.port, pin), "secp256r1 server", b"HTTP/1.0 200 ok")
 
     # A pin of another key: the server is refused (unknown_ca) before any data is sent.
     with Server(openssl, fixtures, [*tls13, "-www"]) as server:

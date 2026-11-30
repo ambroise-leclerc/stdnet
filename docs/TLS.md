@@ -97,7 +97,7 @@ of the TAPS layer.
 
   | Engine | Protocols | Suites, groups, signature schemes |
   |---|---|---|
-  | built-in | TLS 1.3 | ChaCha20-Poly1305 and AES-128-GCM (#50), in the order given; its single group and scheme must be allowed |
+  | built-in | TLS 1.3 | ChaCha20-Poly1305 and AES-128-GCM (#50), x25519 and secp256r1 (#51), in the order given; ECDSA P-256 (signs and verifies), RSA-PSS and PKCS#1 v1.5 with SHA-256 (verifies, #51) |
   | OpenSSL | TLS 1.3, and TLS 1.2 when allowed explicitly | what this OpenSSL build has (probed by `supports`; ML-KEM hybrids from OpenSSL 3.5); with TLS 1.2, the suites restrict both versions (TLS 1.2 ones by IANA code point), and a version left without a suite is disabled |
   | mbedTLS | TLS 1.3 | the TLS 1.3 suites; secp256r1/384r1/521r1, x25519, x448; no EdDSA |
   | Schannel | TLS 1.3, and TLS 1.2 when allowed explicitly | not restrictable (the system's policy): refused |
@@ -128,14 +128,18 @@ the limit bounds the work in progress, it is not a defence against denial of ser
 ## Supported profile (built-in engine)
 
 Both roles: TLS 1.3 only, `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` (#50; the
-mandatory-to-implement suite of RFC 8446 §9.1), x25519, ECDSA P-256 with SHA-256,
-HelloRetryRequest, KeyUpdate, close_notify, the middlebox-compatibility change_cipher_spec, ALPN
+mandatory-to-implement suite of RFC 8446 §9.1), x25519 and secp256r1 (#51), ECDSA P-256 with
+SHA-256 (its own signatures, and the peer's), RSA-PSS (`rsa_pss_rsae_sha256`, a peer's
+CertificateVerify) and PKCS#1 v1.5 (`rsa_pkcs1_sha256`, offered for certificate signatures) with RSA
+keys of 2048 to 4096 bits (#51), HelloRetryRequest, KeyUpdate, close_notify, the middlebox-compatibility change_cipher_spec, ALPN
 from `security_parameters::alpn()`, record size limit (RFC 8449, see [below](#record-size-limit-and-footprint)).
 Handshake messages may span records, up to 16 KiB each (`STDNET_TLS_MAX_HANDSHAKE`), and a record
 may carry several of them.
 
 **Server.** The server's ALPN order wins; an offer with no common protocol gets
-`no_application_protocol`. The client's server_name chooses among named identities (see
+`no_application_protocol`. It takes the client's key share for its first group the client sent
+one for (x25519, then secp256r1, or the configured `groups`), else asks with a HelloRetryRequest
+for its first group the client supports. The client's server_name chooses among named identities (see
 [Identities by name](#identities-by-name-and-renewal)). With a session cache it issues one ticket per handshake
 and resumes the sessions of its tickets (see [Resumption](#resumption-and-external-psk)); no 0-RTT
 (offered early data is skipped, up to 64 KiB). It asks for client certificates when configured
@@ -146,10 +150,12 @@ ChaCha20 is fast in portable code, while the AES here is bitsliced (constant tim
 GHASH bit-serial, several times slower than ChaCha20-Poly1305 and than AES instructions; AES-128-GCM
 is there for the peers and the policies that require it.
 
-**Client.** It offers only the suites, group and signature scheme above, so it talks to servers
-with an ECDSA P-256 certificate that accept one of its suites (an RSA-only server fails with
-`handshake_failure`). SNI carries `with_hostname` (or `engine_config::server_name`) unless it is an
-IP literal. A HelloRetryRequest may only add a cookie (x25519 is always offered with its share).
+**Client.** It offers the suites, groups and signature schemes above, so it talks to servers with
+an ECDSA P-256 certificate or an RSA one of 2048 to 4096 bits (#51; RSA-PSS CertificateVerify, as
+TLS 1.3 requires) that accept one of its suites. It sends one key share, for its first group
+(x25519 unless `groups` says otherwise); a HelloRetryRequest may ask for its other group
+(secp256r1) or add a cookie. SNI carries `with_hostname` (or `engine_config::server_name`) unless
+it is an IP literal.
 When the server asks for a certificate, the client presents its ECDSA P-256 identity (if the
 server accepts `ecdsa_secp256r1_sha256`), chosen by the identity challenge or its local identity;
 otherwise an empty Certificate (see [Client certificates](#client-certificates)).
@@ -504,12 +510,17 @@ should compile there unchanged, unmeasured.
 The built-in engine is written so that no branch and no memory address depends on a secret: field
 arithmetic with masks (`select`, `nonzero`, a `volatile` mask that keeps Clang from turning a
 selection back into a branch), the Montgomery ladder of X25519, a fixed double-and-add schedule
-for P-256 with masked selection, Fermat inversion with a public exponent, ChaCha20 and SHA-256
+for P-256 with masked selection (the base point for signing and key shares, the peer's point for
+ECDHE, #51), Fermat inversion with a public exponent, ChaCha20 and SHA-256
 without tables, Poly1305 in 26-bit limbs, AES-128 bitsliced on 32-bit words (the Boyar-Peralta
 S-box circuit, BearSSL's aes_ct structure: no table, no multiplication) and GHASH bit by bit with
 masks (#50), constant-time comparison of tags and Finished messages.
 What the engine discloses on purpose (a signature, the outcome of a MAC check, the content type
-and length of a record, a rejected RFC 6979 candidate) is marked with `STDNET_TLS_DECLASSIFY`.
+and length of a record, a rejected RFC 6979 candidate or P-256 key-share scalar) is marked with
+`STDNET_TLS_DECLASSIFY`. RSA verification (#51) handles public values only (key, message,
+signature) and is not constant time; it works in fixed arrays (no allocation), about 4 KiB of
+stack for a 4096-bit key, and its padding checks are tested against Project
+Wycheproof's vectors (`tests/fixtures/tls/wycheproof_rsa.txt`).
 
 Two checks run in CI:
 

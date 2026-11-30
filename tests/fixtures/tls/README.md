@@ -9,3 +9,12 @@ client tests for a pin that does not match the server.
 `ca-leaf-cert.pem` / `ca-leaf-key.pem` an identity it issued for `localhost` and `127.0.0.1`, used
 by the Web PKI tests of the OpenSSL and mbedTLS engines (#33 phase 3). The root's key was
 discarded after signing.
+
+`rsa-cert.pem` / `rsa-key.pem` are a self-signed RSA-2048 identity (`sha256WithRSAEncryption`, for
+`localhost` and `127.0.0.1`, valid for 100 years), served by `openssl s_server` in the client
+interoperability tests of the built-in engine's RSA-PSS verification (#51).
+
+`wycheproof_rsa.txt` holds RSA-PSS (SHA-256, MGF1-SHA-256, 32-byte salt) and PKCS#1 v1.5 (SHA-256)
+verification vectors for 2048- and 4096-bit keys, converted from Project Wycheproof
+(C2SP/wycheproof, `testvectors_v1`, Apache License 2.0) by keeping each group's key and each
+test's message, signature and expected result.

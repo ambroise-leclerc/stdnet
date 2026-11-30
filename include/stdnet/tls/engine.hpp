@@ -310,8 +310,16 @@ public:
     static bool supports(const engine_config& c) noexcept {
         return detail::allows(c.protocols, protocol_version::tls1_3) &&
                (c.cipher_suites.empty() || std::ranges::any_of(c.cipher_suites, [](cipher_suite s) { return supported_suite(s); })) &&
-               detail::allows(c.groups, static_cast<named_group>(detail::group)) &&
-               detail::allows(c.signature_algorithms, static_cast<signature_scheme>(detail::signature_scheme));
+               (c.groups.empty() || std::ranges::any_of(c.groups, [](named_group g) { return supported_group(static_cast<unsigned>(g)); })) &&
+               (c.signature_algorithms.empty() ||
+                std::ranges::any_of(c.signature_algorithms, [](signature_scheme s) { return supported_scheme(static_cast<unsigned>(s)); }));
+    }
+
+    // x25519 and secp256r1 (#51).
+    static constexpr bool supported_group(unsigned g) noexcept { return g == detail::group || g == detail::group_p256; }
+    // ECDSA P-256 (signing and verification), RSA-PSS and PKCS#1 v1.5 with SHA-256 (verification, #51).
+    static constexpr bool supported_scheme(unsigned s) noexcept {
+        return s == detail::signature_scheme || s == detail::rsa_pss_scheme || s == detail::rsa_pkcs1_scheme;
     }
 
     // ChaCha20-Poly1305 and AES-128-GCM (#50), both with SHA-256.
@@ -458,7 +466,7 @@ public:
         return handshake_complete() ? static_cast<cipher_suite>(suite_) : cipher_suite::none;
     }
     named_group negotiated_group() const noexcept {
-        return handshake_complete() ? static_cast<named_group>(detail::group) : named_group::none;
+        return handshake_complete() ? static_cast<named_group>(group_) : named_group::none;
     }
     bool resumed() const noexcept { return resumed_ && handshake_complete(); }
     std::string_view requested_server_name() const noexcept {
@@ -719,10 +727,29 @@ private:
             write_.use_suite(suite_);
         }
         if (!retry && hello.early_data) early_skip_ = max_early_data;
-        if (!retry && hello.share.empty()) return send_retry(message, hello);
+        if (!retry) {
+            // The group (#51): the first of this server's order the client sent a share for, else
+            // a HelloRetryRequest for the first of its order the client supports.
+            group_ = 0;
+            const auto groups = group_preference();
+            for (const auto g : groups)
+                if (!share_for(hello, g).empty()) {
+                    group_ = g;
+                    break;
+                }
+            if (group_ == 0) {
+                for (const auto g : groups)
+                    if (detail::contains(hello.groups, 2, g) == 1) {
+                        group_ = g;
+                        break;
+                    }
+                if (group_ == 0) return fail(errc::handshake_failure);
+                return send_retry(message, hello);
+            }
+        }
         if (retry) {
             early_skip_ = 0;
-            if (hello.invariant != first_invariant_ || hello.share.empty() || hello.share_count != 1)
+            if (hello.invariant != first_invariant_ || share_for(hello, group_).empty() || hello.share_count != 1)
                 return fail(errc::illegal_parameter);
         }
         respond(message, hello, retry);
@@ -806,18 +833,19 @@ private:
         tickets_allowed_ = hello.psk_dhe && config_->client_auth == client_authentication::none;
         if (!resumed_) early_ = early_secret(detail::zeros);
         transcript_.update(message);
-        detail::digest random{}, public_key{};
+        detail::digest random{};
+        std::array<byte, detail::p256_share_size> public_key{};
+        std::size_t public_size = 0;
         detail::secret<> scalar{}, shared{};
-        if (!config_->random(std::as_writable_bytes(std::span(random))) ||
-            !config_->random(std::as_writable_bytes(std::span(scalar))))
+        if (!config_->random(std::as_writable_bytes(std::span(random))) || !new_key_share(group_, scalar, public_key, public_size))
             return fail(errc::entropy_unavailable);
-        public_key = detail::x25519(scalar, detail::digest{9});
-        shared = {detail::x25519(scalar, hello.share.first<32>())};
-        if (detail::equal_secret(shared, detail::zeros)) return fail(errc::illegal_parameter);
+        const bool agreed = shared_secret(group_, scalar, share_for(hello, group_), shared);
+        detail::wipe(scalar.data(), scalar.size());
+        if (!agreed) return fail(errc::illegal_parameter);
 
         scratch_.clear();
         const auto hello_at = scratch_.size();
-        if (!server_hello(hello.session, random, public_key, psk_index)) return fail(errc::internal_error);
+        if (!server_hello(hello.session, random, view(public_key).first(public_size), psk_index)) return fail(errc::internal_error);
         const auto hello_size = scratch_.size() - hello_at;
         transcript_.update(view(scratch_.data() + hello_at, hello_size));
 
@@ -858,14 +886,15 @@ private:
         const auto request_at = scratch_.size();
         requested_client_certificate_ = !resumed_ && config_->client_auth != client_authentication::none;
         if (requested_client_certificate_) {
+            const auto schemes = verify_schemes();
             scratch_.put(13, 1);
-            scratch_.put(1 + 2 + 2 + 2 + 2 + 2, 3);
-            scratch_.put(0, 1);  // certificate_request_context
-            scratch_.put(8, 2);  // extensions
-            scratch_.put(13, 2); // signature_algorithms
-            scratch_.put(4, 2);
-            scratch_.put(2, 2);
-            scratch_.put(detail::signature_scheme, 2);
+            scratch_.put(1 + 2 + 2 + 2 + 2 + 2 * schemes.size(), 3);
+            scratch_.put(0, 1);                          // certificate_request_context
+            scratch_.put(2 + 2 + 2 + 2 * schemes.size(), 2); // extensions
+            scratch_.put(13, 2);                         // signature_algorithms
+            scratch_.put(2 + 2 * schemes.size(), 2);
+            scratch_.put(2 * schemes.size(), 2);
+            for (const auto s : schemes) scratch_.put(s, 2);
             transcript_.update(view(scratch_.data() + request_at, scratch_.size() - request_at));
         }
         const auto request_size = scratch_.size() - request_at;
@@ -933,7 +962,7 @@ private:
         scratch_.put(0x0304, 2);
         scratch_.put(51, 2); // key_share
         scratch_.put(key_share, 2);
-        scratch_.put(detail::group, 2);
+        scratch_.put(group_, 2);
         if (!public_key.empty()) scratch_.vector(public_key, 2);
         if (psk_index >= 0) { // pre_shared_key: the selected identity
             scratch_.put(41, 2);
@@ -1112,10 +1141,12 @@ private:
 
     void send_client_hello() noexcept {
         if (!config_->random(std::as_writable_bytes(std::span(client_random_))) ||
-            !config_->random(std::as_writable_bytes(std::span(session_))) ||
-            !config_->random(std::as_writable_bytes(std::span(scalar_))))
+            !config_->random(std::as_writable_bytes(std::span(session_))))
             return fail(errc::entropy_unavailable, false);
-        key_share_ = detail::x25519(scalar_, detail::digest{9});
+        // One share, for this client's first group (#51); a server that prefers another one it
+        // supports asks for it with a HelloRetryRequest.
+        group_ = group_preference().front();
+        if (!new_key_share(group_, scalar_, key_share_, key_share_size_)) return fail(errc::entropy_unavailable, false);
         choose_psk();
         scratch_.clear();
         if (!client_hello({})) return fail(errc::internal_error, false);
@@ -1183,7 +1214,9 @@ private:
             alpn_list += 1 + p.size();
         }
         // supported_groups, signature_algorithms, supported_versions, key_share, record_size_limit
-        std::size_t extensions = 8 + 8 + 7 + 42 + 6;
+        const auto groups = group_preference();
+        const auto schemes = verify_schemes();
+        std::size_t extensions = (4 + 2 + 2 * groups.size()) + (4 + 2 + 2 * schemes.size()) + 7 + (4 + 2 + 2 + 2 + key_share_size_) + 6;
         if (!name.empty()) extensions += 4 + 2 + 1 + 2 + name.size();
         if (alpn_list != 0) extensions += 4 + 2 + alpn_list;
         if (!cookie.empty()) extensions += 4 + 2 + cookie.size();
@@ -1213,22 +1246,22 @@ private:
             scratch_.vector(detail::bytes(name), 2);
         }
         scratch_.put(10, 2); // supported_groups
-        scratch_.put(4, 2);
-        scratch_.put(2, 2);
-        scratch_.put(detail::group, 2);
+        scratch_.put(2 + 2 * groups.size(), 2);
+        scratch_.put(2 * groups.size(), 2);
+        for (const auto g : groups) scratch_.put(g, 2);
         scratch_.put(13, 2); // signature_algorithms
-        scratch_.put(4, 2);
-        scratch_.put(2, 2);
-        scratch_.put(detail::signature_scheme, 2);
+        scratch_.put(2 + 2 * schemes.size(), 2);
+        scratch_.put(2 * schemes.size(), 2);
+        for (const auto s : schemes) scratch_.put(s, 2);
         scratch_.put(43, 2); // supported_versions
         scratch_.put(3, 2);
         scratch_.put(2, 1);
         scratch_.put(0x0304, 2);
         scratch_.put(51, 2); // key_share
-        scratch_.put(2 + 2 + 2 + key_share_.size(), 2);
-        scratch_.put(2 + 2 + key_share_.size(), 2);
-        scratch_.put(detail::group, 2);
-        scratch_.vector(key_share_, 2);
+        scratch_.put(2 + 2 + 2 + key_share_size_, 2);
+        scratch_.put(2 + 2 + key_share_size_, 2);
+        scratch_.put(group_, 2);
+        scratch_.vector(view(key_share_).first(key_share_size_), 2);
         scratch_.put(28, 2); // record_size_limit (RFC 8449): content type included
         scratch_.put(2, 2);
         scratch_.put(RecordLimit + 1, 2);
@@ -1337,11 +1370,20 @@ private:
         write_.use_suite(suite_);
 
         if (retry) {
-            // Only x25519 is offered, with its share: the only change a HelloRetryRequest can ask
-            // for is a cookie (RFC 8446 §4.1.4).
-            if (retried_ || (seen & 2) || cookie.empty()) return fail(errc::illegal_parameter);
+            // A HelloRetryRequest asks for another group this client offered (#51), or adds a
+            // cookie; one that would change nothing is refused (RFC 8446 §4.1.4).
+            const bool new_group = (seen & 2) != 0;
+            const auto offered_groups = group_preference();
+            if (retried_ || (new_group && (selected_group == group_ ||
+                                           std::ranges::find(offered_groups, selected_group) == offered_groups.end())) ||
+                (!new_group && cookie.empty()))
+                return fail(errc::illegal_parameter);
             if (!flight_drained()) return;
             retried_ = true;
+            if (new_group) {
+                group_ = selected_group;
+                if (!new_key_share(group_, scalar_, key_share_, key_share_size_)) return fail(errc::entropy_unavailable);
+            }
             const auto first = transcript_.result();
             std::array<byte, 4 + 32> message_hash{254, 0, 0, 32};
             std::ranges::copy(first, message_hash.begin() + 4);
@@ -1365,11 +1407,11 @@ private:
             early_ = early_secret(detail::zeros);
             resumed_leaf_size_ = 0;
         }
-        if (selected_group != detail::group || share.size() != 32) return fail(errc::illegal_parameter);
+        if (selected_group != group_) return fail(errc::illegal_parameter);
         detail::secret<> shared{};
-        shared = {detail::x25519(scalar_, share.first<32>())};
+        const bool agreed = shared_secret(group_, scalar_, share, shared);
         detail::wipe(scalar_.data(), scalar_.size());
-        if (detail::equal_secret(shared, detail::zeros)) return fail(errc::illegal_parameter);
+        if (!agreed) return fail(errc::illegal_parameter);
         transcript_.update(message);
 
         handshake_secret_ = derive_handshake_secret(early_, shared);
@@ -1508,8 +1550,15 @@ private:
         const auto leaf = detail::certificate_public_key(leaf_certificate());
         if (leaf.empty()) return fail(errc::bad_certificate);
         const auto point = detail::p256_public_key(leaf);
-        if (point.empty()) return fail(errc::unsupported_certificate);
-        std::ranges::copy(point, peer_key_.begin());
+        peer_rsa_ = point.empty();
+        if (peer_rsa_) { // an RSA key of 2048 to 4096 bits (#51), if this side verifies RSA-PSS
+            detail::rsa::public_key key;
+            const auto schemes = verify_schemes();
+            if (!detail::rsa::parse(leaf, key) || std::ranges::find(schemes, detail::rsa_pss_scheme) == schemes.end())
+                return fail(errc::unsupported_certificate);
+        } else {
+            std::ranges::copy(point, peer_key_.begin());
+        }
         transcript_.update(message);
         state_ = server ? state::wait_client_verify : state::wait_verify;
     }
@@ -1524,10 +1573,17 @@ private:
         const auto scheme = body.number(2);
         const auto signature = body.vector(2);
         if (!body.end()) return fail(errc::decode_error);
-        if (scheme != detail::signature_scheme) return fail(errc::illegal_parameter);
+        // The scheme of the certificate's key (rsa_pkcs1_sha256 never signs a CertificateVerify).
+        if (scheme != (peer_rsa_ ? detail::rsa_pss_scheme : detail::signature_scheme)) return fail(errc::illegal_parameter);
         const bool server = role_ == tls::role::server;
-        if (!detail::verify_signature(peer_key_, verify_content(server ? client_context : server_context, transcript_.result()), signature))
+        const auto content = verify_content(server ? client_context : server_context, transcript_.result());
+        if (peer_rsa_) {
+            detail::rsa::public_key key;
+            if (!detail::rsa::parse(detail::certificate_public_key(leaf_certificate()), key) || !detail::rsa::verify_pss(key, content, signature))
+                return fail(errc::decrypt_error);
+        } else if (!detail::verify_signature(peer_key_, content, signature)) {
             return fail(errc::decrypt_error);
+        }
         transcript_.update(message);
         if (!server) {
             state_ = state::wait_server_finished;
@@ -1674,6 +1730,72 @@ private:
         return list;
     }
 
+    // Short ordered lists of codes (groups, signature schemes).
+    struct code_list {
+        std::array<unsigned, 3> items{};
+        std::size_t count = 0;
+        const unsigned* begin() const noexcept { return items.data(); }
+        const unsigned* end() const noexcept { return items.data() + count; }
+        std::size_t size() const noexcept { return count; }
+        unsigned front() const noexcept { return items[0]; }
+    };
+    // The groups in this engine's order (#51): x25519, then secp256r1, those the configuration allows.
+    code_list group_preference() const noexcept {
+        code_list list;
+        for (const unsigned g : {detail::group, detail::group_p256})
+            if (!config_ || detail::allows(config_->groups, static_cast<named_group>(g))) list.items[list.count++] = g;
+        return list;
+    }
+    // The signature schemes this engine verifies (#51), those the configuration allows.
+    code_list verify_schemes() const noexcept {
+        code_list list;
+        for (const unsigned s : {detail::signature_scheme, detail::rsa_pss_scheme, detail::rsa_pkcs1_scheme})
+            if (!config_ || detail::allows(config_->signature_algorithms, static_cast<signature_scheme>(s))) list.items[list.count++] = s;
+        return list;
+    }
+    static view share_for(const detail::client_hello& hello, unsigned g) noexcept {
+        return g == detail::group ? hello.share : g == detail::group_p256 ? hello.share_p256 : view{};
+    }
+    // A fresh secret scalar and its key share for `g`. A P-256 scalar is drawn again in the rare
+    // case it is not below the group order (the outcome, not the scalar, is disclosed).
+    bool new_key_share(unsigned g, detail::secret<>& scalar, std::array<byte, detail::p256_share_size>& share, std::size_t& size) noexcept {
+        for (unsigned attempt = 0; attempt != 8; ++attempt) {
+            if (!config_->random(std::as_writable_bytes(std::span(scalar)))) return false;
+            if (g == detail::group) {
+                const auto key = detail::x25519(scalar, detail::digest{9});
+                std::ranges::copy(key, share.begin());
+                size = key.size();
+                return true;
+            }
+            auto k = detail::decode(std::span<const byte, 32>(scalar));
+            bool valid = detail::p256_order::valid_scalar(k);
+            STDNET_TLS_DECLASSIFY(&valid, sizeof(valid));
+            if (valid) share = detail::p256_share(k);
+            detail::wipe(k.data(), sizeof(k));
+            if (valid) {
+                size = detail::p256_share_size;
+                return true;
+            }
+        }
+        return false;
+    }
+    // The (EC)DHE shared secret with the peer's share; false for a share of the wrong size, a P-256
+    // point off the curve, or an all-zero X25519 result.
+    static bool shared_secret(unsigned g, const detail::secret<>& scalar, view peer, detail::secret<>& out) noexcept {
+        if (g == detail::group) {
+            if (peer.size() != 32) return false;
+            out = {detail::x25519(scalar, peer.first<32>())};
+            return !detail::equal_secret(out, detail::zeros);
+        }
+        auto k = detail::decode(std::span<const byte, 32>(scalar));
+        detail::digest x{};
+        const bool ok = detail::p256_ecdh(k, peer, x);
+        out = {x};
+        detail::wipe(k.data(), sizeof(k));
+        detail::wipe(x.data(), x.size());
+        return ok;
+    }
+
     // ---- output
 
     void queue(segment s) noexcept { flight_[flight_count_++] = s; }
@@ -1771,7 +1893,11 @@ private:
     detail::bounded_buffer<192> ticket_message_; // server: the NewSessionTicket being sent
 
     // client
-    detail::digest client_random_{}, session_{}, key_share_{};
+    detail::digest client_random_{}, session_{};
+    std::array<byte, detail::p256_share_size> key_share_{}; // the client's share (#51: 32 or 65 bytes)
+    std::size_t key_share_size_ = 0;
+    unsigned group_ = 0;    // the (EC)DHE group (#51)
+    bool peer_rsa_ = false; // the peer's certificate has an RSA key (#51)
     detail::secret<> scalar_{}, handshake_secret_{}, client_handshake_{}, server_finished_key_{};
     std::array<byte, 64> peer_key_{};
     bool sent_sni_ = false, retried_ = false, ccs_sent_ = false, certificate_requested_ = false;

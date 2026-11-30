@@ -648,29 +648,63 @@ TEST("tls engine: a ClientHello fragmented over records, one byte each") {
     CHECK(!drain(e).empty());
 }
 
-TEST("tls engine: a ClientHello without an x25519 share gets a HelloRetryRequest") {
-    // Replace the x25519 key share by a secp256r1 one of 65 bytes.
+// The RFC 8448 ClientHello with its x25519 key share replaced by `group`'s (#51).
+bytes_t hello_with_share(unsigned group, const bytes_t& key) {
     auto h = trace_hello();
     const auto share = std::ranges::search(h, hex("003300260024001d0020"));
-    REQUIRE(!share.empty());
+    if (share.empty()) return {}; // the caller's handshake then fails
     const auto at = static_cast<std::size_t>(share.begin() - h.begin());
-    bytes_t p256 = hex("0033004700450017004104");
-    p256.resize(p256.size() + 64, 0x11);
+    const std::size_t entry = 2 + 2 + key.size();
+    bytes_t extension{0, 0x33, static_cast<d::byte>((entry + 2) >> 8), static_cast<d::byte>(entry + 2), static_cast<d::byte>(entry >> 8),
+                      static_cast<d::byte>(entry), static_cast<d::byte>(group >> 8), static_cast<d::byte>(group),
+                      static_cast<d::byte>(key.size() >> 8), static_cast<d::byte>(key.size())};
+    extension.insert(extension.end(), key.begin(), key.end());
     h.erase(h.begin() + static_cast<std::ptrdiff_t>(at), h.begin() + static_cast<std::ptrdiff_t>(at + 10 + 32));
-    h.insert(h.begin() + static_cast<std::ptrdiff_t>(at), p256.begin(), p256.end());
+    h.insert(h.begin() + static_cast<std::ptrdiff_t>(at), extension.begin(), extension.end());
+    h[1] = static_cast<d::byte>((h.size() - 4) >> 16);
+    h[2] = static_cast<d::byte>((h.size() - 4) >> 8);
     h[3] = static_cast<d::byte>(h.size() - 4);
-    h[49] = static_cast<d::byte>((h.size() - 51) >> 8);
-    h[50] = static_cast<d::byte>(h.size() - 51);
+    const auto extensions_at = std::size_t{49}; // after version, random, session, suites, compression
+    h[extensions_at] = static_cast<d::byte>((h.size() - extensions_at - 2) >> 8);
+    h[extensions_at + 1] = static_cast<d::byte>(h.size() - extensions_at - 2);
+    return h;
+}
+
+TEST("tls engine: a ClientHello with a share only for a group the server lacks gets a HelloRetryRequest") {
+    bytes_t p384(97, 0x11); // secp384r1, which the RFC 8448 ClientHello lists after x25519 and secp256r1
+    p384[0] = 4;
     tls::builtin_engine e(config());
     e.set_role(tls::role::server);
-    feed(e, record(d::handshake_record, h));
+    feed(e, record(d::handshake_record, hello_with_share(24, p384)));
     REQUIRE(!e.failed());
     const auto out = drain(e);
     REQUIRE(out.size() > 5 + 6 + 32);
     CHECK(out[5] == 2 && eq(view(out).subspan(5 + 6, 32), d::retry_random));
+    // The HelloRetryRequest asks for x25519, the server's first group the client supports.
+    CHECK(!std::ranges::search(out, hex("003300020" "01d")).empty());
     CHECK(!e.handshake_complete());
 }
 
+TEST("tls engine: a secp256r1 share is accepted, and refused off the curve (#51)") {
+    const auto gi = hex("04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c377258118052"
+                        "71a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3");
+    {
+        tls::builtin_engine e(config());
+        e.set_role(tls::role::server);
+        feed(e, record(d::handshake_record, hello_with_share(23, gi)));
+        REQUIRE(!e.failed());
+        const auto out = drain(e);
+        REQUIRE(out.size() > 5 + 6 + 32);
+        CHECK(out[5] == 2 && !eq(view(out).subspan(5 + 6, 32), d::retry_random)); // a ServerHello
+        CHECK(!std::ranges::search(out, hex("0033004500170041" "04")).empty());    // its secp256r1 share
+    }
+    auto off = gi;
+    off[64] ^= 1;
+    tls::builtin_engine e(config());
+    e.set_role(tls::role::server);
+    feed(e, record(d::handshake_record, hello_with_share(23, off)));
+    CHECK(e.failed() && e.error() == tls::errc::illegal_parameter);
+}
 
 TEST("tls: ECDSA P-256 verification accepts the RFC 6979 A.2.5 signatures and nothing else") {
     std::array<d::byte, 64> key;
