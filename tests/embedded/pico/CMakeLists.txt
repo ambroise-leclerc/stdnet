@@ -13,9 +13,11 @@ pico_sdk_init()
 add_executable(stdnet_tls_pico main.cpp)
 target_include_directories(stdnet_tls_pico PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/..
                                                    ${CMAKE_CURRENT_LIST_DIR}/../../../include)
+# The handshake runs on core 1 with its own 16 KiB stack (main.cpp): core 0's main stack is in the
+# 4 KiB SCRATCH_Y bank, about what the handshake alone needs.
 target_compile_definitions(stdnet_tls_pico PRIVATE STDNET_USE_STDEXEC=0 PICO_STDIO_UART=1)
 target_compile_options(stdnet_tls_pico PRIVATE -fno-exceptions -fno-rtti)
-target_link_libraries(stdnet_tls_pico PRIVATE pico_stdlib pico_rand)
+target_link_libraries(stdnet_tls_pico PRIVATE pico_stdlib pico_rand pico_multicore)
 pico_enable_stdio_uart(stdnet_tls_pico 1)
 pico_enable_stdio_usb(stdnet_tls_pico 0)
 pico_add_extra_outputs(stdnet_tls_pico)
