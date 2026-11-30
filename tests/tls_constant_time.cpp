@@ -36,8 +36,10 @@ void reveal(T& value) {
 
 // Seals a secret plaintext with secret keys, then opens it: HKDF-Expand-Label, ChaCha20,
 // Poly1305, the tag comparison and the padding scan.
-[[gnu::noinline]] bool run_record(const d::digest& traffic_secret, std::array<d::byte, 5 + 64 + 17>& record) {
+[[gnu::noinline]] bool run_record(const d::digest& traffic_secret, std::array<d::byte, 5 + 64 + 17>& record, unsigned suite) {
     d::traffic sender, receiver;
+    sender.use_suite(suite); // ChaCha20-Poly1305, or AES-128-GCM (bitsliced AES, masked GHASH, #50)
+    receiver.use_suite(suite);
     sender.install(traffic_secret);
     receiver.install(traffic_secret);
     std::size_t size = 0;
@@ -77,13 +79,13 @@ int main(int argc, char**) {
         reveal(signature); // already public (declassified r and s)
         if (signature.size < 8) return 2;
     }
-    {
+    for (const unsigned suite : {d::suite, d::aes_suite}) {
         d::digest traffic_secret = key;
         std::array<d::byte, 5 + 64 + 17> record{};
         for (std::size_t i = 0; i != 40; ++i) record[5 + i] = static_cast<d::byte>(i * 3 + 1);
         secret(traffic_secret);
         secret(record);
-        const bool ok = run_record(traffic_secret, record);
+        const bool ok = run_record(traffic_secret, record, suite);
         if (!ok) return 3;
     }
     {

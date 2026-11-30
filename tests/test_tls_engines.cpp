@@ -279,7 +279,7 @@ void restricted() {
     auto sc = server_config();
     restrict(*cc);
     restrict(*sc);
-    REQUIRE(C::supports(*cc) && S::supports(*sc));
+    if (!C::supports(*cc) || !S::supports(*sc)) return; // an engine that refuses restrictions (Schannel)
     C client(cc);
     S server(sc);
     client.set_role(tls::role::client);
@@ -290,6 +290,25 @@ void restricted() {
     CHECK(server.negotiated_cipher_suite() == tls::cipher_suite::chacha20_poly1305_sha256);
     if (client.negotiated_group() != tls::named_group::none) CHECK(client.negotiated_group() == tls::named_group::x25519);
     CHECK(transfer(client, server, "restricted") == "restricted");
+    // AES-128-GCM (#50), the other suite every engine has: 40 KB both ways, then close_notify.
+    auto ca = client_config();
+    auto sa = server_config();
+    ca->cipher_suites = sa->cipher_suites = {tls::cipher_suite::aes_128_gcm_sha256};
+    if (!C::supports(*ca) || !S::supports(*sa)) return;
+    C aes_client(ca);
+    S aes_server(sa);
+    aes_client.set_role(tls::role::client);
+    aes_server.set_role(tls::role::server);
+    pump(aes_client, aes_server);
+    REQUIRE(aes_client.handshake_complete() && aes_server.handshake_complete());
+    CHECK(aes_client.negotiated_cipher_suite() == tls::cipher_suite::aes_128_gcm_sha256);
+    CHECK(aes_server.negotiated_cipher_suite() == tls::cipher_suite::aes_128_gcm_sha256);
+    const std::string big(40000, 'g');
+    CHECK(transfer(aes_client, aes_server, big) == big);
+    CHECK(transfer(aes_server, aes_client, big) == big);
+    aes_client.shutdown();
+    pump(aes_client, aes_server);
+    CHECK(aes_server.peer_closed() && !aes_server.failed());
 }
 
 // Session resumption (#46): a first full handshake leaves a ticket in the client's cache, the
@@ -978,7 +997,7 @@ TEST("tls engines openssl -> openssl: suites with nothing in common fail the han
 }
 TEST("tls engines builtin -> openssl: a server restricted to what the built-in client lacks (#45)") {
     auto sc = server_config();
-    sc->cipher_suites = {tls::cipher_suite::aes_128_gcm_sha256};
+    sc->cipher_suites = {tls::cipher_suite::aes_256_gcm_sha384}; // AES-128-GCM came with #50
     tls::builtin_engine client(client_config());
     tls::openssl_engine server(sc);
     client.set_role(tls::role::client);
@@ -1031,8 +1050,11 @@ STDNET_ENGINE_PAIR(tls::mbedtls_engine, tls::openssl_engine, "mbedtls -> openssl
 #endif
 
 #if defined(STDNET_TEST_SCHANNEL)
-// Schannel: client role only (#43). Schannel offers AES-GCM suites only, which the built-in engine
-// does not have yet (#50): its server is OpenSSL's here.
+// Schannel: client role only (#43). Schannel offers AES-GCM suites only: against the built-in
+// engine since it has AES-128-GCM (#50), and against OpenSSL.
+STDNET_ENGINE_PAIR(tls::schannel_engine, tls::builtin_engine, "schannel -> builtin")
+TEST("tls engines schannel -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::schannel_engine, tls::builtin_engine>(); }
+TEST("tls engines schannel -> builtin: the system trust store is the default") { system_store_default<tls::schannel_engine, tls::builtin_engine>(); }
 TEST("tls engines schannel: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::schannel_engine>(); }
 TEST("tls engines schannel: suites, groups and signature schemes cannot be restricted (#45)") {
     auto c = client_config();

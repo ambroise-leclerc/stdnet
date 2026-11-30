@@ -82,6 +82,25 @@ constexpr d::digest secret_b{0x25, 0x94, 0xb6, 0xa9, 0x2e, 0xbf, 0xb1, 0xc3, 0x3
     fold(record.data(), record.size());
 }
 
+// The same with TLS_AES_128_GCM_SHA256 (#50): the bitsliced AES key schedule and rounds, the
+// masked GHASH, the tag comparison and the padding.
+[[gnu::noinline]] void run_record_aes(const d::digest& secret) {
+    d::traffic sender, receiver;
+    sender.use_suite(d::aes_suite);
+    receiver.use_suite(d::aes_suite);
+    const auto key = opaque(secret);
+    sender.install(key);
+    receiver.install(key);
+    std::array<d::byte, 5 + 100 + 17> record{};
+    for (std::size_t i = 0; i != 100; ++i) record[5 + i] = static_cast<d::byte>(key[i % 32] ^ i);
+    std::size_t size = 0;
+    if (sender.seal(d::application_data, record, 100, size) != d::no_error) embedded::exit(7);
+    d::byte type = 0;
+    std::size_t plain = 0;
+    if (receiver.open(d::view(record).first(5), std::span(record).subspan(5, size - 5), type, plain) != d::no_error) embedded::exit(8);
+    fold(record.data(), record.size());
+}
+
 // The Finished check: a comparison of secrets whose outcome is public.
 [[gnu::noinline]] void run_compare(const d::digest& secret) {
     const auto a = opaque(secret);
@@ -121,6 +140,7 @@ int main() {
     twice(run_p256_base);
     twice(run_sign);
     twice(run_record);
+    twice(run_record_aes);
     twice(run_compare);
     twice(run_pem);
     ct_mark();

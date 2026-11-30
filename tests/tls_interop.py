@@ -126,6 +126,14 @@ def exercise(port, openssl, certificate, mode, engine, diagnostics):
     if retry.stdout.count(b", ServerHello") != hellos or b"HTTP/1.1 200 OK" not in retry.stdout:
         fail(f"HelloRetryRequest: {retry.stdout[-2000:]!r} {retry.stderr[-2000:]!r}")
 
+    # AES-128-GCM (#50): a client that offers only it gets it (every engine has it).
+    aes = subprocess.run(
+        [openssl, "s_client", "-connect", f"127.0.0.1:{port}", "-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256",
+         "-CAfile", str(certificate), "-verify_return_error", "-brief", "-ign_eof"],
+        input=CLOSE, capture_output=True, timeout=10)
+    if b"TLS_AES_128_GCM_SHA256" not in aes.stdout + aes.stderr or b"HTTP/1.1 200 OK" not in aes.stdout:
+        fail(f"AES-128-GCM: {aes.stdout[-2000:]!r} {aes.stderr[-2000:]!r}")
+
     # Repeated compatibility records around the HelloRetryRequest are dropped (a property of the
     # built-in engine; OpenSSL and mbedTLS accept one).
     if engine == "builtin":

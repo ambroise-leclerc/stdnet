@@ -119,6 +119,51 @@ TEST("tls: the P-256 signature matches RFC 6979 A.2.5") {
                                    "022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")));
 }
 
+TEST("tls: bitsliced AES-128 matches FIPS 197 appendix C.1 (#50)") {
+    const auto key = hex("000102030405060708090a0b0c0d0e0f");
+    d::aes::key128 k(std::span<const d::byte, 16>(key.data(), 16));
+    auto a = hex("00112233445566778899aabbccddeeff");
+    auto b = hex("00000000000000000000000000000000");
+    k.encrypt2(std::span<d::byte, 16>(a.data(), 16), std::span<d::byte, 16>(b.data(), 16));
+    CHECK(eq(a, hex("69c4e0d86a7b0430d8cdb78070b4c55a")));
+    // The second lane: AES-128 of the zero block under that key.
+    CHECK(eq(b, hex("c6a13b37878f5b826f4f8162a1c8d879")));
+}
+
+TEST("tls: AES-128-GCM matches the GCM specification's test cases 2, 3 and 4 (#50)") {
+    struct vector {
+        const char *key, *iv, *plaintext, *aad, *ciphertext, *tag;
+    };
+    const vector vectors[] = {
+        {"00000000000000000000000000000000", "000000000000000000000000", "00000000000000000000000000000000", "",
+         "0388dace60b6a392f328c2b971b2fe78", "ab6e47d42cec13bdf53a67b21257bddf"},
+        {"feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888",
+         "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+         "",
+         "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985",
+         "4d5c2af327cd64a62cf35abd2ba6fab4"},
+        {"feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888",
+         "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+         "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+         "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+         "5bc94fbc3221a5db94fae95ae7121a47"},
+    };
+    for (const auto& v : vectors) {
+        const auto key = hex(v.key), iv = hex(v.iv), aad = hex(v.aad);
+        d::aes128_gcm gcm(std::span<const d::byte, 16>(key.data(), 16));
+        auto data = hex(v.plaintext);
+        const auto t = gcm.seal(std::span<const d::byte, 12>(iv.data(), 12), aad, data);
+        CHECK(eq(data, hex(v.ciphertext)));
+        CHECK(eq(t, hex(v.tag)));
+        CHECK(gcm.open(std::span<const d::byte, 12>(iv.data(), 12), aad, data, t));
+        CHECK(eq(data, hex(v.plaintext)));
+        auto tampered = hex(v.ciphertext);
+        tampered[0] ^= 1;
+        CHECK(!gcm.open(std::span<const d::byte, 12>(iv.data(), 12), aad, tampered, t));
+        CHECK(eq(tampered.data() ? view(tampered).subspan(1) : view{}, view(hex(v.ciphertext)).subspan(1))); // untouched
+    }
+}
+
 TEST("tls: ChaCha20-Poly1305 matches RFC 8439 section 2.8.2") {
     const auto key = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
     const auto nonce = hex("070000004041424344454647");
@@ -179,8 +224,11 @@ TEST("tls: invalid ClientHellos are refused with the right alert") {
     h[5] = 2; // legacy_version
     CHECK(d::parse_client_hello(h, false, parsed) == tls::errc::protocol_version);
     h[5] = 3;
-    h[44] = 2; // TLS_AES_256_GCM_SHA384 instead of ChaCha20-Poly1305
+    h[42] = 2; // TLS_AES_256_GCM_SHA384 instead of AES-128-GCM
+    h[44] = 2; // and instead of ChaCha20-Poly1305: no suite of the built-in engine (#50)
     CHECK(d::parse_client_hello(h, false, parsed) == tls::errc::handshake_failure);
+    h[42] = 1; // AES-128-GCM alone is enough
+    CHECK(d::parse_client_hello(h, false, parsed) == d::no_error);
 
     h = hello;
     const auto signature_algorithms = std::ranges::search(h, hex("000d0020001e"));

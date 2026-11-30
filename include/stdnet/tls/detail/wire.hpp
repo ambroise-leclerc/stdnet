@@ -7,6 +7,7 @@
 #pragma once
 
 #include "../errc.hpp"
+#include "aes_gcm.hpp"
 #include "crypto.hpp"
 
 #include <optional>
@@ -19,6 +20,7 @@ namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls::detail {
 inline constexpr errc no_error = errc::close_notify;
 
 inline constexpr unsigned suite = 0x1303;           // TLS_CHACHA20_POLY1305_SHA256
+inline constexpr unsigned aes_suite = 0x1301;       // TLS_AES_128_GCM_SHA256 (#50)
 inline constexpr unsigned group = 29;               // x25519
 inline constexpr unsigned signature_scheme = 0x0403; // ecdsa_secp256r1_sha256
 inline constexpr std::size_t max_plaintext = 16384;
@@ -128,6 +130,7 @@ struct client_hello {
     // pre_shared_key (RFC 8446 §4.2.11, #46): the identities and the binders, and the offset in
     // the message of the binders list (its length prefix), where the truncated ClientHello that the
     // binders sign ends. psk_dhe: psk_key_exchange_modes offers psk_dhe_ke.
+    view suites;      // cipher_suites, validated (#50)
     view server_name; // server_name (RFC 6066), the host_name entry, empty if absent (#49)
     view psk_identities;
     view psk_binders;
@@ -167,8 +170,10 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
     result = {};
     result.session = hello.vector(1);
     if (result.session.size() > 32) return errc::decode_error;
-    const int offered_suite = contains(hello.vector(2), 2, suite);
-    if (offered_suite < 0) return errc::decode_error;
+    result.suites = hello.vector(2);
+    const int offered_chacha = contains(result.suites, 2, suite);
+    if (offered_chacha < 0) return errc::decode_error;
+    const bool offered_suite = offered_chacha == 1 || contains(result.suites, 2, aes_suite) == 1;
     const auto compression = hello.vector(1);
     if (!hello.ok()) return errc::decode_error;
     if (compression.size() != 1 || compression.front() != 0) return errc::illegal_parameter;
@@ -275,7 +280,7 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
     }
     if (!supports_tls13) return errc::protocol_version;
     if (!has(13) || !has(51)) return errc::missing_extension;
-    if (offered_suite != 1 || !signature || !supported_group) return errc::handshake_failure;
+    if (!offered_suite || !signature || !supported_group) return errc::handshake_failure;
     const bool has_psk = has(41);
     if (has_psk && !has(45)) return errc::missing_extension;
     if (result.early_data && (retry || !has_psk)) return errc::illegal_parameter;
@@ -337,11 +342,20 @@ inline bool record_nonce(nonce& iv, std::uint64_t sequence) noexcept {
     return true;
 }
 
-// One direction of record protection (RFC 8446 §5.2) with TLS_CHACHA20_POLY1305_SHA256.
+// One direction of record protection (RFC 8446 §5.2) with TLS_CHACHA20_POLY1305_SHA256 or
+// TLS_AES_128_GCM_SHA256 (#50): the suite is chosen once, before the first key is installed.
 class traffic {
 public:
+    void use_suite(unsigned s) noexcept { suite_ = s; }
+    unsigned suite_code() const noexcept { return suite_; }
+
     void install(view secret_value) noexcept {
-        key_ = {expand_label(secret_value, "key")};
+        if (suite_ == aes_suite) {
+            const secret<> k{expand_label(secret_value, "key", {}, 16)};
+            aes_.emplace(std::span<const byte, 16>(k.data(), 16));
+        } else {
+            key_ = {expand_label(secret_value, "key")};
+        }
         const secret<> expanded{expand_label(secret_value, "iv", {}, 12)};
         std::ranges::copy(view(expanded).first(12), iv_.begin());
         sequence_ = 0;
@@ -361,9 +375,14 @@ public:
         record[4] = static_cast<byte>(length);
         record[record_header + size] = type;
         auto payload = record.subspan(record_header, size + 1);
-        chacha_xor(key_, iv, payload);
-        const auto t = poly_tag(key_, iv, view(record).first(record_header), payload);
-        std::ranges::copy(t, record.begin() + static_cast<std::ptrdiff_t>(record_header + size + 1));
+        if (suite_ == aes_suite) {
+            const auto t = aes_->seal(iv, view(record).first(record_header), payload);
+            std::ranges::copy(t, record.begin() + static_cast<std::ptrdiff_t>(record_header + size + 1));
+        } else {
+            chacha_xor(key_, iv, payload);
+            const auto t = poly_tag(key_, iv, view(record).first(record_header), payload);
+            std::ranges::copy(t, record.begin() + static_cast<std::ptrdiff_t>(record_header + size + 1));
+        }
         out_size = record_header + length;
         return no_error;
     }
@@ -381,10 +400,14 @@ public:
         // as other implementations do (RFC 8446 §5.4 asks senders for 2^14 + 1 at most).
         if (limit < max_plaintext && length > limit + 1) return errc::record_overflow;
         const auto ciphertext = payload.first(length);
-        const auto expected = poly_tag(key_, iv, header, ciphertext);
-        if (!equal_secret(expected, view(payload).subspan(length))) return errc::bad_record_mac;
+        if (suite_ == aes_suite) {
+            if (!aes_->open(iv, header, ciphertext, view(payload).subspan(length))) return errc::bad_record_mac;
+        } else {
+            const auto expected = poly_tag(key_, iv, header, ciphertext);
+            if (!equal_secret(expected, view(payload).subspan(length))) return errc::bad_record_mac;
+            chacha_xor(key_, iv, ciphertext);
+        }
         ++sequence_;
-        chacha_xor(key_, iv, ciphertext);
         // The content type is the last non-zero byte. The whole record is scanned, whatever the
         // padding: the time depends on the record's length only, not on the length of its padding
         // (RFC 8446 §5.4, implementation note; the padding hides the content's length).
@@ -408,7 +431,9 @@ public:
     }
 
 private:
+    unsigned suite_ = suite;
     secret<> key_{};
+    std::optional<aes128_gcm> aes_; // the key schedule, in place (no allocation)
     nonce iv_{};
     std::uint64_t sequence_ = 0;
 };

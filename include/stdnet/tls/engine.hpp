@@ -259,9 +259,14 @@ public:
     // Its only protocol, suite, group and signature scheme must be allowed (#45).
     static bool supports(const engine_config& c) noexcept {
         return detail::allows(c.protocols, protocol_version::tls1_3) &&
-               detail::allows(c.cipher_suites, static_cast<cipher_suite>(detail::suite)) &&
+               (c.cipher_suites.empty() || std::ranges::any_of(c.cipher_suites, [](cipher_suite s) { return supported_suite(s); })) &&
                detail::allows(c.groups, static_cast<named_group>(detail::group)) &&
                detail::allows(c.signature_algorithms, static_cast<signature_scheme>(detail::signature_scheme));
+    }
+
+    // ChaCha20-Poly1305 and AES-128-GCM (#50), both with SHA-256.
+    static constexpr bool supported_suite(cipher_suite s) noexcept {
+        return s == cipher_suite::chacha20_poly1305_sha256 || s == cipher_suite::aes_128_gcm_sha256;
     }
 
     // Fixes the role; a client queues its ClientHello. Repeating the same role is accepted.
@@ -398,7 +403,7 @@ public:
         return handshake_complete() ? protocol_version::tls1_3 : protocol_version::none;
     }
     cipher_suite negotiated_cipher_suite() const noexcept {
-        return handshake_complete() ? static_cast<cipher_suite>(detail::suite) : cipher_suite::none;
+        return handshake_complete() ? static_cast<cipher_suite>(suite_) : cipher_suite::none;
     }
     named_group negotiated_group() const noexcept {
         return handshake_complete() ? static_cast<named_group>(detail::group) : named_group::none;
@@ -648,6 +653,19 @@ private:
         const bool retry = state_ == state::wait_second_hello;
         detail::client_hello hello;
         if (auto e = detail::parse_client_hello(message, retry, hello); e != detail::no_error) return fail(e);
+        // The suite (#50): this server's order (the configured one, else ChaCha20-Poly1305 first),
+        // the first the client offers; a second ClientHello repeats the first one's suites.
+        if (!retry) {
+            suite_ = 0;
+            for (const auto s : suite_preference())
+                if (detail::contains(hello.suites, 2, static_cast<unsigned>(s)) == 1) {
+                    suite_ = static_cast<unsigned>(s);
+                    break;
+                }
+            if (suite_ == 0) return fail(errc::handshake_failure);
+            read_.use_suite(suite_);
+            write_.use_suite(suite_);
+        }
         if (!retry && hello.early_data) early_skip_ = max_early_data;
         if (!retry && hello.share.empty()) return send_retry(message, hello);
         if (retry) {
@@ -848,7 +866,7 @@ private:
         scratch_.put(0x0303, 2);
         scratch_.append(random);
         scratch_.vector(session, 1);
-        scratch_.put(detail::suite, 2);
+        scratch_.put(suite_, 2);
         scratch_.put(0, 1);
         scratch_.put(extensions, 2);
         scratch_.put(43, 2); // supported_versions: TLS 1.3
@@ -1116,13 +1134,14 @@ private:
         if (modes) extensions += 6;
         if (offer_ != psk_offer::none) extensions += 4 + 2 + 2 + psk_identity_size_ + 4 + binders;
         if (extensions > 0xffff) return false;
+        const auto suites = suite_preference(); // #50
         scratch_.put(1, 1);
-        scratch_.put(2 + 32 + 1 + session_.size() + 2 + 2 + 1 + 1 + 2 + extensions, 3);
+        scratch_.put(2 + 32 + 1 + session_.size() + 2 + 2 * suites.size() + 1 + 1 + 2 + extensions, 3);
         scratch_.put(0x0303, 2);
         scratch_.append(client_random_);
         scratch_.vector(session_, 1); // middlebox compatibility mode (RFC 8446 appendix D.4)
-        scratch_.put(2, 2);
-        scratch_.put(detail::suite, 2);
+        scratch_.put(2 * suites.size(), 2);
+        for (const auto s : suites) scratch_.put(static_cast<unsigned>(s), 2);
         scratch_.put(1, 1);
         scratch_.put(0, 1);
         scratch_.put(extensions, 2);
@@ -1248,8 +1267,14 @@ private:
         // A TLS 1.2 (or older) server answers without supported_versions.
         if (!version || legacy_version != 0x0303) return fail(errc::protocol_version);
         if (unknown) return fail(errc::unsupported_extension);
-        if (!std::ranges::equal(session, session_) || suite != detail::suite || compression != 0)
+        // A suite this client offered; the one of a HelloRetryRequest is kept (RFC 8446 §4.1.4).
+        const auto offered = suite_preference();
+        if (!std::ranges::equal(session, session_) || compression != 0 ||
+            std::ranges::find(offered, static_cast<cipher_suite>(suite)) == offered.end() || (suite_ != 0 && suite != suite_))
             return fail(errc::illegal_parameter);
+        suite_ = suite;
+        read_.use_suite(suite_);
+        write_.use_suite(suite_);
 
         if (retry) {
             // Only x25519 is offered, with its share: the only change a HelloRetryRequest can ask
@@ -1565,6 +1590,30 @@ private:
         state_ = state::established;
     }
 
+    // The suites in this engine's order of preference (#50): the configured ones it supports, else
+    // ChaCha20-Poly1305 (fast without AES instructions) then AES-128-GCM.
+    struct suite_list {
+        std::array<cipher_suite, 2> items{};
+        std::size_t count = 0;
+        const cipher_suite* begin() const noexcept { return items.data(); }
+        const cipher_suite* end() const noexcept { return items.data() + count; }
+        std::size_t size() const noexcept { return count; }
+    };
+    suite_list suite_preference() const noexcept {
+        suite_list list;
+        const auto add = [&](cipher_suite s) {
+            if (list.count != list.items.size() && std::ranges::find(list, s) == list.end()) list.items[list.count++] = s;
+        };
+        if (config_ && !config_->cipher_suites.empty()) {
+            for (const auto s : config_->cipher_suites)
+                if (supported_suite(s)) add(s);
+        } else {
+            add(cipher_suite::chacha20_poly1305_sha256);
+            add(cipher_suite::aes_128_gcm_sha256);
+        }
+        return list;
+    }
+
     // ---- output
 
     void queue(segment s) noexcept { flight_[flight_count_++] = s; }
@@ -1622,6 +1671,7 @@ private:
     std::size_t send_limit() const noexcept { return std::min(peer_limit_, RecordLimit); }
 
     std::shared_ptr<const engine_config> config_;
+    unsigned suite_ = 0; // the negotiated cipher suite (#50)
     state state_ = state::idle;
     tls::role role_ = tls::role::server;
     bool role_chosen_ = false;
