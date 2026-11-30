@@ -12,6 +12,7 @@
 #include "version.hpp"
 
 #include "tls/errc.hpp"
+#include "tls/parameters.hpp"
 #include "tls/trust.hpp"
 
 #if defined(STDNET_LIB_TLS)

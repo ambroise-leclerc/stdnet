@@ -117,6 +117,97 @@ inline X509_STORE* openssl_default_store() noexcept {
     return store;
 }
 
+// OpenSSL's names for the groups this engine can be restricted to (#45); empty if unknown.
+inline std::string_view openssl_group_name(named_group g) noexcept {
+    switch (g) {
+    case named_group::secp256r1: return "P-256";
+    case named_group::secp384r1: return "P-384";
+    case named_group::secp521r1: return "P-521";
+    case named_group::x25519: return "X25519";
+    case named_group::x448: return "X448";
+    case named_group::secp256r1_mlkem768: return "SecP256r1MLKEM768";
+    case named_group::x25519_mlkem768: return "X25519MLKEM768";
+    case named_group::secp384r1_mlkem1024: return "SecP384r1MLKEM1024";
+    default: return {};
+    }
+}
+
+// The negotiated group, from SSL_get_negotiated_group's NID.
+inline named_group openssl_group(int nid) noexcept {
+    switch (nid) {
+    case NID_X9_62_prime256v1: return named_group::secp256r1;
+    case NID_secp384r1: return named_group::secp384r1;
+    case NID_secp521r1: return named_group::secp521r1;
+    case NID_X25519: return named_group::x25519;
+    case NID_X448: return named_group::x448;
+    default: // a group without NID (the hybrid post-quantum ones): its TLS code point
+        return (nid & TLSEXT_nid_unknown) ? static_cast<named_group>(nid & 0xffff) : named_group::none;
+    }
+}
+
+// A colon-separated list of names, or false if a value has no name.
+template <class T, class Name>
+bool openssl_list(const std::vector<T>& values, Name name, std::string& out) {
+    out.clear();
+    for (const auto v : values) {
+        const std::string_view n = name(v);
+        if (n.empty()) return false;
+        if (!out.empty()) out += ':';
+        out += n;
+    }
+    return true;
+}
+
+// Applies the allowed protocols, cipher suites, groups and signature schemes (#45) to an SSL
+// object; false if OpenSSL cannot honour them. With TLS 1.2 allowed, the suites restrict both
+// versions: TLS 1.3 suites (0x13xx) through SSL_set_ciphersuites, TLS 1.2 ones (any other IANA
+// code point, found with SSL_CIPHER_find) through SSL_set_cipher_list; a version left without an
+// allowed suite is disabled, and the configuration fails if no version remains.
+inline bool openssl_restrict(SSL* ssl, const engine_config& c) noexcept {
+    const auto& versions = c.protocols;
+    bool v12 = std::ranges::find(versions, protocol_version::tls1_2) != versions.end();
+    bool v13 = versions.empty() || std::ranges::find(versions, protocol_version::tls1_3) != versions.end();
+    std::string list;
+    try {
+        if (!c.cipher_suites.empty()) {
+            std::string tls13, tls12;
+            for (const auto s : c.cipher_suites) {
+                const auto code = static_cast<unsigned>(s);
+                if ((code >> 8) == 0x13) {
+                    if (name(s).empty()) return false;
+                    if (!tls13.empty()) tls13 += ':';
+                    tls13 += name(s);
+                } else {
+                    const unsigned char bytes[2] = {static_cast<unsigned char>(code >> 8), static_cast<unsigned char>(code)};
+                    const SSL_CIPHER* cipher = SSL_CIPHER_find(ssl, bytes);
+                    if (!cipher) return false; // unknown to this OpenSSL
+                    if (!tls12.empty()) tls12 += ':';
+                    tls12 += SSL_CIPHER_get_name(cipher);
+                }
+            }
+            if (SSL_set_ciphersuites(ssl, tls13.c_str()) != 1) return false; // "" disables TLS 1.3 suites
+            if (tls13.empty()) v13 = false;
+            if (tls12.empty()) v12 = false;
+            else if (v12 && SSL_set_cipher_list(ssl, tls12.c_str()) != 1) return false;
+        }
+        if (!v12 && !v13) return false;
+        if (SSL_set_min_proto_version(ssl, v12 ? TLS1_2_VERSION : TLS1_3_VERSION) != 1 ||
+            SSL_set_max_proto_version(ssl, v13 ? TLS1_3_VERSION : TLS1_2_VERSION) != 1)
+            return false;
+        if (!c.groups.empty()) {
+            if (!openssl_list(c.groups, &openssl_group_name, list) || SSL_set1_groups_list(ssl, list.c_str()) != 1) return false;
+        }
+        if (!c.signature_algorithms.empty()) {
+            if (!openssl_list(c.signature_algorithms, [](tls::signature_scheme s) { return name(s); }, list) ||
+                SSL_set1_sigalgs_list(ssl, list.c_str()) != 1)
+                return false;
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace detail
 
 class openssl_engine {
@@ -133,6 +224,23 @@ public:
     }
 
     // A pin, a trust-verification sender, or a name to validate with the Web PKI.
+    // TLS 1.3 and 1.2; the suites, groups and signature schemes OpenSSL names (#45). A group or a
+    // scheme this OpenSSL build lacks (ML-KEM before 3.5) fails at set_role.
+    // Probed on a throwaway SSL object, so that what this OpenSSL build lacks (a group, a scheme,
+    // a suite) is found by select(), before connecting.
+    static bool supports(const engine_config& c) noexcept {
+        const auto known_version = [](protocol_version v) { return v == protocol_version::tls1_2 || v == protocol_version::tls1_3; };
+        if (!c.protocols.empty() && !std::ranges::any_of(c.protocols, known_version)) return false;
+        if (c.protocols.empty() && c.cipher_suites.empty() && c.groups.empty() && c.signature_algorithms.empty()) return true;
+        SSL_CTX* ctx = SSL_CTX_new(TLS_method());
+        SSL* ssl = ctx ? SSL_new(ctx) : nullptr;
+        const bool ok = ssl && detail::openssl_restrict(ssl, c);
+        if (ssl) SSL_free(ssl);
+        if (ctx) SSL_CTX_free(ctx);
+        ERR_clear_error();
+        return ok;
+    }
+
     static bool can_authenticate_server(const engine_config& c) noexcept {
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || !detail::web_pki_name(c.server_name).empty();
     }
@@ -144,6 +252,7 @@ public:
         state_ = state::handshake;
         if (r == tls::role::server && (!config_ || !config_->identity)) return fail(errc::no_local_identity), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
+        if (!supports(*config_)) return fail(errc::unsupported_parameters), true;
         if (!setup()) {
             if (state_ != state::failed) fail(errc::internal_error);
             return true;
@@ -250,6 +359,20 @@ public:
     }
     bool close_sent() const noexcept { return close_written_ && out_begin_ == out_end_ && (!wbio_ || BIO_ctrl_pending(wbio_) == 0); }
 
+    protocol_version negotiated_version() const noexcept {
+        if (!handshake_complete()) return protocol_version::none;
+        return static_cast<protocol_version>(SSL_version(ssl_));
+    }
+    cipher_suite negotiated_cipher_suite() const noexcept {
+        if (!handshake_complete()) return cipher_suite::none;
+        const SSL_CIPHER* c = SSL_get_current_cipher(ssl_);
+        return c ? static_cast<cipher_suite>(SSL_CIPHER_get_protocol_id(c)) : cipher_suite::none;
+    }
+    named_group negotiated_group() const noexcept {
+        if (!handshake_complete()) return named_group::none;
+        return detail::openssl_group(SSL_get_negotiated_group(ssl_));
+    }
+
     SSL* native_handle() const noexcept { return ssl_; }
 
 private:
@@ -286,12 +409,14 @@ private:
         ERR_clear_error();
         ctx_ = SSL_CTX_new(TLS_method());
         if (!ctx_) return false;
-        SSL_CTX_set_min_proto_version(ctx_, TLS1_3_VERSION);
-        SSL_CTX_set_max_proto_version(ctx_, TLS1_3_VERSION);
+        // TLS 1.3 only, unless TLS 1.2 is allowed explicitly (#45): set on the SSL object below.
+        SSL_CTX_set_options(ctx_, SSL_OP_NO_RENEGOTIATION); // TLS 1.2: no renegotiation
         SSL_CTX_set_session_cache_mode(ctx_, SSL_SESS_CACHE_OFF);
         SSL_CTX_set_num_tickets(ctx_, 0); // no resumption
         ssl_ = SSL_new(ctx_);
         if (!ssl_) return false;
+        if (!detail::openssl_restrict(ssl_, *config_)) return fail(errc::unsupported_parameters), false;
+        ERR_clear_error();
         rbio_ = BIO_new(BIO_s_mem());
         wbio_ = BIO_new(BIO_s_mem());
         if (!rbio_ || !wbio_) {

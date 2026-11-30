@@ -100,6 +100,72 @@ public:
     }
 
     // A pin, a trust-verification sender, or trust anchors and a name for the Web PKI.
+    // TLS 1.3 (TLS 1.2 is not offered by this engine: its trust decision follows the TLS 1.3
+    // handshake states); the TLS 1.3 suites, the groups and the signature schemes mbedTLS 3.6
+    // implements (#45).
+    static bool supports(const engine_config& c) noexcept {
+        // What this mbedTLS build implements (#45): a suite it knows, a group whose curve is
+        // compiled in, a scheme whose algorithm and hash are.
+        const auto suite = [](cipher_suite s) {
+            const auto v = static_cast<int>(s);
+            return v >= 0x1301 && v <= 0x1305 && mbedtls_ssl_ciphersuite_from_id(v) != nullptr;
+        };
+        const auto group = [](named_group g) {
+            switch (g) {
+#if defined(MBEDTLS_ECP_HAVE_SECP256R1) || defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
+            case named_group::secp256r1: return true;
+#endif
+#if defined(MBEDTLS_ECP_HAVE_SECP384R1) || defined(MBEDTLS_ECP_DP_SECP384R1_ENABLED)
+            case named_group::secp384r1: return true;
+#endif
+#if defined(MBEDTLS_ECP_HAVE_SECP521R1) || defined(MBEDTLS_ECP_DP_SECP521R1_ENABLED)
+            case named_group::secp521r1: return true;
+#endif
+#if defined(MBEDTLS_ECP_HAVE_CURVE25519) || defined(MBEDTLS_ECP_DP_CURVE25519_ENABLED)
+            case named_group::x25519: return true;
+#endif
+#if defined(MBEDTLS_ECP_HAVE_CURVE448) || defined(MBEDTLS_ECP_DP_CURVE448_ENABLED)
+            case named_group::x448: return true;
+#endif
+            default: return false;
+            }
+        };
+        const auto scheme = [](signature_scheme s) {
+            switch (s) {
+#if defined(MBEDTLS_PK_CAN_ECDSA_SOME) || defined(MBEDTLS_ECDSA_C)
+            case signature_scheme::ecdsa_secp256r1_sha256: return true;
+#if defined(MBEDTLS_MD_CAN_SHA384) || defined(MBEDTLS_SHA384_C)
+            case signature_scheme::ecdsa_secp384r1_sha384: return true;
+#endif
+#if defined(MBEDTLS_MD_CAN_SHA512) || defined(MBEDTLS_SHA512_C)
+            case signature_scheme::ecdsa_secp521r1_sha512: return true;
+#endif
+#endif
+#if defined(MBEDTLS_RSA_C) && defined(MBEDTLS_PKCS1_V21)
+            case signature_scheme::rsa_pss_rsae_sha256: return true;
+#if defined(MBEDTLS_MD_CAN_SHA384) || defined(MBEDTLS_SHA384_C)
+            case signature_scheme::rsa_pss_rsae_sha384: return true;
+#endif
+#if defined(MBEDTLS_MD_CAN_SHA512) || defined(MBEDTLS_SHA512_C)
+            case signature_scheme::rsa_pss_rsae_sha512: return true;
+#endif
+#endif
+#if defined(MBEDTLS_RSA_C) && defined(MBEDTLS_PKCS1_V15)
+            case signature_scheme::rsa_pkcs1_sha256: return true;
+#if defined(MBEDTLS_MD_CAN_SHA384) || defined(MBEDTLS_SHA384_C)
+            case signature_scheme::rsa_pkcs1_sha384: return true;
+#endif
+#if defined(MBEDTLS_MD_CAN_SHA512) || defined(MBEDTLS_SHA512_C)
+            case signature_scheme::rsa_pkcs1_sha512: return true;
+#endif
+#endif
+            default: return false;
+            }
+        };
+        return detail::allows(c.protocols, protocol_version::tls1_3) && std::ranges::all_of(c.cipher_suites, suite) &&
+               std::ranges::all_of(c.groups, group) && std::ranges::all_of(c.signature_algorithms, scheme);
+    }
+
     static bool can_authenticate_server(const engine_config& c) noexcept {
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) ||
                (!c.trust_anchors.empty() && !detail::web_pki_name(c.server_name).empty());
@@ -112,6 +178,7 @@ public:
         state_ = state::handshake;
         if (r == tls::role::server && (!config_ || !config_->identity)) return fail(errc::no_local_identity), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
+        if (!supports(*config_)) return fail(errc::unsupported_parameters), true;
         if (const int e = setup(); e != 0) {
             if (state_ != state::failed) fail(e == MBEDTLS_ERR_SSL_NO_RNG ? errc::entropy_unavailable : errc::internal_error);
             return true;
@@ -220,6 +287,14 @@ public:
     std::string_view alpn() const noexcept { return alpn_; }
     tls::role role() const noexcept { return role_; }
     std::span<const std::span<const std::byte>> peer_certificates() const noexcept { return chain_; }
+    protocol_version negotiated_version() const noexcept {
+        return handshake_complete() ? static_cast<protocol_version>(mbedtls_ssl_get_version_number(&ssl_)) : protocol_version::none;
+    }
+    cipher_suite negotiated_cipher_suite() const noexcept {
+        return handshake_complete() ? static_cast<cipher_suite>(mbedtls_ssl_get_ciphersuite_id_from_ssl(&ssl_)) : cipher_suite::none;
+    }
+    // mbedTLS 3.6 has no public accessor for the negotiated group.
+    named_group negotiated_group() const noexcept { return named_group::none; }
     bool wants_input() const noexcept {
         return ready_ && state_ != state::failed && state_ != state::wait_trust && !eof_ && app_begin_ == app_end_ &&
                !peer_closed_ && in_end_ - in_begin_ != in_->size();
@@ -269,6 +344,21 @@ private:
         mbedtls_ssl_conf_min_tls_version(&conf_, MBEDTLS_SSL_VERSION_TLS1_3);
         mbedtls_ssl_conf_max_tls_version(&conf_, MBEDTLS_SSL_VERSION_TLS1_3);
         mbedtls_ssl_conf_tls13_key_exchange_modes(&conf_, MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_EPHEMERAL);
+        // The allowed suites, groups and signature schemes (#45): zero-terminated lists that must
+        // outlive the configuration.
+        try {
+            for (const auto s : config_->cipher_suites) suites_.push_back(static_cast<int>(s));
+            for (const auto g : config_->groups) groups_.push_back(static_cast<std::uint16_t>(g));
+            for (const auto a : config_->signature_algorithms) signatures_.push_back(static_cast<std::uint16_t>(a));
+            suites_.push_back(0);
+            groups_.push_back(0);     // MBEDTLS_SSL_IANA_TLS_GROUP_NONE
+            signatures_.push_back(0); // MBEDTLS_TLS1_3_SIG_NONE
+        } catch (...) {
+            return MBEDTLS_ERR_SSL_ALLOC_FAILED;
+        }
+        if (!config_->cipher_suites.empty()) mbedtls_ssl_conf_ciphersuites(&conf_, suites_.data());
+        if (!config_->groups.empty()) mbedtls_ssl_conf_groups(&conf_, groups_.data());
+        if (!config_->signature_algorithms.empty()) mbedtls_ssl_conf_sig_algs(&conf_, signatures_.data());
         mbedtls_ssl_conf_rng(&conf_, &mbedtls_engine::random, this);
         if (!config_->alpn.empty()) {
             try {
@@ -471,6 +561,8 @@ private:
     mbedtls_x509_crt own_chain_, anchors_;
     mbedtls_pk_context own_key_;
     std::vector<const char*> alpn_list_;
+    std::vector<int> suites_;
+    std::vector<std::uint16_t> groups_, signatures_;
     std::string host_;
     std::unique_ptr<input_buffer> in_;
     std::unique_ptr<plaintext_buffer> plain_;

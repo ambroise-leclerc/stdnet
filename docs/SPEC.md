@@ -116,6 +116,7 @@ namespace std::net {
     class openssl_engine;            // <stdnet/tls/openssl.hpp>, OpenSSL 3
     class mbedtls_engine;            // <stdnet/tls/mbedtls.hpp>, mbedTLS 3.6
     class schannel_engine;           // <stdnet/tls/schannel.hpp>, Windows, client role
+    enum class protocol_version, cipher_suite, named_group, signature_scheme; // IANA code points (#45)
     using default_engine = /* the engine selected by STDNET_TLS_ENGINE */;
   }
 
@@ -318,8 +319,11 @@ verification cannot authenticate the server with the built-in engine: `initiate`
 `tls::errc::no_trust_policy` before connecting (secure by default). The OpenSSL and mbedTLS
 engines then validate the server with the Web PKI (the server's name, the system's trust store or
 `trust_anchors`); without a name to check, they fail the same way.
-The remaining RFC 9622 parameters (groups, cipher suites, signature algorithms, session cache,
-PSK) and the identity-challenge callback are planned (§10).
+The remaining RFC 9622 parameters (session cache,
+PSK) and the identity-challenge callback are planned (§10). `allowed_protocols`, `cipher_suites`,
+`groups` and `signature_algorithms` (#45) restrict the handshake; one the engine cannot honour is
+`error::not_supported` (from `select()`, so `initiate` and `listen` too); `connection` reports
+`negotiated_version()`, `negotiated_cipher_suite()` and `negotiated_group()`.
 Details, profile and limits: [TLS.md](TLS.md).
 
 ### 9.2 Endpoints and preconnection
@@ -392,7 +396,7 @@ standard TLS or a platform library: user code of §9.1 does not change with the 
 4. **TLS and QUIC** behind `security_parameters`; certificate and trust callbacks as senders.
    *Started* (#33): TLS 1.3 server through `listen` and `tls::stream`, client through `initiate`
    and `tls::stream` with pinned certificates, the trust-verification sender, and Web PKI with the
-   OpenSSL and mbedTLS engines; the remaining RFC 9622 parameters (groups, suites, session cache,
+   OpenSSL and mbedTLS engines; the remaining RFC 9622 parameters (session cache,
    PSK), client certificates and the identity-challenge callback are next ([TLS.md](TLS.md)).
 5. **Framers / message contexts** (TAPS) for message-oriented protocols over streams.
 6. **Completion-based backends** (io_uring, IOCP). The operation model (perform on readiness)

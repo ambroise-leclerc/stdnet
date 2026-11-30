@@ -1236,6 +1236,10 @@ TEST("taps: initiate with security connects to a secure listener and authenticat
         REQUIRE(accepted.out.value);
         auto& s = std::get<0>(*accepted.out.value);
         CHECK(s.secure() && s.alpn() == "http/1.1");
+        // What was negotiated (#45), on both sides of the TAPS connection.
+        CHECK(c.negotiated_version() == tls::protocol_version::tls1_3 && s.negotiated_version() == tls::protocol_version::tls1_3);
+        CHECK(c.negotiated_cipher_suite() != tls::cipher_suite::none);
+        CHECK(c.negotiated_cipher_suite() == s.negotiated_cipher_suite());
 
         char buf[16] = {};
         test::running receive(stdnet::async_receive(s, stdnet::buffer(buf)));
@@ -1272,6 +1276,31 @@ TEST("taps: initiate with security connects to a secure listener and authenticat
         test::running accepted(stdnet::async_accept(l));
         auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(), stdnet::preconnection(remote, {}, sp)));
         CHECK(r.value.has_value() && asked == 1);
+        REQUIRE(test::drive_until(ctx, [&] { return accepted.out.done; }));
+    }
+    {
+        // Restrictions the engine cannot honour (#45): not_supported before connecting.
+        auto sp = stdnet::security_parameters{}.pinned_server_certificate({pin}).signature_algorithms(
+            {static_cast<tls::signature_scheme>(0xfefe)}); // a scheme no engine knows
+        std::error_code ec;
+        CHECK(!stdnet::preconnection(remote, {}, sp).select(ec) && ec == stdnet::error::not_supported);
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(), stdnet::preconnection(remote, {}, sp)));
+        CHECK(r.error && *r.error == stdnet::error::not_supported);
+        auto listening_sp = stdnet::security_parameters{}.local_identity(test_identity()).signature_algorithms(
+            {static_cast<tls::signature_scheme>(0xfefe)});
+        stdnet::listener refused(ctx, stdnet::preconnection(stdnet::local_endpoint().with_address(stdnet::ip::address_v4::loopback()),
+                                                            {}, listening_sp),
+                                 ec);
+        CHECK(ec == stdnet::error::not_supported);
+    }
+    {
+        // Restrictions it honours: the TLS 1.3 suite every engine of the TAPS layer has.
+        auto sp = stdnet::security_parameters{}.pinned_server_certificate({pin}).allowed_protocols(
+            {tls::protocol_version::tls1_3});
+        test::running accepted(stdnet::async_accept(l));
+        auto r = test::run(ctx, stdnet::initiate(ctx.get_scheduler(), stdnet::preconnection(remote, {}, sp)));
+        REQUIRE(r.value.has_value());
+        CHECK(std::get<0>(*r.value).negotiated_version() == tls::protocol_version::tls1_3);
         REQUIRE(test::drive_until(ctx, [&] { return accepted.out.done; }));
     }
     // The listener's internal operations complete on the context: run it once the listener is gone.

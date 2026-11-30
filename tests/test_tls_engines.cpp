@@ -166,6 +166,13 @@ void handshake_data_close() {
     pump(client, server);
     REQUIRE(client.handshake_complete() && server.handshake_complete());
     CHECK(client.alpn() == "http/1.1" && server.alpn() == "http/1.1"); // the server's order wins
+    // What was negotiated (#45): TLS 1.3, the same suite on both sides, a group (when known).
+    CHECK(client.negotiated_version() == tls::protocol_version::tls1_3);
+    CHECK(server.negotiated_version() == tls::protocol_version::tls1_3);
+    CHECK(client.negotiated_cipher_suite() != tls::cipher_suite::none);
+    CHECK(client.negotiated_cipher_suite() == server.negotiated_cipher_suite());
+    if (client.negotiated_group() != tls::named_group::none && server.negotiated_group() != tls::named_group::none)
+        CHECK(client.negotiated_group() == server.negotiated_group());
     REQUIRE(client.peer_certificates().size() == 1);
     const auto identity = tls::credentials::from_pem(read_file(fixtures + "/cert.pem"), read_file(fixtures + "/key.pem"));
     CHECK(std::ranges::equal(client.peer_certificates()[0], identity.leaf_certificate()));
@@ -252,6 +259,32 @@ void fragmented() {
     pump_bytewise(client, server);
     CHECK(receive_text(client) == "world");
     CHECK(!client.failed() && !server.failed());
+}
+
+// Both sides restricted to what every engine of the pair honours (#45): the handshake uses it.
+template <class C, class S>
+void restricted() {
+    const auto restrict = [](tls::engine_config& c) {
+        c.protocols = {tls::protocol_version::tls1_3};
+        c.cipher_suites = {tls::cipher_suite::chacha20_poly1305_sha256};
+        c.groups = {tls::named_group::x25519};
+        c.signature_algorithms = {tls::signature_scheme::ecdsa_secp256r1_sha256};
+    };
+    auto cc = client_config();
+    auto sc = server_config();
+    restrict(*cc);
+    restrict(*sc);
+    if (!C::supports(*cc) || !S::supports(*sc)) return; // an engine that refuses restrictions (Schannel)
+    C client(cc);
+    S server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(client.negotiated_cipher_suite() == tls::cipher_suite::chacha20_poly1305_sha256);
+    CHECK(server.negotiated_cipher_suite() == tls::cipher_suite::chacha20_poly1305_sha256);
+    if (client.negotiated_group() != tls::named_group::none) CHECK(client.negotiated_group() == tls::named_group::x25519);
+    CHECK(transfer(client, server, "restricted") == "restricted");
 }
 
 template <class C, class S>
@@ -376,6 +409,7 @@ bool engine_pair(const char* label) {
     add("handshake, ALPN, data both ways and close_notify", &handshake_data_close<C, S>);
     add("the end of the transport without close_notify is a truncation", &truncation<C, S>);
     add("the handshake and the data delivered one byte at a time", &fragmented<C, S>);
+    add("allowed protocols, suites, groups and signature schemes honoured (#45)", &restricted<C, S>);
     add("records committed without draining the output: back pressure, nothing lost", &back_pressure<C, S>);
     add("a pin that does not match is unknown_ca", &wrong_pin<C, S>);
     add("no common ALPN protocol", &no_common_alpn<C, S>);
@@ -387,6 +421,27 @@ bool engine_pair(const char* label) {
 
 STDNET_ENGINE_PAIR(tls::builtin_engine, tls::builtin_engine, "builtin -> builtin")
 TEST("tls engines builtin: no trust policy without a pin or a verifier") { no_trust_policy<tls::builtin_engine>(); }
+TEST("tls engines builtin: restrictions it cannot honour are refused (#45)") {
+    const auto refused = [](auto&& set) {
+        auto c = client_config();
+        set(*c);
+        CHECK(!tls::builtin_engine::supports(*c));
+        tls::builtin_engine client(c);
+        CHECK(client.set_role(tls::role::client));
+        CHECK(client.failed() && client.error() == tls::errc::unsupported_parameters);
+        CHECK(drain(client).empty()); // nothing sent
+    };
+    refused([](tls::engine_config& c) { c.protocols = {tls::protocol_version::tls1_2}; });
+    refused([](tls::engine_config& c) { c.cipher_suites = {tls::cipher_suite::aes_256_gcm_sha384}; });
+    refused([](tls::engine_config& c) { c.groups = {tls::named_group::secp384r1}; });
+    refused([](tls::engine_config& c) { c.signature_algorithms = {tls::signature_scheme::ed25519}; });
+    auto ok = client_config();
+    ok->protocols = {tls::protocol_version::tls1_2, tls::protocol_version::tls1_3}; // narrowing is fine
+    ok->cipher_suites = {tls::cipher_suite::aes_128_gcm_sha256, tls::cipher_suite::chacha20_poly1305_sha256};
+    CHECK(tls::builtin_engine::supports(*ok));
+    CHECK(tls::name(tls::cipher_suite::chacha20_poly1305_sha256) == "TLS_CHACHA20_POLY1305_SHA256");
+    CHECK(tls::name(tls::named_group::x25519) == "x25519");
+}
 
 #if defined(STDNET_TEST_OPENSSL)
 // A KeyUpdate(update_requested) from an OpenSSL server, delivered one byte at a time: the client
@@ -416,6 +471,84 @@ STDNET_ENGINE_PAIR(tls::openssl_engine, tls::builtin_engine, "openssl -> builtin
 TEST("tls engines openssl: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::openssl_engine>(); }
 TEST("tls engines openssl -> builtin: Web PKI with trust anchors and the server's name") { web_pki<tls::openssl_engine, tls::builtin_engine>(); }
 TEST("tls engines builtin -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::builtin_engine>(); }
+TEST("tls engines openssl -> openssl: TLS 1.2 when both allow only it, suites and groups as restricted (#45)") {
+    auto cc = client_config({"http/1.1"});
+    auto sc = server_config({"http/1.1"});
+    for (auto* c : {cc.get(), sc.get()}) {
+        c->protocols = {tls::protocol_version::tls1_2};
+        c->groups = {tls::named_group::secp256r1};
+    }
+    tls::openssl_engine client(cc);
+    tls::openssl_engine server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(client.negotiated_version() == tls::protocol_version::tls1_2);
+    CHECK(client.negotiated_group() == tls::named_group::secp256r1);
+    CHECK(client.alpn() == "http/1.1");
+    CHECK(transfer(client, server, "twelve") == "twelve");
+    CHECK(transfer(server, client, "back") == "back");
+}
+TEST("tls engines openssl -> openssl: with TLS 1.2 allowed, the suites restrict TLS 1.2 too (#45)") {
+    constexpr auto ecdhe_ecdsa_aes128_gcm = static_cast<tls::cipher_suite>(0xc02b); // a TLS 1.2 suite
+    auto cc = client_config();
+    auto sc = server_config();
+    cc->protocols = sc->protocols = {tls::protocol_version::tls1_3, tls::protocol_version::tls1_2};
+    cc->cipher_suites = {ecdhe_ecdsa_aes128_gcm}; // no TLS 1.3 suite: TLS 1.3 is disabled
+    REQUIRE(tls::openssl_engine::supports(*cc));
+    tls::openssl_engine client(cc);
+    tls::openssl_engine server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(client.negotiated_version() == tls::protocol_version::tls1_2);
+    CHECK(client.negotiated_cipher_suite() == ecdhe_ecdsa_aes128_gcm);
+    // A TLS 1.2 suite that is not allowed is not negotiated: AES-256 only against AES-128 only.
+    auto other = server_config();
+    other->protocols = {tls::protocol_version::tls1_2};
+    other->cipher_suites = {static_cast<tls::cipher_suite>(0xc02c)};
+    tls::openssl_engine client2(cc);
+    tls::openssl_engine server2(other);
+    client2.set_role(tls::role::client);
+    server2.set_role(tls::role::server);
+    pump(client2, server2);
+    CHECK(client2.failed() && server2.failed());
+    // Unknown to OpenSSL, or a TLS 1.2 suite while only TLS 1.3 is allowed: refused by supports().
+    auto unknown = client_config();
+    unknown->cipher_suites = {static_cast<tls::cipher_suite>(0xfefe)};
+    CHECK(!tls::openssl_engine::supports(*unknown));
+    auto only13 = client_config();
+    only13->cipher_suites = {ecdhe_ecdsa_aes128_gcm};
+    CHECK(!tls::openssl_engine::supports(*only13));
+    auto group = client_config();
+    group->groups = {static_cast<tls::named_group>(0xfefe)};
+    CHECK(!tls::openssl_engine::supports(*group));
+}
+TEST("tls engines openssl -> openssl: suites with nothing in common fail the handshake (#45)") {
+    auto cc = client_config();
+    auto sc = server_config();
+    cc->cipher_suites = {tls::cipher_suite::aes_128_gcm_sha256};
+    sc->cipher_suites = {tls::cipher_suite::aes_256_gcm_sha384};
+    tls::openssl_engine client(cc);
+    tls::openssl_engine server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(client.failed() && server.failed());
+    CHECK(server.error() == tls::errc::handshake_failure);
+}
+TEST("tls engines builtin -> openssl: a server restricted to what the built-in client lacks (#45)") {
+    auto sc = server_config();
+    sc->cipher_suites = {tls::cipher_suite::aes_128_gcm_sha256};
+    tls::builtin_engine client(client_config());
+    tls::openssl_engine server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(client.failed() && client.error() == tls::errc::handshake_failure);
+}
 TEST("tls engines openssl -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::openssl_engine>(); }
 TEST("tls engines openssl: the system trust store is the default") { system_store_default<tls::openssl_engine, tls::builtin_engine>(); }
 #endif
@@ -441,6 +574,16 @@ STDNET_ENGINE_PAIR(tls::mbedtls_engine, tls::openssl_engine, "mbedtls -> openssl
 // Schannel: client role only (#43). Schannel offers AES-GCM suites only, which the built-in engine
 // does not have yet (#50): its server is OpenSSL's here.
 TEST("tls engines schannel: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::schannel_engine>(); }
+TEST("tls engines schannel: suites, groups and signature schemes cannot be restricted (#45)") {
+    auto c = client_config();
+    c->protocols = {tls::protocol_version::tls1_2, tls::protocol_version::tls1_3};
+    CHECK(tls::schannel_engine::supports(*c));
+    c->cipher_suites = {tls::cipher_suite::aes_128_gcm_sha256};
+    CHECK(!tls::schannel_engine::supports(*c));
+    tls::schannel_engine client(c);
+    CHECK(client.set_role(tls::role::client));
+    CHECK(client.failed() && client.error() == tls::errc::unsupported_parameters);
+}
 TEST("tls engines schannel: the server role is not supported") {
     tls::schannel_engine server(server_config());
     CHECK(!server.set_role(tls::role::server));
@@ -451,6 +594,20 @@ STDNET_ENGINE_PAIR(tls::schannel_engine, tls::openssl_engine, "schannel -> opens
 TEST("tls engines schannel -> openssl: Web PKI with trust anchors and the server's name") { web_pki<tls::schannel_engine, tls::openssl_engine>(); }
 TEST("tls engines schannel: the system trust store is the default") { system_store_default<tls::schannel_engine, tls::openssl_engine>(); }
 TEST("tls engines schannel -> openssl: a KeyUpdate delivered one byte at a time") { key_update_from_openssl<tls::schannel_engine>(); }
+TEST("tls engines schannel -> openssl: TLS 1.2 when both allow only it (#45)") {
+    auto cc = client_config();
+    auto sc = server_config();
+    cc->protocols = sc->protocols = {tls::protocol_version::tls1_2};
+    tls::schannel_engine client(cc);
+    tls::openssl_engine server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(client.negotiated_version() == tls::protocol_version::tls1_2);
+    CHECK(client.negotiated_cipher_suite() == server.negotiated_cipher_suite());
+    CHECK(transfer(client, server, "twelve") == "twelve");
+}
 #endif
 #endif
 
