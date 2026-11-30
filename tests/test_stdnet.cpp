@@ -617,6 +617,49 @@ TEST("preconnection: a stop request during the race stops every attempt (#44)") 
     CHECK(r.out.stopped || (r.out.error && *r.out.error == std::errc::connection_refused));
 }
 
+TEST("preconnection: initiate with a receiver that has no stop token (#44)") {
+    net::io_context ctx;
+    tcp::acceptor good(ctx, tcp::endpoint(net::ip::address_v4::loopback(), 0));
+    struct plain_receiver { // ex::env<>: an unstoppable token
+        using receiver_concept = ex::receiver_t;
+        int* state;
+        void set_value(net::connection) && noexcept { *state = 1; }
+        void set_error(std::error_code) && noexcept { *state = 2; }
+        void set_stopped() && noexcept { *state = 3; }
+        ex::env<> get_env() const noexcept { return {}; }
+    };
+    int state = 0;
+    auto op = ex::connect(net::initiate(ctx.get_scheduler(),
+                                        net::preconnection(net::remote_endpoint()
+                                                               .with_address(net::ip::address_v4::loopback())
+                                                               .with_port(good.local_endpoint().port()),
+                                                           {}, net::security_parameters::disabled())),
+                          plain_receiver{&state});
+    ex::start(op);
+    CHECK(test::drive_until(ctx, [&] { return state != 0; }));
+    CHECK(state == 1);
+}
+
+TEST("preconnection: an initiate stopped before it starts completes on the io_context, not inline (#44)") {
+    net::io_context ctx;
+    tcp::acceptor good(ctx, tcp::endpoint(net::ip::address_v4::loopback(), 0));
+    using sender = decltype(net::initiate(ctx.get_scheduler(), net::preconnection(net::remote_endpoint())));
+    using values = test::values_of<sender>;
+    test::outcome<values> out;
+    ex::inplace_stop_source stop;
+    stop.request_stop();
+    auto op = ex::connect(net::initiate(ctx.get_scheduler(),
+                                        net::preconnection(net::remote_endpoint()
+                                                               .with_address(net::ip::address_v4::loopback())
+                                                               .with_port(good.local_endpoint().port()),
+                                                           {}, net::security_parameters::disabled())),
+                          test::receiver<values>{&out, stop.get_token()});
+    ex::start(op);
+    CHECK(!out.done); // not from start()
+    CHECK(test::drive_until(ctx, [&] { return out.done; }));
+    CHECK(out.stopped);
+}
+
 TEST("preconnection: the families of the resolved addresses are interleaved (#44, RFC 8305 section 4)") {
     using impl = net::detail::initiate_impl<tcp, test::receiver<std::tuple<net::connection>>>;
     const auto v6 = [](unsigned char last) {
