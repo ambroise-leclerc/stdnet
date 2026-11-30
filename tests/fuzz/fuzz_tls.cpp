@@ -71,6 +71,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     std::vector<std::vector<d::byte>> chain{std::vector<d::byte>(input.begin(), input.end())};
     std::error_code ec;
     (void)d::make_identity(chain, input, false, ec);
+    // PEM bundles (#41): text with CERTIFICATE blocks anywhere.
+    (void)tls::certificate::all_from_pem(std::string_view(reinterpret_cast<const char*>(data), size), ec);
 
     std::array<std::uint8_t, 64> key{};
     std::copy_n(data, std::min(size, key.size()), key.begin());
