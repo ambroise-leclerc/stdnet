@@ -125,7 +125,31 @@ struct client_hello {
     unsigned share_count = 0;
     unsigned record_size_limit = 0; // RFC 8449, 0 if the extension is absent
     bool early_data = false;
+    // pre_shared_key (RFC 8446 §4.2.11, #46): the identities and the binders, and the offset in
+    // the message of the binders list (its length prefix), where the truncated ClientHello that the
+    // binders sign ends. psk_dhe: psk_key_exchange_modes offers psk_dhe_ke.
+    view psk_identities;
+    view psk_binders;
+    std::size_t binders_offset = 0;
+    unsigned psk_count = 0;
+    bool psk_dhe = false;
 };
+
+// The identity and the binder at `index` of a parsed pre_shared_key extension.
+struct offered_psk {
+    view identity;
+    std::uint32_t obfuscated_age = 0;
+    view binder;
+};
+inline bool psk_at(const client_hello& hello, unsigned index, offered_psk& out) noexcept {
+    reader identities{hello.psk_identities}, binders{hello.psk_binders};
+    for (unsigned i = 0; i <= index; ++i) {
+        out.identity = identities.vector(2);
+        out.obfuscated_age = static_cast<std::uint32_t>(identities.number(4));
+        out.binder = binders.vector(1);
+    }
+    return identities.ok() && binders.ok();
+}
 
 // Parses a ClientHello handshake message (with its 4-byte header). `retry` is true for the
 // second ClientHello after a HelloRetryRequest.
@@ -189,9 +213,12 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
         case 42: // early_data
             result.early_data = true;
             break;
-        case 45: // psk_key_exchange_modes
-            if (extension.vector(1).empty()) return errc::decode_error;
+        case 45: { // psk_key_exchange_modes
+            const auto modes = extension.vector(1);
+            if (modes.empty()) return errc::decode_error;
+            result.psk_dhe = std::ranges::find(modes, byte{1}) != modes.end(); // psk_dhe_ke
             break;
+        }
         case 44: // cookie: never sent by this server
             return errc::illegal_parameter;
         case 28: // record_size_limit (RFC 8449 §4): at least 64; a larger one than 2^14 + 1 is capped
@@ -199,9 +226,23 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
             if (!extension.ok()) return errc::decode_error;
             if (result.record_size_limit < 64) return errc::illegal_parameter;
             break;
-        case 41: // pre_shared_key: must be last; this server always negotiates a full handshake
+        case 41: { // pre_shared_key: must be last (RFC 8446 §4.2.11)
             if (!extensions.empty()) return errc::illegal_parameter;
+            result.psk_identities = extension.vector(2);
+            result.binders_offset = static_cast<std::size_t>(extension.remaining.data() - message.data());
+            result.psk_binders = extension.vector(2);
+            if (!extension.ok() || result.psk_identities.empty() || result.psk_binders.empty()) return errc::decode_error;
+            reader identities{result.psk_identities}, binders{result.psk_binders};
+            while (!identities.empty()) {
+                if (identities.vector(2).empty()) return errc::decode_error;
+                identities.number(4); // obfuscated_ticket_age
+                const auto binder = binders.vector(1);
+                if (!identities.ok() || !binders.ok() || binder.size() < 32) return errc::decode_error;
+                ++result.psk_count;
+            }
+            if (!binders.empty()) return errc::illegal_parameter; // as many binders as identities
             break;
+        }
         case 16: { // application_layer_protocol_negotiation
             result.alpn = extension.vector(2);
             reader protocols{result.alpn};
@@ -214,7 +255,7 @@ inline errc parse_client_hello(view message, bool retry, client_hello& result) n
         default: break;
         }
         if (found < 0) return errc::decode_error;
-        if (kind == 43 || kind == 13 || kind == 10 || kind == 51 || kind == 42 || kind == 45 || kind == 16 || kind == 28)
+        if (kind == 43 || kind == 13 || kind == 10 || kind == 51 || kind == 42 || kind == 45 || kind == 16 || kind == 28 || kind == 41)
             if (!extension.end()) return errc::decode_error;
         if (kind != 51 && kind != 21 && kind != 41 && kind != 42)
             invariant.update(encoded.first(encoded.size() - extensions.remaining.size()));

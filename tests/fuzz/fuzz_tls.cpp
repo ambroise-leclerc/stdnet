@@ -26,6 +26,11 @@ std::shared_ptr<const tls::engine_config> make_config() {
     auto c = std::make_shared<tls::engine_config>();
     c->identity = tls::credentials::from_pem(read(STDNET_FUZZ_FIXTURES "/cert.pem"), read(STDNET_FUZZ_FIXTURES "/key.pem"));
     c->alpn = {"http/1.1"};
+    // The server also accepts an external PSK and tickets (#46): the pre_shared_key parsing, the
+    // binder check and the ticket decryption are reached by the inputs.
+    c->psk = {"fuzz", std::vector<std::byte>(32, std::byte{0x24})};
+    static const tls::session_cache cache;
+    c->sessions = cache.native();
     // Deterministic randomness: the fuzzer must be reproducible.
     c->random = [](std::span<std::byte> out) noexcept {
         std::memset(out.data(), 0x42, out.size());
@@ -40,6 +45,8 @@ std::shared_ptr<const tls::engine_config> make_client_config() {
     ss << f.rdbuf();
     auto c = std::make_shared<tls::engine_config>(*make_config());
     c->identity = {};
+    c->psk = {};        // the deterministic ClientHello of the corpus: no PSK offered,
+    c->sessions = {};   // no psk_key_exchange_modes
     c->server_name = "localhost";
     c->pinned_certificates = {tls::certificate::from_pem(ss.str())};
     c->verify_trust = [](const tls::trust_request&) { return stdnet::ex::just(true); };

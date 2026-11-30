@@ -26,6 +26,8 @@
 #include "engine.hpp"
 
 #include <mbedtls/ssl.h>
+#include <mbedtls/ssl_ticket.h>
+#include <psa/crypto.h>
 #include <mbedtls/version.h>
 #include <mbedtls/x509_crt.h>
 #include <psa/crypto.h>
@@ -71,6 +73,33 @@ inline errc mbedtls_alert(int error, std::uint32_t verify_flags) noexcept {
 inline bool mbedtls_psa_ready() noexcept {
     static const bool ready = psa_crypto_init() == PSA_SUCCESS;
     return ready;
+}
+
+// The ticket keys of a session cache for the mbedTLS servers sharing it (#46): one
+// mbedtls_ssl_ticket_context, used under its own mutex (mbedTLS may be built without threading).
+struct mbedtls_ticket_keys {
+    std::mutex mutex;
+    mbedtls_ssl_ticket_context context;
+    bool ready = false;
+    mbedtls_ticket_keys() { mbedtls_ssl_ticket_init(&context); }
+    ~mbedtls_ticket_keys() { mbedtls_ssl_ticket_free(&context); }
+    static int random(void*, unsigned char* out, std::size_t size) {
+        return psa_generate_random(out, size) == PSA_SUCCESS ? 0 : MBEDTLS_ERR_SSL_NO_RNG;
+    }
+};
+
+inline std::shared_ptr<mbedtls_ticket_keys> mbedtls_tickets(session_store& store) {
+    std::lock_guard lock(store.mutex);
+    auto& slot = store.engine_state[3];
+    if (!slot) {
+        auto keys = std::make_shared<mbedtls_ticket_keys>();
+        if (mbedtls_ssl_ticket_setup(&keys->context, &mbedtls_ticket_keys::random, nullptr, MBEDTLS_CIPHER_AES_256_GCM,
+                                     static_cast<std::uint32_t>(store.lifetime.count())) != 0)
+            return nullptr;
+        keys->ready = true;
+        slot = keys;
+    }
+    return std::static_pointer_cast<mbedtls_ticket_keys>(slot);
 }
 
 } // namespace detail
@@ -168,7 +197,7 @@ public:
 
     static bool can_authenticate_server(const engine_config& c) noexcept {
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) ||
-               (!c.trust_anchors.empty() && !detail::web_pki_name(c.server_name).empty());
+               (!c.trust_anchors.empty() && !detail::web_pki_name(c.server_name).empty()) || static_cast<bool>(c.psk);
     }
 
     bool set_role(tls::role r) noexcept {
@@ -176,7 +205,7 @@ public:
         role_chosen_ = true;
         role_ = r;
         state_ = state::handshake;
-        if (r == tls::role::server && (!config_ || !config_->identity)) return fail(errc::no_local_identity), true;
+        if (r == tls::role::server && (!config_ || (!config_->identity && !config_->psk))) return fail(errc::no_local_identity), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
         if (!supports(*config_)) return fail(errc::unsupported_parameters), true;
         if (const int e = setup(); e != 0) {
@@ -255,7 +284,11 @@ public:
     }
     void commit(std::size_t n) noexcept {
         if (n == 0 || state_ != state::established) return;
-        const int r = mbedtls_ssl_write(&ssl_, reinterpret_cast<const unsigned char*>(plain_->data()), n);
+        int r = mbedtls_ssl_write(&ssl_, reinterpret_cast<const unsigned char*>(plain_->data()), n);
+        if (r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) { // a ticket read on the way (#46)
+            keep_session();
+            r = mbedtls_ssl_write(&ssl_, reinterpret_cast<const unsigned char*>(plain_->data()), n);
+        }
         if (r < 0) return fail_from(r); // write_buffer() left room for the record: never WANT_WRITE
     }
     // Queues close_notify after the data already committed (nothing during a handshake).
@@ -295,6 +328,7 @@ public:
     }
     // mbedTLS 3.6 has no public accessor for the negotiated group.
     named_group negotiated_group() const noexcept { return named_group::none; }
+    bool resumed() const noexcept { return handshake_complete() && resumed_; }
     bool wants_input() const noexcept {
         return ready_ && state_ != state::failed && state_ != state::wait_trust && !eof_ && app_begin_ == app_end_ &&
                !peer_closed_ && in_end_ - in_begin_ != in_->size();
@@ -343,7 +377,35 @@ private:
             return e;
         mbedtls_ssl_conf_min_tls_version(&conf_, MBEDTLS_SSL_VERSION_TLS1_3);
         mbedtls_ssl_conf_max_tls_version(&conf_, MBEDTLS_SSL_VERSION_TLS1_3);
-        mbedtls_ssl_conf_tls13_key_exchange_modes(&conf_, MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_EPHEMERAL);
+        // psk_dhe_ke besides the full handshake when a cache or an external PSK is configured (#46).
+        const bool psk_modes = config_->psk || config_->sessions;
+        mbedtls_ssl_conf_tls13_key_exchange_modes(&conf_, psk_modes ? MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_EPHEMERAL |
+                                                                          MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_PSK_EPHEMERAL
+                                                                    : MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_EPHEMERAL);
+        if (config_->psk) {
+            const auto& psk = config_->psk;
+            if (role_ == tls::role::client) {
+                if (int e = mbedtls_ssl_conf_psk(&conf_, reinterpret_cast<const unsigned char*>(psk.key.data()), psk.key.size(),
+                                                 reinterpret_cast<const unsigned char*>(psk.identity.data()), psk.identity.size()))
+                    return e;
+                offered_ = true;
+            } else {
+                mbedtls_ssl_conf_psk_cb(&conf_, &mbedtls_engine::find_psk, this);
+            }
+        }
+        if (config_->sessions) {
+            if (role_ == tls::role::client) {
+                mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(&conf_, MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
+            } else {
+                try {
+                    tickets_ = detail::mbedtls_tickets(*config_->sessions);
+                } catch (...) {
+                    return MBEDTLS_ERR_SSL_ALLOC_FAILED;
+                }
+                if (!tickets_) return MBEDTLS_ERR_SSL_ALLOC_FAILED;
+                mbedtls_ssl_conf_session_tickets_cb(&conf_, &mbedtls_engine::write_ticket, &mbedtls_engine::parse_ticket, this);
+            }
+        }
         // The allowed suites, groups and signature schemes (#45): zero-terminated lists that must
         // outlive the configuration.
         try {
@@ -370,13 +432,16 @@ private:
             if (int e = mbedtls_ssl_conf_alpn_protocols(&conf_, alpn_list_.data())) return e;
         }
         if (role_ == tls::role::server) {
-            if (int e = use_identity(*config_->identity.native())) {
+            if (int e = config_->identity ? use_identity(*config_->identity.native()) : 0) {
                 fail(errc::invalid_credentials);
                 return e;
             }
             mbedtls_ssl_conf_authmode(&conf_, MBEDTLS_SSL_VERIFY_NONE);
         } else {
-            web_pki_ = config_->pinned_certificates.empty() && !config_->verify_trust;
+            // Web PKI when nothing else authenticates the server; a client with an external PSK and
+            // no anchors or no name relies on the PSK alone (#46): a certificate is then refused.
+            web_pki_ = config_->pinned_certificates.empty() && !config_->verify_trust &&
+                       !(config_->psk && (config_->trust_anchors.empty() || detail::web_pki_name(config_->server_name).empty()));
             if (web_pki_) {
                 for (const auto& anchor : config_->trust_anchors) {
                     const auto der = anchor.der();
@@ -410,6 +475,7 @@ private:
             if (!host_.empty())
                 if (int e = mbedtls_ssl_set_hostname(&ssl_, host_.c_str())) return e;
         }
+        if (role_ == tls::role::client) offer_cached_session();
         mbedtls_ssl_set_bio(&ssl_, this, &mbedtls_engine::send_callback, &mbedtls_engine::receive_callback, nullptr);
         ready_ = true;
         return 0;
@@ -455,7 +521,8 @@ private:
             // asynchronous verification; its handshake state is a private member).
             const bool ask_trust = role_ == tls::role::client && config_->verify_trust;
             while (!mbedtls_ssl_is_handshake_over(&ssl_)) {
-                if (ask_trust && !trusted_ && server_finished_) {
+                // A resumed session or a PSK is authenticated by the key: no sender (#46).
+                if (ask_trust && !trusted_ && server_finished_ && !(offered_ && chain_.empty())) {
                     state_ = state::wait_trust;
                     return;
                 }
@@ -466,10 +533,25 @@ private:
                     blocked_ = true;
                     return;
                 }
+                if (r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) { // a ticket during the handshake (#46)
+                    keep_session();
+                    continue;
+                }
                 if (r != 0) return fail_from(r);
                 if (before == MBEDTLS_SSL_SERVER_FINISHED && ssl_.MBEDTLS_PRIVATE(state) != before) server_finished_ = true;
             }
             if (const char* protocol = mbedtls_ssl_get_alpn_protocol(&ssl_)) alpn_ = protocol;
+            // A client that offered a PSK and saw no certificate resumed (or used the PSK).
+            if (role_ == tls::role::client && offered_ && chain_.empty()) {
+                resumed_ = true;
+                if (!cached_leaf_.empty()) {
+                    try {
+                        chain_der_.assign(1, cached_leaf_);
+                        chain_.assign(1, chain_der_[0]);
+                    } catch (...) {
+                    }
+                }
+            }
             state_ = state::established;
         }
         while (app_begin_ == app_end_ && !peer_closed_ && state_ == state::established) {
@@ -483,7 +565,10 @@ private:
                 blocked_ = true;
                 return;
             }
-            if (r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue; // no resumption
+            if (r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+                keep_session(); // #46
+                continue;
+            }
             if (r == 0 || r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
                 peer_closed_ = true; // close_notify: the authenticated end of the stream
                 return;
@@ -515,6 +600,12 @@ private:
         if (self->web_pki_) return 0; // mbedTLS's own validation decides (flags)
         *flags = 0;                   // no chain validation: pins and the trust-verification sender
         if (depth != 0) return 0;
+        if (self->config_->pinned_certificates.empty() && !self->config_->verify_trust) {
+            // A client with only an external PSK, which the server declined (#46).
+            self->reason_ = errc::no_trust_policy;
+            *flags = MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+            return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+        }
         if (const auto& pins = self->config_->pinned_certificates; !pins.empty()) {
             const auto leaf = detail::certificate_public_key({certificate->raw.p, certificate->raw.len});
             const bool pinned = std::ranges::any_of(pins, [&](const tls::certificate& c) {
@@ -532,6 +623,78 @@ private:
     static int random(void* self_pointer, unsigned char* out, std::size_t size) {
         auto* self = static_cast<mbedtls_engine*>(self_pointer);
         return self->config_->random(std::as_writable_bytes(std::span(out, size))) ? 0 : MBEDTLS_ERR_SSL_NO_RNG;
+    }
+
+    // ---- resumption and external PSK (#46)
+
+    void offer_cached_session() noexcept {
+        if (!config_->sessions || host_.empty()) return;
+        detail::cached_session cached;
+        try {
+            if (!config_->sessions->take(host_, 3, cached)) return;
+        } catch (...) {
+            return;
+        }
+        if (const auto& pins = config_->pinned_certificates; !pins.empty()) {
+            const auto key = std::as_bytes(detail::certificate_public_key(
+                {reinterpret_cast<const detail::byte*>(cached.leaf.data()), cached.leaf.size()}));
+            if (key.empty() || !std::ranges::any_of(pins, [&](const certificate& c) { return std::ranges::equal(c.public_key_info(), key); }))
+                return;
+        }
+        mbedtls_ssl_session session;
+        mbedtls_ssl_session_init(&session);
+        if (mbedtls_ssl_session_load(&session, reinterpret_cast<const unsigned char*>(cached.blob.data()), cached.blob.size()) == 0 &&
+            mbedtls_ssl_set_session(&ssl_, &session) == 0) {
+            offered_ = true;
+            cached_leaf_ = std::move(cached.leaf);
+        }
+        mbedtls_ssl_session_free(&session);
+    }
+
+    // A ticket arrived: the session goes to the cache with the server's certificate.
+    void keep_session() noexcept {
+        if (!config_->sessions || host_.empty()) return;
+        mbedtls_ssl_session session;
+        mbedtls_ssl_session_init(&session);
+        try {
+            if (mbedtls_ssl_get_session(&ssl_, &session) == 0) {
+                std::size_t size = 0;
+                mbedtls_ssl_session_save(&session, nullptr, 0, &size);
+                detail::cached_session s;
+                s.server_name = host_;
+                s.engine = 3;
+                s.blob.resize(size);
+                if (size != 0 && mbedtls_ssl_session_save(&session, reinterpret_cast<unsigned char*>(s.blob.data()), size, &size) == 0) {
+                    if (!chain_der_.empty()) s.leaf = chain_der_.front();
+                    s.expires_ms = detail::now_ms() + static_cast<std::uint64_t>(config_->sessions->lifetime.count()) * 1000;
+                    config_->sessions->put(std::move(s));
+                }
+            }
+        } catch (...) {
+        }
+        mbedtls_ssl_session_free(&session);
+    }
+
+    static int write_ticket(void* self_pointer, const mbedtls_ssl_session* session, unsigned char* start, const unsigned char* end,
+                            std::size_t* size, std::uint32_t* lifetime) {
+        auto* self = static_cast<mbedtls_engine*>(self_pointer);
+        std::lock_guard lock(self->tickets_->mutex);
+        return mbedtls_ssl_ticket_write(&self->tickets_->context, session, start, end, size, lifetime);
+    }
+    static int parse_ticket(void* self_pointer, mbedtls_ssl_session* session, unsigned char* buffer, std::size_t size) {
+        auto* self = static_cast<mbedtls_engine*>(self_pointer);
+        std::lock_guard lock(self->tickets_->mutex);
+        const int r = mbedtls_ssl_ticket_parse(&self->tickets_->context, session, buffer, size);
+        if (r == 0) self->resumed_ = true;
+        return r;
+    }
+    static int find_psk(void* self_pointer, mbedtls_ssl_context* ssl, const unsigned char* identity, std::size_t size) {
+        auto* self = static_cast<mbedtls_engine*>(self_pointer);
+        const auto& psk = self->config_->psk;
+        if (std::string_view(reinterpret_cast<const char*>(identity), size) != psk.identity) return -1;
+        if (mbedtls_ssl_set_hs_psk(ssl, reinterpret_cast<const unsigned char*>(psk.key.data()), psk.key.size()) != 0) return -1;
+        self->resumed_ = true;
+        return 0;
     }
 
     static int send_callback(void* self_pointer, const unsigned char* data, std::size_t size) {
@@ -562,6 +725,9 @@ private:
     mbedtls_pk_context own_key_;
     std::vector<const char*> alpn_list_;
     std::vector<int> suites_;
+    bool resumed_ = false, offered_ = false; // a ticket or an external PSK was used / offered (#46)
+    std::vector<std::byte> cached_leaf_;     // the certificate of the session offered
+    std::shared_ptr<detail::mbedtls_ticket_keys> tickets_;
     std::vector<std::uint16_t> groups_, signatures_;
     std::string host_;
     std::unique_ptr<input_buffer> in_;

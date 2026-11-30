@@ -134,14 +134,15 @@ Handshake messages may span records, up to 16 KiB each (`STDNET_TLS_MAX_HANDSHAK
 may carry several of them.
 
 **Server.** The server's ALPN order wins; an offer with no common protocol gets
-`no_application_protocol`. SNI is ignored. No resumption, no 0-RTT (offered early data is skipped,
-up to 64 KiB), no client certificates.
+`no_application_protocol`. SNI is ignored. With a session cache it issues one ticket per handshake
+and resumes the sessions of its tickets (see [Resumption](#resumption-and-external-psk)); no 0-RTT
+(offered early data is skipped, up to 64 KiB), no client certificates.
 
 **Client.** It offers only the suite, group and signature scheme above, so it talks to servers
 with an ECDSA P-256 certificate that accept ChaCha20-Poly1305 (an RSA-only server fails with
 `handshake_failure`). SNI carries `with_hostname` (or `engine_config::server_name`) unless it is an
 IP literal. A HelloRetryRequest may only add a cookie (x25519 is always offered with its share).
-Session tickets are ignored (no resumption, no 0-RTT). When the server asks for a client
+With a session cache it keeps the tickets and resumes (no 0-RTT). When the server asks for a client
 certificate, the client answers with none. The server's chain is accepted up to 16 certificates
 in a 16 KiB Certificate message.
 
@@ -235,8 +236,8 @@ server reports as `bad_record_mac`). A Web PKI failure is `unknown_ca` (no path 
 `tls::openssl_engine` (OpenSSL 3.0 or later; `STDNET_TLS_ENGINE=openssl` links `OpenSSL::SSL`):
 memory BIOs between OpenSSL and the adaptors, TLS 1.3 only, every suite and group OpenSSL enables
 (AES-GCM, ChaCha20-Poly1305; X25519, P-256, the hybrid post-quantum groups), RSA and ECDSA server
-certificates. Server credentials are the same `tls::credentials` (an ECDSA P-256 chain). No session
-resumption, no tickets. `engine_config::random` is not used (OpenSSL has its own generator). The
+certificates. Server credentials are the same `tls::credentials` (an ECDSA P-256 chain). Resumption
+and external PSKs as below (OpenSSL's own session cache is not used). `engine_config::random` is not used (OpenSSL has its own generator). The
 system trust store is loaded once per process (see [Trust stores](#trust-stores)). Each
 connection allocates OpenSSL objects and four 16 KiB staging buffers. Built and tested on Linux,
 on Windows with MSVC (vcpkg's OpenSSL, static and as DLLs) and on macOS (Homebrew's, static).
@@ -302,6 +303,48 @@ It is tested on Linux with the distribution's mbedTLS (every engine against ever
 TAPS layer against OpenSSL). On ESP32 it is the path to ESP-TLS and its hardware AES, SHA and
 ECC; its footprint there, and on an RP2040, still has to be measured with the target SDKs (ESP-IDF,
 pico-sdk): the measurements below are those of the built-in engine.
+
+## Resumption and external PSK
+
+RFC 9622 §6.3.1 "Session cache options" and "Pre-shared key" (#46), `<stdnet/tls/session.hpp>`:
+
+```cpp
+net::tls::session_cache cache;                       // shared by the connections, thread-safe
+auto client = net::security_parameters{}.pinned_server_certificate({pin}).session_cache(cache);
+auto server = net::security_parameters{}.local_identity(id).session_cache(server_cache);
+net::tls::pre_shared_key psk{"sensor-3", key};       // an external PSK: no certificate needed
+auto device = net::security_parameters{}.pre_shared_key(psk);
+```
+
+* **Tickets** (RFC 8446 §4.6.1). A server given a cache sends one NewSessionTicket after each
+  handshake, encrypted with keys the cache holds and rotates every lifetime (2 hours by default,
+  at most 7 days; a ticket of the previous key stays valid); the servers sharing a cache accept
+  each other's tickets. A client given a cache keeps the tickets per server name, each used once,
+  and offers the most recent in its next handshake with that server; it sends
+  `psk_key_exchange_modes` whenever it has a cache, so that servers issue tickets. Ticket ages and
+  lifetimes follow `std::chrono::system_clock`: on bare metal, back it with an RTC or SNTP (newlib:
+  `_gettimeofday`), or a cache cannot expire its tickets.
+* **psk_dhe_ke only**: a resumed handshake still runs an (EC)DHE exchange (forward secrecy).
+  0-RTT is not supported.
+* **Trust**: a resumed session is authenticated by the session it resumes. Before offering a
+  ticket, the client checks the current pins against the certificate the session was established
+  with (a changed pin means a full handshake); it does not ask the trust-verification sender again.
+  Share a cache only between connections with the same trust policy. `peer_certificates()` of a
+  resumed connection is the certificate of the original session.
+* **External PSK** (TLS 1.3, SHA-256): it authenticates both sides; a client with one needs no pin,
+  a listener with one needs no local identity. A wrong key fails the binder (`decrypt_error`);
+  an unknown identity on a server without certificate is `handshake_failure`.
+* `connection::resumed()` / `tls::stream::resumed()` / the engine's `resumed()`: a ticket or an
+  external PSK was used.
+
+| Engine | Tickets (client / server) | External PSK |
+|---|---|---|
+| built-in | yes / yes (ChaCha20-Poly1305 tickets, the cache's keys) | yes |
+| OpenSSL | yes / yes (AES-256-CBC + HMAC-SHA256 tickets, the cache's keys) | yes (SHA-256 suites) |
+| mbedTLS | yes / yes (its ticket context, shared through the cache) | yes |
+| Schannel | no: each engine has its own credentials handle, so Schannel's cache never resumes | no (`not_supported`) |
+
+The formats differ: a client's cached session is offered again only by the engine that kept it.
 
 ## Record size limit and footprint
 
@@ -417,9 +460,9 @@ cleartext.
 
 ## Not implemented yet
 
-* The other `security_parameters` of RFC 9622 §6.3 (session cache, PSK) and the
-  identity-challenge callback; client
-  certificates (sending one, and asking for one on a server).
+* The identity-challenge callback of RFC 9622 §6.3; client certificates (sending one, and asking
+  for one on a server).
+* 0-RTT (early data): no replay protection; it would need an application-level opt-in.
 * Web PKI in the built-in engine (path building, names, dates): by design, it is the job of the
   OpenSSL and mbedTLS engines (and of the trust-verification sender for custom policies).
 * Measurements of the mbedTLS engine on ESP32 and RP2040 hardware with ESP-IDF and pico-sdk, and
