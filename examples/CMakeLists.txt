@@ -16,6 +16,16 @@ foreach(example ${STDNET_EXAMPLES})
 endforeach()
 
 add_test(NAME example_echo_senders COMMAND echo_senders)
+
+# A public HTTPS server validated with the Web PKI (#42), with OpenSSL's own locations made empty:
+# the platform's roots (system_trust_anchors) must be enough. Needs the network: opt-in.
+option(STDNET_TEST_NETWORK "Add the tests that reach public servers" OFF)
+if(STDNET_TEST_NETWORK AND STDNET_TLS_ENGINE STREQUAL "openssl")
+    add_test(NAME example_taps_get_web_pki COMMAND taps_get example.com 443 / web-pki)
+    set_tests_properties(example_taps_get_web_pki PROPERTIES TIMEOUT 60
+                         ENVIRONMENT "SSL_CERT_FILE=${CMAKE_CURRENT_BINARY_DIR}/no-such-file.pem;SSL_CERT_DIR=${CMAKE_CURRENT_BINARY_DIR}/no-such-dir"
+                         PASS_REGULAR_EXPRESSION "HTTP/1[.]1 200")
+endif()
 if(STDNET_BUILD_MODULE)
     add_test(NAME example_echo_senders_module COMMAND echo_senders_module)
 endif()

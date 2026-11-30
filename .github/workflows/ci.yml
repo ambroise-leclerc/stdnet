@@ -125,9 +125,50 @@ jobs:
           cmake -S mbedtls-${MBEDTLS_VERSION} -B mbedtls-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF -DCMAKE_INSTALL_PREFIX=$HOME/mbedtls
           cmake --build mbedtls-build
           cmake --install mbedtls-build
-      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-14 -DSTDNET_TLS_ENGINE=${{ matrix.engine }} -DCMAKE_PREFIX_PATH=$HOME/mbedtls
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-14 -DSTDNET_TLS_ENGINE=${{ matrix.engine }} -DCMAKE_PREFIX_PATH=$HOME/mbedtls -DSTDNET_TEST_NETWORK=ON
       - run: cmake --build build
-      - run: ctest --test-dir build --output-on-failure
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
+
+  tls-openssl-windows:
+    # The OpenSSL engine with MSVC (#42), vcpkg's OpenSSL linked statically and as DLLs. The test
+    # example_taps_get_web_pki reaches a public server with OpenSSL's own locations made empty: the
+    # Windows ROOT store (system_trust_anchors) must be enough, as for a self-contained binary.
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        triplet: [x64-windows-static-md, x64-windows]
+    name: tls-openssl-windows-${{ matrix.triplet }}
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache vcpkg binaries
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/vcpkg-cache
+          key: vcpkg-openssl-${{ matrix.triplet }}-windows-2025
+      - name: OpenSSL from vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "openssl:${{ matrix.triplet }}"
+      - name: Configure
+        shell: pwsh
+        run: cmake -S . -B build -DSTDNET_TLS_ENGINE=openssl -DSTDNET_TEST_NETWORK=ON "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }}"
+      - run: cmake --build build --config Debug -j 4
+      - run: ctest --test-dir build -C Debug --output-on-failure --no-tests=error
+
+  tls-openssl-macos:
+    # The OpenSSL engine with Apple Clang (#42), Homebrew's OpenSSL linked statically; the Web PKI
+    # test runs with OpenSSL's own locations made empty (/etc/ssl/cert.pem must be enough).
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew list openssl@3 > /dev/null 2>&1 || brew install openssl@3
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DSTDNET_TLS_ENGINE=openssl -DSTDNET_TEST_NETWORK=ON -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DOPENSSL_USE_STATIC_LIBS=TRUE
+      - run: cmake --build build -j 4
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
 
   embedded:
     # The built-in TLS engine on Cortex-M0, M0+, M3, M4 and M33 (#33 phase 3): constant-time traces

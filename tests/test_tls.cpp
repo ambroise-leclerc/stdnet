@@ -561,6 +561,70 @@ TEST("tls: all_from_pem loads a bundle, ignoring the text outside CERTIFICATE bl
 #endif
 }
 
+TEST("tls: system_trust_anchors returns the platform's roots (#42)") {
+    // Every hosted CI machine has a trust store (the ROOT store on Windows, a bundle elsewhere).
+    std::error_code ec;
+    const auto roots = tls::system_trust_anchors(ec);
+    CHECK(!ec);
+    CHECK(!roots.empty()); // SSL_CERT_FILE may name a small private bundle
+    CHECK(std::ranges::all_of(roots, [](const tls::certificate& c) { return c && !c.public_key_info().empty(); }));
+#if !defined(_WIN32)
+    // SSL_CERT_FILE names the bundle to use, as with OpenSSL; a missing file is ignored.
+    const auto with = [](const std::string& value, auto&& body) {
+        const char* old = std::getenv("SSL_CERT_FILE");
+        const std::string saved = old ? old : "";
+        ::setenv("SSL_CERT_FILE", value.c_str(), 1);
+        body();
+        if (old) ::setenv("SSL_CERT_FILE", saved.c_str(), 1);
+        else ::unsetenv("SSL_CERT_FILE");
+    };
+    with(fixtures + "/ca-cert.pem", [&] {
+        const auto one = tls::system_trust_anchors(ec);
+        CHECK(!ec && one.size() == 1);
+        CHECK(one.size() == 1 && std::ranges::equal(one[0].der(), tls::certificate::from_pem(read_file(fixtures + "/ca-cert.pem")).der()));
+    });
+    with(fixtures + "/no-such-file.pem", [&] { CHECK(tls::system_trust_anchors(ec).size() == roots.size() && !ec); });
+    // A root stdnet cannot parse is skipped, not the whole bundle (unlike all_from_pem).
+    const auto mixed = std::filesystem::temp_directory_path() / "stdnet-mixed-bundle.pem";
+    {
+        std::ofstream out(mixed, std::ios::binary);
+        out << "-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n"   // not a certificate
+            << "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"       // not base64
+            << read_file(fixtures + "/ca-cert.pem");
+    }
+    with(mixed.string(), [&] {
+        const auto one = tls::system_trust_anchors(ec);
+        CHECK(!ec && one.size() == 1);
+    });
+    std::filesystem::remove(mixed);
+#endif
+    // Explicit distrust (Windows' Disallowed store): not a test certificate; on Windows, every
+    // certificate of the Disallowed store.
+    CHECK(!d::system_distrusts(tls::certificate::from_pem(read_file(fixtures + "/cert.pem")).der()));
+#if defined(_WIN32)
+    const d::store_handle disallowed{CertOpenSystemStoreW(0, L"Disallowed")};
+    if (PCCERT_CONTEXT c = disallowed.handle ? CertEnumCertificatesInStore(disallowed.handle, nullptr) : nullptr) {
+        CHECK(d::system_distrusts(std::as_bytes(std::span(c->pbCertEncoded, c->cbCertEncoded))));
+        CertFreeCertificateContext(c);
+    }
+#endif
+}
+
+#if defined(_WIN32)
+TEST("tls: Web PKI with Windows' chain engine, exclusive trust anchors (#42)") {
+    const auto leaf = tls::certificate::from_pem(read_file(fixtures + "/ca-leaf-cert.pem"));
+    const std::array<std::span<const std::byte>, 1> chain{leaf.der()};
+    const std::vector<tls::certificate> root{tls::certificate::from_pem(read_file(fixtures + "/ca-cert.pem"))};
+    const std::vector<tls::certificate> other{tls::certificate::from_pem(read_file(fixtures + "/cert.pem"))};
+    CHECK(d::windows_web_pki(chain, "localhost", root) == d::no_error);
+    CHECK(d::windows_web_pki(chain, "127.0.0.1", root) == d::no_error);
+    CHECK(d::windows_web_pki(chain, "example.com", root) == tls::errc::certificate_unknown);
+    CHECK(d::windows_web_pki(chain, "localhost", other) == tls::errc::unknown_ca);
+    CHECK(d::windows_web_pki(chain, "localhost", {}) == tls::errc::unknown_ca); // not a system root
+    CHECK(d::windows_web_pki(chain, "", root) == tls::errc::no_trust_policy);
+}
+#endif
+
 namespace {
 
 std::shared_ptr<tls::engine_config> client_config(std::vector<std::string> alpn = {}, const char* pin = "/cert.pem") {
