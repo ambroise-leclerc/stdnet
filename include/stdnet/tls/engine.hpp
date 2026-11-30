@@ -207,6 +207,12 @@ inline bool ticket_binding(const engine_config& c, std::string_view name, digest
     out = h.result();
     return true;
 }
+// Every identity of the configuration (the default one and the named ones) usable by engine E (#52).
+template <class E>
+bool credentials_usable(const engine_config& c) noexcept {
+    return E::supports_credentials(c.identity) &&
+           std::ranges::all_of(c.identities, [](const named_identity& n) { return E::supports_credentials(n.identity); });
+}
 inline bool has_identity(const engine_config& c) noexcept {
     return c.identity || std::ranges::any_of(c.identities, [](const named_identity& n) { return static_cast<bool>(n.identity); });
 }
@@ -226,6 +232,10 @@ concept engine = std::constructible_from<E, std::shared_ptr<const engine_config>
     // whether a server with this configuration can authenticate the certificate it asks clients
     // for (#48): if not, listen() fails with errc::no_trust_policy
     { E::can_authenticate_client(config) } noexcept -> std::same_as<bool>;
+    // whether the engine can present these credentials (#52: the key type, a hardware signer);
+    // empty credentials are always accepted. If not, listen() and initiate() fail with
+    // errc::invalid_credentials, and the engine itself when its role is set
+    { E::supports_credentials(id) } noexcept -> std::same_as<bool>;
     // role, fixed before the handshake: false if the engine does not support it
     { e.set_role(r) } noexcept -> std::same_as<bool>;
     // transport -> engine
@@ -307,6 +317,9 @@ public:
         return !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) || static_cast<bool>(c.psk);
     }
 
+    // ECDSA P-256 keys only (#52), in memory or behind a hardware signer.
+    static bool supports_credentials(const credentials& c) noexcept { return !c || c.key() == key_type::ecdsa_p256; }
+
     // Client certificates (#48): pins and/or the trust-verification sender (no path validation).
     static bool can_authenticate_client(const engine_config& c) noexcept {
         return c.client_auth == client_authentication::none || !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust);
@@ -350,7 +363,11 @@ public:
         if (r == tls::role::server) {
             state_ = state::wait_hello;
             if (!config_ || (!detail::has_identity(*config_) && !config_->psk)) fail(errc::no_local_identity, false);
+            else if (!detail::credentials_usable<basic_builtin_engine>(*config_)) fail(errc::invalid_credentials, false);
             else if (!can_authenticate_client(*config_)) fail(errc::no_trust_policy, false);
+        } else if (config_ && !supports_credentials(config_->identity)) {
+            state_ = state::wait_server_hello; // a state that can fail
+            fail(errc::invalid_credentials, false);
         } else if (!config_ || !can_authenticate_server(*config_)) {
             // Secure by default: with no way to authenticate the server, no handshake.
             fail(errc::no_trust_policy, false);
@@ -913,7 +930,8 @@ private:
         const auto verify_at = scratch_.size();
         if (!resumed_) {
             transcript_.update(id->certificate_message);
-            const auto signature = detail::sign(id->key, verify_content(server_context, transcript_.result()));
+            detail::der_signature signature{};
+            if (!detail::sign_with(*id, verify_content(server_context, transcript_.result()), signature)) return fail(errc::internal_error);
             scratch_.put(15, 1);
             scratch_.put(4 + signature.size, 3);
             scratch_.put(detail::signature_scheme, 2);
@@ -1673,6 +1691,7 @@ private:
         const auto context = view(request_context_).first(request_context_size_);
         // An ECDSA P-256 identity is presented if the server accepts its scheme; otherwise none.
         const detail::identity* id = certificate_requested_ && client_identity_ ? client_identity_.native().get() : nullptr;
+        if (id && id->type != key_type::ecdsa_p256) return fail(errc::invalid_credentials); // from the challenge (#52)
         if (!server_accepts_p256_) id = nullptr;
         // Certificate: the request's context, then the identity's entries (from the Certificate
         // message built when the credentials were loaded: type, length, empty context, list length).
@@ -1690,7 +1709,8 @@ private:
         // CertificateVerify (RFC 8446 §4.4.3), with the client's context string.
         const auto verify_at = scratch_.size();
         if (id) {
-            const auto signature = detail::sign(id->key, verify_content(client_context, transcript_.result()));
+            detail::der_signature signature{};
+            if (!detail::sign_with(*id, verify_content(client_context, transcript_.result()), signature)) return fail(errc::internal_error);
             scratch_.put(15, 1);
             scratch_.put(4 + signature.size, 3);
             scratch_.put(detail::signature_scheme, 2);

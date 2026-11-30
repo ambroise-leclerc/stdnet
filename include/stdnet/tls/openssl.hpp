@@ -24,12 +24,14 @@
 // STDNET_TLS_ENGINE=openssl it is also the engine of the TAPS layer and CMake links OpenSSL.
 #pragma once
 
+#include "detail/openssl_key.hpp"
 #include "engine.hpp"
 #include "system_trust.hpp"
 
 #include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/pkcs12.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -69,6 +71,14 @@ inline errc verify_error_alert(long result) noexcept {
 }
 
 // An IP literal (v4 or v6), checked against the certificate's IP addresses instead of its names.
+// When OpenSSL is not the configured engine (STDNET_TLS_ENGINE), from_pem finds this decryptor by
+// registration, during dynamic initialisation: load encrypted keys once main has started.
+inline const bool openssl_key_decryptor_registered = [] {
+    auto& decryptor = encrypted_key_decryptor();
+    if (!decryptor) decryptor = &openssl_decrypt_key;
+    return true;
+}();
+
 inline bool ip_literal(std::string_view name) noexcept {
     return !name.empty() && (name.find(':') != name.npos || name.find_first_not_of("0123456789.") == name.npos);
 }
@@ -246,6 +256,10 @@ public:
 
     // Client certificates (#48): pins, the trust-verification sender, or trust anchors (the chain
     // validated for client authentication, without a name).
+    // ECDSA P-256, RSA and Ed25519 keys (#52), not a hardware signer (OpenSSL reaches hardware keys
+    // through its providers).
+    static bool supports_credentials(const credentials& c) noexcept { return !c || (!c.hardware_signer() && c.key() != key_type::none); }
+
     static bool can_authenticate_client(const engine_config& c) noexcept {
         return c.client_auth == client_authentication::none || !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) ||
                !c.trust_anchors.empty();
@@ -263,6 +277,7 @@ public:
         state_ = state::handshake;
         if (r == tls::role::server && (!config_ || (!detail::has_identity(*config_) && !config_->psk)))
             return fail(errc::no_local_identity), true;
+        if (config_ && !detail::credentials_usable<openssl_engine>(*config_)) return fail(errc::invalid_credentials), true; // #52
         // Secure by default (#48): client certificates asked for, and no way to authenticate them.
         if (r == tls::role::server && !can_authenticate_client(*config_)) return fail(errc::no_trust_policy), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
@@ -824,6 +839,15 @@ private:
             X509_free(x);
             if (ok != 1) return false;
             first = false;
+        }
+        if (id.signer) return false;
+        if (id.type != key_type::ecdsa_p256) { // RSA or Ed25519 (#52): the PKCS#8 key
+            const auto* der = id.key_der.data();
+            EVP_PKEY* key = d2i_AutoPrivateKey(nullptr, &der, static_cast<long>(id.key_der.size()));
+            if (!key) return false;
+            const int ok = SSL_use_PrivateKey(ssl_, key);
+            EVP_PKEY_free(key);
+            return ok == 1 && SSL_check_private_key(ssl_) == 1;
         }
         std::array<detail::byte, 51> sec1{0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20};
         std::ranges::copy(id.key, sec1.begin() + 7);

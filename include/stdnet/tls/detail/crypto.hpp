@@ -329,6 +329,22 @@ struct der_signature {
     view span() const noexcept { return {data.data(), size}; }
 };
 
+// ECDSA-Sig-Value { r INTEGER, s INTEGER } from the big-endian r and s (minimal INTEGERs).
+inline der_signature der_encode_signature(std::span<const byte, 32> r, std::span<const byte, 32> s) noexcept {
+    der_signature out{{0x30, 0}, 2};
+    for (view value : {view(r), view(s)}) {
+        while (value.size() > 1 && value.front() == 0) value = value.subspan(1);
+        const bool prefix = value.front() >= 128;
+        out.data[out.size++] = 2;
+        out.data[out.size++] = static_cast<byte>(value.size() + prefix);
+        if (prefix) out.data[out.size++] = 0;
+        std::ranges::copy(value, out.data.begin() + static_cast<std::ptrdiff_t>(out.size));
+        out.size += value.size();
+    }
+    out.data[1] = static_cast<byte>(out.size - 2);
+    return out;
+}
+
 inline der_signature sign(std::span<const byte, 32> key, const digest& message_hash) noexcept {
     using F = p256_order;
     struct erase {
@@ -364,18 +380,7 @@ inline der_signature sign(std::span<const byte, 32> key, const digest& message_h
             STDNET_TLS_DECLASSIFY(&y, sizeof(y)); // s: part of the signature
             if (nonzero(x) && nonzero(y)) {
                 const auto r = encode(x), s = encode(y);
-                der_signature out{{0x30, 0}, 2};
-                for (view value : {view(r), view(s)}) {
-                    while (value.size() > 1 && value.front() == 0) value = value.subspan(1);
-                    const bool prefix = value.front() >= 128;
-                    out.data[out.size++] = 2;
-                    out.data[out.size++] = static_cast<byte>(value.size() + prefix);
-                    if (prefix) out.data[out.size++] = 0;
-                    std::ranges::copy(value, out.data.begin() + static_cast<std::ptrdiff_t>(out.size));
-                    out.size += value.size();
-                }
-                out.data[1] = static_cast<byte>(out.size - 2);
-                return out;
+                return der_encode_signature(r, s);
             }
         }
         mac = {hmac(mac, {v, zero})};

@@ -19,6 +19,7 @@
 #endif
 
 #include <cstring>
+#include <tuple>
 #include <deque>
 #include <fstream>
 #include <memory>
@@ -33,6 +34,7 @@ namespace tls = stdnet::tls;
 namespace {
 
 const std::string fixtures = STDNET_TEST_FIXTURES;
+namespace d = stdnet::tls::detail;
 
 std::string read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -829,6 +831,82 @@ void excluded_scheme_refused() {
     CHECK(client.failed() || server.failed());
 }
 
+// The key types of #52, loaded from the fixtures.
+tls::credentials identity_of(const char* certificate, const char* key, std::string_view passphrase = {}) {
+    std::error_code ec;
+    auto c = tls::credentials::from_pem(read_file(fixtures + certificate), read_file(fixtures + key), passphrase, ec);
+    return ec ? tls::credentials{} : c;
+}
+
+// A server with an RSA key (#52): every engine that supports the key serves it to every client
+// (the built-in one verifies RSA-PSS since #51); the others refuse it when the role is set.
+template <class C, class S>
+void rsa_server() {
+    const auto rsa = identity_of("/rsa-cert.pem", "/rsa-key.pem");
+    REQUIRE(rsa && rsa.key() == tls::key_type::rsa);
+    auto sc = std::make_shared<tls::engine_config>();
+    sc->identity = rsa;
+    auto cc = client_config({}, "/rsa-cert.pem");
+    if (!S::supports_credentials(rsa)) {
+        S server(sc);
+        server.set_role(tls::role::server);
+        CHECK(server.failed() && server.error() == tls::errc::invalid_credentials);
+        return;
+    }
+    C client(cc);
+    S server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    REQUIRE(!client.peer_certificates().empty());
+    CHECK(std::ranges::equal(client.peer_certificates()[0], rsa.leaf_certificate()));
+    CHECK(transfer(client, server, "rsa") == "rsa");
+}
+
+// A P-256 key behind a hardware signer (#52): the built-in engine signs through it; the other
+// engines refuse it.
+template <class C, class S>
+void hardware_signer() {
+    const auto pem_key = read_file(fixtures + "/key.pem");
+    const auto software = tls::credentials::from_pem(read_file(fixtures + "/cert.pem"), pem_key);
+    const auto scalar = software.native()->key; // stands for the key inside the secure element
+    int calls = 0;
+    const auto signer = [scalar, &calls](std::span<const std::byte, 32> digest, std::span<std::byte, 64> rs) {
+        ++calls;
+        d::digest h;
+        std::memcpy(h.data(), digest.data(), 32);
+        const auto der = d::sign(scalar, h);
+        d::reader input{der.span()};
+        d::reader sequence{input.der(0x30)};
+        d::integer r, s;
+        if (!d::der_scalar(sequence.der(2), r) || !d::der_scalar(sequence.der(2), s)) return false;
+        const auto rb = d::encode(r), sb = d::encode(s);
+        std::memcpy(rs.data(), rb.data(), 32);
+        std::memcpy(rs.data() + 32, sb.data(), 32);
+        return true;
+    };
+    const auto held = tls::credentials::from_signer(read_file(fixtures + "/cert.pem"), signer);
+    REQUIRE(held && held.hardware_signer() && held.key() == tls::key_type::ecdsa_p256);
+    CHECK(calls == 1); // the probe
+    auto sc = std::make_shared<tls::engine_config>();
+    sc->identity = held;
+    if (!S::supports_credentials(held)) {
+        S server(sc);
+        server.set_role(tls::role::server);
+        CHECK(server.failed() && server.error() == tls::errc::invalid_credentials);
+        return;
+    }
+    C client(client_config());
+    S server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(calls == 2); // the server's CertificateVerify
+    CHECK(transfer(server, client, "held") == "held");
+}
+
 // A server engine used directly (#48): client certificates asked for without pins, verifier or
 // anchors is refused when the role is set, as listen() refuses it.
 template <class C, class S>
@@ -868,6 +946,8 @@ bool engine_pair(const char* label) {
     add("a ticket does not outlive a renewed certificate (#49)", &ticket_after_renewal<C, S>);
     add("secp256r1 key exchange, directly or after a HelloRetryRequest (#51)", &p256_key_exchange<C, S>);
     add("a signature scheme the client excludes is refused (#51)", &excluded_scheme_refused<C, S>);
+    add("an RSA server, or a clear refusal of its key (#52)", &rsa_server<C, S>);
+    add("a P-256 key behind a hardware signer, or a clear refusal (#52)", &hardware_signer<C, S>);
     add("the configured group order is a preference (#51)", &group_order<C, S>);
     add("a server asking for client certificates without a trust policy is refused (#48)", &client_auth_without_policy<C, S>);
     add("a ticket from a listener without client authentication does not skip it (#48)", &no_ticket_across_client_auth<C, S>);
@@ -877,6 +957,87 @@ bool engine_pair(const char* label) {
 #define STDNET_ENGINE_PAIR(C, S, label) [[maybe_unused]] static const bool CHECK_CAT(pair_, __LINE__) = engine_pair<C, S>(label);
 
 STDNET_ENGINE_PAIR(tls::builtin_engine, tls::builtin_engine, "builtin -> builtin")
+
+TEST("tls engines builtin: RSA and Ed25519 identities are refused, as a server and as a client (#52)") {
+    for (const auto& [certificate, key] : {std::pair{"/rsa-cert.pem", "/rsa-key.pem"}, std::pair{"/ed25519-cert.pem", "/ed25519-key.pem"}}) {
+        const auto id = identity_of(certificate, key);
+        REQUIRE(id);
+        CHECK(!tls::builtin_engine::supports_credentials(id));
+        auto sc = std::make_shared<tls::engine_config>();
+        sc->identity = id;
+        tls::builtin_engine server(sc);
+        server.set_role(tls::role::server);
+        CHECK(server.failed() && server.error() == tls::errc::invalid_credentials);
+        auto cc = client_config();
+        cc->identity = id;
+        tls::builtin_engine client(cc);
+        client.set_role(tls::role::client);
+        CHECK(client.failed() && client.error() == tls::errc::invalid_credentials);
+    }
+}
+
+TEST("tls credentials: key types, PKCS#1, and a signer that is not the certificate's (#52)") {
+    CHECK(identity_of("/cert.pem", "/key.pem").key() == tls::key_type::ecdsa_p256);
+    CHECK(identity_of("/rsa-cert.pem", "/rsa-key.pem").key() == tls::key_type::rsa);
+    CHECK(identity_of("/rsa-cert.pem", "/rsa-key-pkcs1.pem").key() == tls::key_type::rsa); // RSA PRIVATE KEY
+    CHECK(identity_of("/ed25519-cert.pem", "/ed25519-key.pem").key() == tls::key_type::ed25519);
+    CHECK(!identity_of("/rsa-cert.pem", "/key.pem"));        // another key
+    CHECK(!identity_of("/cert.pem", "/rsa-key.pem"));        // another key
+    CHECK(!identity_of("/ed25519-cert.pem", "/rsa-key.pem")); // another key type
+    const auto other = tls::credentials::from_pem(read_file(fixtures + "/other-cert.pem"), read_file(fixtures + "/other-key.pem"));
+    const auto other_scalar = other.native()->key;
+    std::error_code ec;
+    const auto wrong = tls::credentials::from_signer(read_file(fixtures + "/cert.pem"), [other_scalar](std::span<const std::byte, 32> digest, std::span<std::byte, 64> rs) {
+        d::digest h;
+        std::memcpy(h.data(), digest.data(), 32);
+        const auto der = d::sign(other_scalar, h);
+        d::reader input{der.span()};
+        d::reader sequence{input.der(0x30)};
+        d::integer r, s;
+        if (!d::der_scalar(sequence.der(2), r) || !d::der_scalar(sequence.der(2), s)) return false;
+        const auto rb = d::encode(r), sb = d::encode(s);
+        std::memcpy(rs.data(), rb.data(), 32);
+        std::memcpy(rs.data() + 32, sb.data(), 32);
+        return true;
+    }, ec);
+    CHECK(!wrong && ec == tls::errc::invalid_credentials);
+    const auto failing = tls::credentials::from_signer(read_file(fixtures + "/cert.pem"), [](auto, auto) { return false; }, ec);
+    CHECK(!failing && ec == tls::errc::invalid_credentials);
+}
+
+// Each library's decryptor, whichever registered first (#52).
+[[maybe_unused]] void check_decryptor(d::key_decryptor decrypt) {
+    for (const auto& [key, type] : {std::pair{"/key-encrypted.pem", tls::key_type::ecdsa_p256}, std::pair{"/rsa-key-encrypted.pem", tls::key_type::rsa}}) {
+        const auto text = read_file(fixtures + key);
+        std::string_view source = text;
+        std::vector<d::byte> encrypted, plain;
+        bool found = false;
+        REQUIRE(d::pem_block(source, "ENCRYPTED PRIVATE KEY", encrypted, found) && found);
+        REQUIRE(decrypt(encrypted, "stdnet-test", plain));
+        d::parsed_key parsed;
+        CHECK(d::parse_private_key(plain, parsed) && parsed.type == type);
+        plain.clear();
+        CHECK(!decrypt(encrypted, "wrong", plain));
+    }
+}
+#if defined(STDNET_TEST_OPENSSL)
+TEST("tls credentials: OpenSSL decrypts PBES2 keys (#52)") { check_decryptor(&d::openssl_decrypt_key); }
+#endif
+#if defined(STDNET_TEST_MBEDTLS)
+TEST("tls credentials: mbedTLS decrypts PBES2 keys (#52)") { check_decryptor(&d::mbedtls_decrypt_key); }
+#endif
+
+TEST("tls credentials: an encrypted PKCS#8 key needs its passphrase and a library to decrypt it (#52)") {
+    const bool decryptor = d::configured_key_decryptor() != nullptr; // the configured engine's library, or a registered one
+    for (const auto& [certificate, key, type] : {std::tuple{"/cert.pem", "/key-encrypted.pem", tls::key_type::ecdsa_p256},
+                                                 std::tuple{"/rsa-cert.pem", "/rsa-key-encrypted.pem", tls::key_type::rsa}}) {
+        const auto good = identity_of(certificate, key, "stdnet-test");
+        CHECK(static_cast<bool>(good) == decryptor);
+        if (good) CHECK(good.key() == type);
+        CHECK(!identity_of(certificate, key, "not the passphrase"));
+        CHECK(!identity_of(certificate, key)); // no passphrase
+    }
+}
 
 TEST("tls engines builtin: an identity with ECDSA excluded from the signature schemes is refused (#51)") {
     auto sc = server_config();
@@ -1140,6 +1301,19 @@ void key_update_from_openssl() {
     CHECK(!client.failed() && !server.failed());
 }
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::openssl_engine, "openssl -> openssl")
+TEST("tls engines openssl -> openssl: an Ed25519 server (#52)") {
+    const auto ed25519 = identity_of("/ed25519-cert.pem", "/ed25519-key.pem");
+    REQUIRE(ed25519 && tls::openssl_engine::supports_credentials(ed25519));
+    auto sc = std::make_shared<tls::engine_config>();
+    sc->identity = ed25519;
+    tls::openssl_engine client(client_config({}, "/ed25519-cert.pem"));
+    tls::openssl_engine server(sc);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    REQUIRE(client.handshake_complete() && server.handshake_complete());
+    CHECK(transfer(client, server, "ed25519") == "ed25519");
+}
 STDNET_ENGINE_PAIR(tls::builtin_engine, tls::openssl_engine, "builtin -> openssl")
 STDNET_ENGINE_PAIR(tls::openssl_engine, tls::builtin_engine, "openssl -> builtin")
 TEST("tls engines openssl: no trust policy without a pin, a verifier or a name") { no_trust_policy<tls::openssl_engine>(); }

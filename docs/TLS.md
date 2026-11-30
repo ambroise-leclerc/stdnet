@@ -178,13 +178,45 @@ With neither, `initiate` and `async_handshake(role::client)` fail with `tls::err
 before sending anything: secure by default. General-purpose Web PKI clients use the OpenSSL or
 mbedTLS engine.
 
-Credentials: an ECDSA P-256 certificate chain, leaf first, and its unencrypted private key, as PEM
-(`CERTIFICATE` blocks, then one `PRIVATE KEY` or `EC PRIVATE KEY` block) or DER. The loader checks
-the DER structure of every certificate and that the leaf matches the key, not the validity dates
-or the chain's trust (the client does). `credentials` is an immutable value: to renew, build new
-credentials and give them to the listener with `listener::renew` (#49); existing connections keep
-their keys. `from_pem_files` is a
-hosted convenience.
+Credentials: a certificate chain, leaf first, and its private key, as PEM (`CERTIFICATE` blocks,
+then one `PRIVATE KEY` (PKCS#8), `EC PRIVATE KEY` (SEC 1), `RSA PRIVATE KEY` (PKCS#1) or
+`ENCRYPTED PRIVATE KEY` block) or DER. The loader checks the DER structure of every certificate
+and that the leaf matches the key, not the validity dates or the chain's trust (the client does).
+`credentials` is an immutable value: to renew, build new credentials and give them to the listener
+with `listener::renew` (#49); existing connections keep their keys. `from_pem_files` is a hosted
+convenience.
+
+Key types (#52), reported by `credentials::key()`:
+
+| Key | built-in | OpenSSL | mbedTLS | Schannel |
+|---|---|---|---|---|
+| ECDSA P-256 | yes | yes | yes | no identity (client role, no client certificate) |
+| RSA, 2048 bits and more | refused | yes | yes | – |
+| Ed25519 | refused | yes | refused (no EdDSA in mbedTLS 3.6) | – |
+| P-256 behind a hardware signer (`from_signer`) | yes | refused | refused | – |
+
+An engine refuses credentials it cannot use with `invalid_credentials`: `listen()`, `initiate()`
+(a client certificate) and `listener::renew` check them against the default engine
+(`supports_credentials`), and an engine used directly fails when its role is set. The RSA key must
+have the certificate's modulus; an Ed25519 key is matched with its certificate by OpenSSL when the
+engine loads it (`SSL_check_private_key`).
+
+**Encrypted keys.** `credentials::from_pem(chain, key, passphrase)` takes an `ENCRYPTED PRIVATE KEY`
+(PKCS#8 with PBES2, as `openssl pkcs8 -topk8 -v2 aes-256-cbc` writes it). The key is decrypted
+once, when the credentials are loaded, by the library of the OpenSSL or mbedTLS engine: the
+configured engine's (`STDNET_TLS_ENGINE`) directly, whatever the initialisation order; otherwise
+the one whose header (`<stdnet/tls/openssl.hpp>`, `<stdnet/tls/mbedtls.hpp>`) the program
+includes, which registers it during dynamic initialisation (load such keys once `main` has
+started). The built-in engine has no decryption of its own: without either library, or with a
+wrong passphrase, the result is `invalid_credentials`. The decrypted key lives in the credentials (wiped when they are destroyed).
+
+**Keys in hardware.** `credentials::from_signer(chain_pem, signer)` takes, in place of the private
+key, a `p256_signer`: a callable that signs a SHA-256 digest with the ECDSA P-256 key of a secure
+element, an HSM or a TPM and writes r || s (64 bytes). The loader calls it once on a fixed digest
+and checks the signature with the leaf's key; the built-in engine then calls it for each
+CertificateVerify it sends (synchronously, on the thread that drives the connection). A signer that
+fails during a handshake ends it with `internal_error`. The OpenSSL and mbedTLS engines refuse
+such credentials: their own mechanisms (OpenSSL providers, mbedTLS PSA drivers) reach hardware keys.
 
 Certificates (pins, trust anchors): `certificate::from_pem` takes exactly one `CERTIFICATE` block;
 `certificate::all_from_pem` takes a bundle (a private CA chain, a system CA file) and returns every
@@ -482,20 +514,20 @@ path). Their size comes from two build options, written to `<stdnet/config_site.
 uses the configured ones. On x86-64 the default engine takes about 68 KiB.
 
 Measured on Cortex-M by `tests/embedded/run.py` (xPack GCC 15.2.1, `-Os`, Thumb, newlib-nano,
-`-fno-exceptions -fno-rtti`, with #51; the test program completes a TLS 1.3 handshake between two
+`-fno-exceptions -fno-rtti`, with #52; the test program completes a TLS 1.3 handshake between two
 engines, exchanges data and closes; code size of the whole program, without the start-up code's few
 hundred bytes):
 
 | Target | Limits (record / handshake) | Code (.text) | Constants (.rodata) | RAM per engine | Peak stack | Heap |
 |---|---|---|---|---|---|---|
-| Cortex-M0+ (RP2040, built only) | 16384 / 16384 | 50.4 KiB | 6.5 KiB | 74.5 KiB | – | – |
-| Cortex-M0+ (RP2040, built only) | 2048 / 4096 | 50.4 KiB | 6.5 KiB | 24.2 KiB | – | – |
-| Cortex-M3 (QEMU mps2-an385) | 16384 / 16384 | 49.7 KiB | 6.5 KiB | 74.5 KiB | 3.7 KiB | 2.2 KiB |
-| Cortex-M3 (QEMU mps2-an385) | 2048 / 4096 | 49.8 KiB | 6.5 KiB | 24.2 KiB | 3.6 KiB | 2.2 KiB |
-| Cortex-M4 (QEMU mps2-an386) | 16384 / 16384 | 49.8 KiB | 6.5 KiB | 74.5 KiB | 3.7 KiB | 2.2 KiB |
-| Cortex-M4 (QEMU mps2-an386) | 2048 / 4096 | 49.9 KiB | 6.5 KiB | 24.2 KiB | 3.6 KiB | 2.2 KiB |
-| Cortex-M33 (QEMU mps2-an505) | 16384 / 16384 | 49.7 KiB | 6.5 KiB | 74.5 KiB | 3.7 KiB | 2.2 KiB |
-| Cortex-M33 (QEMU mps2-an505) | 2048 / 4096 | 49.7 KiB | 6.5 KiB | 24.2 KiB | 3.6 KiB | 2.2 KiB |
+| Cortex-M0+ (RP2040, built only) | 16384 / 16384 | 53.3 KiB | 6.5 KiB | 74.5 KiB | – | – |
+| Cortex-M0+ (RP2040, built only) | 2048 / 4096 | 53.4 KiB | 6.5 KiB | 24.2 KiB | – | – |
+| Cortex-M3 (QEMU mps2-an385) | 16384 / 16384 | 52.6 KiB | 6.5 KiB | 74.5 KiB | 4.0 KiB | 2.3 KiB |
+| Cortex-M3 (QEMU mps2-an385) | 2048 / 4096 | 52.7 KiB | 6.5 KiB | 24.2 KiB | 3.9 KiB | 2.3 KiB |
+| Cortex-M4 (QEMU mps2-an386) | 16384 / 16384 | 52.7 KiB | 6.5 KiB | 74.5 KiB | 3.9 KiB | 2.3 KiB |
+| Cortex-M4 (QEMU mps2-an386) | 2048 / 4096 | 52.7 KiB | 6.5 KiB | 24.2 KiB | 3.9 KiB | 2.3 KiB |
+| Cortex-M33 (QEMU mps2-an505) | 16384 / 16384 | 52.6 KiB | 6.5 KiB | 74.5 KiB | 3.9 KiB | 2.3 KiB |
+| Cortex-M33 (QEMU mps2-an505) | 2048 / 4096 | 52.6 KiB | 6.5 KiB | 24.2 KiB | 3.9 KiB | 2.3 KiB |
 
 The heap holds the configurations and the credentials (loaded once); the handshakes and records
 do not allocate. The peak stack is the deepest one of the whole run (ECDSA signing on the server);
@@ -591,6 +623,9 @@ cleartext.
 * 0-RTT (early data): no replay protection; it would need an application-level opt-in.
 * Web PKI in the built-in engine (path building, names, dates): by design, it is the job of the
   OpenSSL and mbedTLS engines (and of the trust-verification sender for custom policies).
+* RSA and Ed25519 keys in the built-in engine (it verifies RSA-PSS since #51 but signs with ECDSA
+  P-256 only), Ed25519 verification, and the decryption of encrypted keys without OpenSSL or
+  mbedTLS. An asynchronous (sender-based) hardware signer.
 * Measurements of the mbedTLS engine on ESP32 and RP2040 hardware with ESP-IDF and pico-sdk, and
   of the built-in engine on Xtensa.
 * An external audit; side channels other than timing (power, electromagnetic, faults).

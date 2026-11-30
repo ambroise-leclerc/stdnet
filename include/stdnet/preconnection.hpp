@@ -1082,6 +1082,10 @@ struct initiate_op : op_base {
             c->verify_trust = sp.trust_verification();
             c->trust_anchors = sp.trust_anchors();
             c->identity = sp.local_identity(); // a client certificate, presented if the server asks (#47)
+            if (!tls::default_engine::supports_credentials(c->identity)) { // its key type (#52)
+                error = make_error_code(tls::errc::invalid_credentials);
+                return nullptr;
+            }
             sp.apply_restrictions(*c);
             if (!tls::default_engine::can_authenticate_server(*c)) {
                 error = make_error_code(tls::errc::no_trust_policy);
@@ -1426,6 +1430,9 @@ public:
     void renew(tls::credentials identity, std::vector<tls::named_identity> identities = {}) {
         if (!identity && std::ranges::none_of(identities, [](const tls::named_identity& n) { return static_cast<bool>(n.identity); }))
             throw std::system_error(make_error_code(tls::errc::no_local_identity), "listener::renew");
+        if (!tls::default_engine::supports_credentials(identity) ||
+            !std::ranges::all_of(identities, [](const tls::named_identity& n) { return tls::default_engine::supports_credentials(n.identity); }))
+            throw std::system_error(make_error_code(tls::errc::invalid_credentials), "listener::renew"); // #52
         state_->renew(std::move(identity), std::move(identities));
     }
 #endif
@@ -1456,6 +1463,10 @@ private:
                 return;
             }
             state_->init_secure(pc.security(), state_);
+            if (!tls::detail::credentials_usable<tls::default_engine>(*state_->config)) { // the key types (#52)
+                ec = make_error_code(tls::errc::invalid_credentials);
+                return;
+            }
             if (!tls::default_engine::can_authenticate_client(*state_->config)) { // nothing to check a client certificate with
                 ec = make_error_code(tls::errc::no_trust_policy);
                 return;

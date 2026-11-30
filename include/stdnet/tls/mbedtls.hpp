@@ -23,8 +23,10 @@
 // STDNET_TLS_ENGINE=mbedtls it is the engine of the TAPS layer and CMake links mbedTLS.
 #pragma once
 
+#include "detail/mbedtls_key.hpp"
 #include "engine.hpp"
 
+#include <mbedtls/pk.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/ssl_ticket.h>
 #include <psa/crypto.h>
@@ -77,6 +79,14 @@ inline bool mbedtls_psa_ready() noexcept {
 
 // The ticket keys of a session cache for the mbedTLS servers sharing it (#46): one
 // mbedtls_ssl_ticket_context, used under its own mutex (mbedTLS may be built without threading).
+// When mbedTLS is not the configured engine (STDNET_TLS_ENGINE), from_pem finds this decryptor by
+// registration, during dynamic initialisation: load encrypted keys once main has started.
+inline const bool mbedtls_key_decryptor_registered = [] {
+    auto& decryptor = encrypted_key_decryptor();
+    if (!decryptor) decryptor = &mbedtls_decrypt_key;
+    return true;
+}();
+
 struct mbedtls_ticket_keys {
     std::mutex mutex;
     mbedtls_ssl_ticket_context context;
@@ -203,6 +213,12 @@ public:
     }
 
     // Client certificates (#48): pins, the trust-verification sender, or trust anchors.
+    // ECDSA P-256 and RSA keys (#52); mbedTLS 3.6 has no EdDSA, and no hardware signer here (PSA
+    // drivers are mbedTLS's way to hardware keys).
+    static bool supports_credentials(const credentials& c) noexcept {
+        return !c || (!c.hardware_signer() && (c.key() == key_type::ecdsa_p256 || c.key() == key_type::rsa));
+    }
+
     static bool can_authenticate_client(const engine_config& c) noexcept {
         return c.client_auth == client_authentication::none || !c.pinned_certificates.empty() || static_cast<bool>(c.verify_trust) ||
                !c.trust_anchors.empty();
@@ -220,6 +236,7 @@ public:
         state_ = state::handshake;
         if (r == tls::role::server && (!config_ || (!detail::has_identity(*config_) && !config_->psk)))
             return fail(errc::no_local_identity), true;
+        if (config_ && !detail::credentials_usable<mbedtls_engine>(*config_)) return fail(errc::invalid_credentials), true; // #52
         // Secure by default (#48): client certificates asked for, and no way to authenticate them.
         if (r == tls::role::server && !can_authenticate_client(*config_)) return fail(errc::no_trust_policy), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
@@ -588,6 +605,9 @@ private:
             if (!list.ok()) return MBEDTLS_ERR_X509_INVALID_FORMAT;
             if (int e = mbedtls_x509_crt_parse_der(&chain, der.data(), der.size())) return e;
         }
+        if (id.signer || id.type == key_type::ed25519) return MBEDTLS_ERR_PK_FEATURE_UNAVAILABLE;
+        if (id.type == key_type::rsa) // the PKCS#8 key (#52)
+            return mbedtls_pk_parse_key(&key, id.key_der.data(), id.key_der.size(), nullptr, 0, &mbedtls_engine::random, this);
         // SEC 1 ECPrivateKey with the public key, which mbedTLS's parser requires for P-256.
         std::array<detail::byte, 121> sec1{0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20};
         std::ranges::copy(id.key, sec1.begin() + 7);
