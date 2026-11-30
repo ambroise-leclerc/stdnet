@@ -148,7 +148,8 @@ inline std::string_view without_root(std::string_view name) noexcept {
 // (RFC 6066 §3).
 inline std::string_view sni_host(std::string_view name) noexcept {
     name = without_root(name);
-    if (!name.empty() && (name.find(':') != name.npos || name.find_first_not_of("0123456789.") == name.npos)) return {};
+    if (name.size() > 255 || (!name.empty() && (name.find(':') != name.npos || name.find_first_not_of("0123456789.") == name.npos)))
+        return {};
     return name;
 }
 inline const credentials* select_identity(const engine_config& c, std::string_view requested) noexcept {
@@ -165,16 +166,27 @@ inline const credentials* select_identity(const engine_config& c, std::string_vi
     }
     return c.identity ? &c.identity : nullptr;
 }
-// The name a ticket is bound to (#49): SHA-256 of the requested server_name, ASCII lower case and
-// without its trailing dot (empty without server_name). A ticket is resumed only under the same
-// name, so a name served by another identity, or by none, never inherits its session.
-inline digest name_digest(std::string_view name) noexcept {
+// What a ticket is bound to (#49): SHA-256 of the requested server_name (its length, then the name
+// in ASCII lower case without its trailing dot; empty without server_name) and of the leaf
+// certificate of the identity this listener presents for it. A ticket resumes only under the same
+// name and while that identity is unchanged: another name, a name served by another identity or by
+// none, and a certificate renewed with listener::renew() get a full handshake. False if no
+// identity serves the name (no ticket then).
+inline bool ticket_binding(const engine_config& c, std::string_view name, digest& out) noexcept {
+    const auto* identity = select_identity(c, name);
+    if (!identity) return false;
+    name = without_root(name);
     sha256 h;
-    for (const char c : without_root(name)) {
-        const std::array<byte, 1> b{static_cast<byte>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c)};
+    const std::array<byte, 2> length{static_cast<byte>(name.size() >> 8), static_cast<byte>(name.size())};
+    h.update(length);
+    for (const char ch : name) {
+        const std::array<byte, 1> b{static_cast<byte>(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch)};
         h.update(b);
     }
-    return h.result();
+    const auto leaf = identity->leaf_certificate();
+    h.update(view(reinterpret_cast<const byte*>(leaf.data()), leaf.size()));
+    out = h.result();
+    return true;
 }
 inline bool has_identity(const engine_config& c) noexcept {
     return c.identity || std::ranges::any_of(c.identities, [](const named_identity& n) { return static_cast<bool>(n.identity); });
@@ -724,8 +736,10 @@ private:
     }
 
     void respond(view message, const detail::client_hello& hello, bool retry) noexcept {
-        // The identity for the name the client asked for (#49), else the default one.
-        requested_name_size_ = std::min(hello.server_name.size(), requested_name_.size());
+        // The identity for the name the client asked for (#49), else the default one. A name longer
+        // than any DNS name is refused rather than truncated (two such names would share a ticket).
+        if (hello.server_name.size() > requested_name_.size()) return fail(errc::unrecognized_name);
+        requested_name_size_ = hello.server_name.size();
         std::copy_n(hello.server_name.data(), requested_name_size_, requested_name_.begin());
         const auto* chosen = detail::select_identity(*config_, requested_server_name());
         const detail::identity* id = chosen ? chosen->native().get() : nullptr;
@@ -741,6 +755,8 @@ private:
         int psk_index = -1;
         detail::secret<> psk{};
         bool external = false;
+        detail::digest binding{};
+        const bool bindable = detail::ticket_binding(*config_, requested_server_name(), binding);
         if (hello.psk_count != 0 && hello.psk_dhe) {
             for (unsigned i = 0; i != hello.psk_count && psk_index < 0; ++i) {
                 detail::offered_psk offer;
@@ -748,8 +764,8 @@ private:
                 if (config_->psk && std::ranges::equal(offer.identity, detail::bytes(config_->psk.identity))) {
                     external = true;
                     psk_index = static_cast<int>(i);
-                } else if (config_->sessions && config_->client_auth == client_authentication::none && id &&
-                           open_ticket(offer.identity, detail::name_digest(requested_server_name()), psk)) {
+                } else if (config_->sessions && config_->client_auth == client_authentication::none && bindable &&
+                           open_ticket(offer.identity, binding, psk)) {
                     // A ticket only under the name it was issued for, and only while this
                     // listener has an identity for that name (#49).
                     // A server asking for client certificates neither issues nor accepts tickets
@@ -932,8 +948,8 @@ private:
     }
 
     // ---- tickets (server, #46): name(16) || nonce(12) || ChaCha20-Poly1305(payload) || tag(16), the
-    // payload being version(1) || issued_ms(8) || age_add(4) || psk(32) || server_name digest(32,
-    // #49). The key is the cache's.
+    // payload being version(1) || issued_ms(8) || age_add(4) || psk(32) || binding(32: the
+    // server_name and the identity, #49). The key is the cache's.
 
     static constexpr std::size_t ticket_payload = 1 + 8 + 4 + 32 + 32;
     static constexpr byte ticket_version = 2;
@@ -956,7 +972,9 @@ private:
         for (unsigned i = 0; i != 8; ++i) payload[1 + i] = static_cast<byte>(issued >> (56 - 8 * i));
         std::ranges::copy(age_add, payload.begin() + 9);
         std::ranges::copy(psk, payload.begin() + 13);
-        std::ranges::copy(detail::name_digest(requested_server_name()), payload.begin() + 45);
+        detail::digest binding{};
+        if (!detail::ticket_binding(*config_, requested_server_name(), binding)) return; // no identity: no ticket
+        std::ranges::copy(binding, payload.begin() + 45);
         detail::digest cipher_key{};
         std::memcpy(cipher_key.data(), key.secret.data(), cipher_key.size());
         detail::chacha_xor(cipher_key, iv, payload);
@@ -977,7 +995,7 @@ private:
         queue({ticket_message_.data(), ticket_message_.size(), detail::handshake_record, true, false});
     }
 
-    // Decrypts and checks a ticket of this cache, issued for the name of `name`; true with its PSK.
+    // Decrypts and checks a ticket of this cache, issued under `name` (its binding); true with its PSK.
     bool open_ticket(view identity, const detail::digest& name, detail::secret<>& psk) noexcept {
         if (identity.size() != ticket_size) return false;
         detail::session_store::ticket_key key;
@@ -1077,13 +1095,7 @@ private:
     }
 
     // SNI carries a DNS name: not an IP literal (RFC 6066 §3), without the trailing dot.
-    static std::string_view sni_name(std::string_view name) noexcept {
-        if (!name.empty() && name.back() == '.') name.remove_suffix(1);
-        if (name.empty() || name.size() > 255 || name.find(':') != name.npos ||
-            name.find_first_not_of("0123456789.") == name.npos)
-            return {};
-        return name;
-    }
+    static std::string_view sni_name(std::string_view name) noexcept { return detail::sni_host(name); }
 
     void send_client_hello() noexcept {
         if (!config_->random(std::as_writable_bytes(std::span(client_random_))) ||

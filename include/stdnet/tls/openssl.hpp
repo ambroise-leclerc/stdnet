@@ -526,8 +526,8 @@ private:
         }
         // Client: SNI, ALPN, trust.
         const auto name = std::string_view(config_->server_name);
-        std::string sni(name.ends_with('.') ? name.substr(0, name.size() - 1) : name);
-        if (!sni.empty() && !detail::ip_literal(sni) && SSL_set_tlsext_host_name(ssl_, sni.c_str()) != 1) return false;
+        const std::string sni(detail::sni_host(name)); // what requested_server_name() reports
+        if (!sni.empty() && SSL_set_tlsext_host_name(ssl_, sni.c_str()) != 1) return false;
         if (!config_->alpn.empty()) {
             std::string wire;
             for (const auto& p : config_->alpn) {
@@ -721,11 +721,14 @@ private:
         return SSL_CLIENT_HELLO_SUCCESS;
     }
 
-    // Server: a ticket carries the digest of the name it was issued for (#49), checked before it
-    // is resumed: another name, or one this listener has no identity for, gets a full handshake.
+    // Server: a ticket carries its binding (#49: the name it was issued for and the identity that
+    // served it), checked before it is resumed: another name, one this listener has no identity
+    // for, or a renewed identity gets a full handshake.
     static int bind_ticket(SSL* ssl, void* arg) {
-        const auto digest = detail::name_digest(static_cast<openssl_engine*>(arg)->requested_name_);
-        return SSL_SESSION_set1_ticket_appdata(SSL_get0_session(ssl), digest.data(), digest.size());
+        auto* self = static_cast<openssl_engine*>(arg);
+        detail::digest binding{}; // zeros without an identity: never accepted
+        detail::ticket_binding(*self->config_, self->requested_name_, binding);
+        return SSL_SESSION_set1_ticket_appdata(SSL_get0_session(ssl), binding.data(), binding.size());
     }
     static SSL_TICKET_RETURN check_ticket(SSL*, SSL_SESSION* session, const unsigned char*, std::size_t, SSL_TICKET_STATUS status,
                                           void* arg) {
@@ -734,9 +737,10 @@ private:
         auto* self = static_cast<openssl_engine*>(arg);
         void* data = nullptr;
         std::size_t size = 0;
-        const auto digest = detail::name_digest(self->requested_name_);
-        if (SSL_SESSION_get0_ticket_appdata(session, &data, &size) != 1 || size != digest.size() ||
-            std::memcmp(data, digest.data(), size) != 0 || !detail::select_identity(*self->config_, self->requested_name_))
+        detail::digest binding{};
+        if (!detail::ticket_binding(*self->config_, self->requested_name_, binding) ||
+            SSL_SESSION_get0_ticket_appdata(session, &data, &size) != 1 || size != binding.size() ||
+            std::memcmp(data, binding.data(), size) != 0)
             return SSL_TICKET_RETURN_IGNORE_RENEW;
         return status == SSL_TICKET_SUCCESS_RENEW ? SSL_TICKET_RETURN_USE_RENEW : SSL_TICKET_RETURN_USE;
     }
