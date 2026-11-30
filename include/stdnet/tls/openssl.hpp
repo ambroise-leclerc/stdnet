@@ -263,6 +263,8 @@ public:
         state_ = state::handshake;
         if (r == tls::role::server && (!config_ || (!detail::has_identity(*config_) && !config_->psk)))
             return fail(errc::no_local_identity), true;
+        // Secure by default (#48): client certificates asked for, and no way to authenticate them.
+        if (r == tls::role::server && !can_authenticate_client(*config_)) return fail(errc::no_trust_policy), true;
         if (r == tls::role::client && (!config_ || !can_authenticate_server(*config_))) return fail(errc::no_trust_policy), true;
         if (!supports(*config_)) return fail(errc::unsupported_parameters), true;
         if (!setup()) {
@@ -403,7 +405,7 @@ public:
     }
     bool resumed() const noexcept { return handshake_complete() && SSL_session_reused(ssl_) == 1; }
     std::string_view requested_server_name() const noexcept {
-        if (role_ == tls::role::client) return config_ ? detail::web_pki_name(config_->server_name) : std::string_view{};
+        if (role_ == tls::role::client) return config_ ? detail::sni_host(config_->server_name) : std::string_view{}; // as sent
         return requested_name_;
     }
 

@@ -335,7 +335,9 @@ l.renew(new_default_id, {{"api.example.com", new_api_id}});
   unknown name (or no name) fails with `unrecognized_name`.
 * `connection::requested_server_name()` (and `tls::stream`'s, and the engine's) is the name the
   client asked for on an accepted connection, with one identity as with several; the name sent on
-  an initiated one.
+  an initiated one, empty for an IP literal, which is not sent (RFC 6066 §3). The exception is
+  mbedTLS checking an IP address against the certificate (Web PKI): it sends what it checks, and
+  the accessor then reports it.
 * A session ticket is bound to the name it was issued for: it is resumed only under that name and
   while the listener has an identity for it, so a ticket cannot carry a client from one identity
   to another (or to a name the listener no longer serves) through a shared session cache. The
