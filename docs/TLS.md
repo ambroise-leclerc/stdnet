@@ -384,8 +384,10 @@ auto der = c.peer_certificate();                                                
   `can_authenticate_client(config)`).
 * A failed client authentication drops that connection only, like any failed handshake in the
   listener; `connection::peer_certificate()` on an accepted connection is the client's leaf.
-* A built-in server that asks for client certificates neither issues nor accepts tickets: every
-  connection authenticates its client (an external PSK still authenticates it by itself).
+* A server that asks for client certificates neither issues nor accepts tickets, whatever its
+  engine: every connection authenticates its client, even when its session cache is shared with a
+  listener without that policy whose tickets would otherwise skip the check (an external PSK
+  still authenticates the client by itself).
 
 | Engine | Request / require | Pins, sender | Trust anchors |
 |---|---|---|---|

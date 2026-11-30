@@ -595,6 +595,40 @@ void system_store_default() {
     CHECK(client.failed() && client.error() == tls::errc::unknown_ca);
 }
 
+// Two listeners share a session cache (#48): the first lets clients in without a certificate and
+// issues a ticket, the second requires one. The ticket must not let a client without a
+// certificate into the second: it gets a full handshake and certificate_required.
+template <class C, class S>
+void no_ticket_across_client_auth() {
+    tls::session_cache client_cache, server_cache;
+    auto cc = client_config();
+    cc->sessions = client_cache.native();
+    if (!C::supports(*cc)) return; // a client without session resumption (Schannel)
+    auto open = server_config();
+    open->sessions = server_cache.native();
+    auto strict = server_config();
+    strict->sessions = server_cache.native();
+    strict->client_auth = tls::client_authentication::require;
+    strict->pinned_certificates = {pem_certificate("/other-cert.pem")};
+    {
+        C client(cc);
+        S server(open);
+        client.set_role(tls::role::client);
+        server.set_role(tls::role::server);
+        pump(client, server);
+        REQUIRE(client.handshake_complete() && server.handshake_complete());
+        CHECK(transfer(server, client, "ticket") == "ticket"); // the ticket arrives with the data
+    }
+    C client(cc);
+    S server(strict);
+    client.set_role(tls::role::client);
+    server.set_role(tls::role::server);
+    pump(client, server);
+    CHECK(!server.handshake_complete() || !client.handshake_complete());
+    CHECK(server.failed());
+    CHECK(!server.resumed());
+}
+
 } // namespace
 
 // Registers the tests of one client engine against one server engine.
@@ -614,6 +648,7 @@ bool engine_pair(const char* label) {
     add("a pin that does not match is unknown_ca", &wrong_pin<C, S>);
     add("no common ALPN protocol", &no_common_alpn<C, S>);
     add("the trust decision accepts or rejects the server", &trust_decision<C, S>);
+    add("a ticket from a listener without client authentication does not skip it (#48)", &no_ticket_across_client_auth<C, S>);
     return true;
 }
 
