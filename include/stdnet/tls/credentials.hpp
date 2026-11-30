@@ -13,6 +13,11 @@
 
 #include "detail/rsa.hpp"
 #include "detail/wire.hpp"
+#if STDNET_TLS_ENGINE_ID == 2
+#include "detail/openssl_key.hpp"
+#elif STDNET_TLS_ENGINE_ID == 3
+#include "detail/mbedtls_key.hpp"
+#endif
 
 #include <cstdint>
 #include <cstring>
@@ -317,12 +322,22 @@ struct wipe_on_exit {
 };
 
 // Decrypts an EncryptedPrivateKeyInfo (PKCS#8 with PBES2, #52) into a PKCS#8, SEC 1 or PKCS#1 key.
-// The built-in engine has no decryption of its own: <stdnet/tls/openssl.hpp> and
-// <stdnet/tls/mbedtls.hpp> register their library's when they are included.
+// The built-in engine has no decryption of its own: the configured engine's library decrypts
+// (OpenSSL or mbedTLS, called directly), else the one whose engine header the program includes
+// (registered during dynamic initialisation).
 using key_decryptor = bool (*)(view encrypted, std::string_view passphrase, std::vector<byte>& out);
 inline key_decryptor& encrypted_key_decryptor() noexcept {
     static key_decryptor decryptor = nullptr;
     return decryptor;
+}
+inline key_decryptor configured_key_decryptor() noexcept {
+#if STDNET_TLS_ENGINE_ID == 2
+    return &openssl_decrypt_key;
+#elif STDNET_TLS_ENGINE_ID == 3
+    return &mbedtls_decrypt_key;
+#else
+    return encrypted_key_decryptor();
+#endif
 }
 
 // The label of the first PEM block ("PRIVATE KEY", "EC PRIVATE KEY", ...), empty if none.
@@ -454,7 +469,7 @@ public:
         if (key_pem.find_first_not_of(" \r\n\t") != key_pem.npos) return {}; // extra key material
         detail::parsed_key parsed;
         if (type == "ENCRYPTED PRIVATE KEY") {
-            const auto decrypt = detail::encrypted_key_decryptor();
+            const auto decrypt = detail::configured_key_decryptor();
             std::vector<detail::byte> plain;
             detail::wipe_on_exit erase_plain{plain};
             if (!decrypt || passphrase.empty() || !decrypt(key, passphrase, plain) || !detail::parse_private_key(plain, parsed)) return {};
