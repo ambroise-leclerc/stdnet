@@ -672,7 +672,14 @@ are listed as not applicable with their reason. Running them found and fixed (#5
 * a ClientHello with more than 128 extensions refused: any number of unknown extensions is now
   ignored, and duplicates are refused for the types the engine reads;
 * an unprotected application_data record during the handshake answered with `protocol_version`
-  (its record version) or `decode_error` (zero length) instead of `unexpected_message`.
+  (its record version) or `decode_error` (zero length) instead of `unexpected_message`;
+* a ClientHello offering a PSK without `signature_algorithms` refused with `missing_extension`:
+  RFC 8446 §9.2 requires that extension only without `pre_shared_key`; the engine now requires it
+  only when no PSK is agreed.
+
+Two deliberate differences remain, documented with the scripts: a client that lists no
+`psk_key_exchange_modes` the engine supports (psk_dhe_ke) gets no NewSessionTicket (RFC 8446
+§4.2.9: it could not use it), and repeated change_cipher_spec records are dropped (see above).
 
 **Public servers** (`public_servers.py`, nightly). The built-in client, accepting any chain
 through its trust-verification sender (the built-in engine has no Web PKI), against twenty public
