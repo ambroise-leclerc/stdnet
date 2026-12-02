@@ -208,12 +208,26 @@ that the kernel is measured against. Not done yet: running the examples in simav
 W5500, and the `arm-none-eabi` and ESP-IDF jobs, which exist for TLS (`embedded`, `esp-idf`) and
 join the profile as #5 and #6 start.
 
-## 7. Open points for the spike (#1)
+## 7. Results of the spike (#1)
 
-* The flash and RAM of the sender kernel against a callback baseline, on an ATmega328P (32 KiB of
-  flash, 2 KiB of RAM) and an ATmega1284P: the go/no-go figure.
-* Whether `std::execution` can be used as is on the freestanding library (stdexec does not build
-  for AVR) or needs a small dedicated kernel with the same customization points.
-* The size of the operation state of each sender, and whether `connect`-ing a pipeline stays in
-  the caller's frame without extra storage.
-* The cost of `net::error_code` against a bare enum on the error channel.
+A sender kernel (`just`, `then`, `let_value`, `repeat_until`, a stop token) and a W5500 context were
+written on the freestanding libstdc++ (`embedded/`, the kernel is 280 lines), and a TCP echo
+server was built with senders and with callbacks on the same W5500 driver for the ATmega328P and the
+ATmega2560. Full table and method: [embedded/docs/FOOTPRINT.md](../embedded/docs/FOOTPRINT.md).
+
+| ATmega328P, two connections | Flash | RAM beyond the buffers | Stack (estimate) |
+|---|---|---|---|
+| callbacks | 1400 B | 21 B | 59 B |
+| senders | 2860 B | 253 B | 70 B |
+
+* **The profile is viable**: the sender vocabulary of §2 runs on 8-bit AVR with no heap, no exceptions
+  and no recursion, for 1.5 KB of flash and about 118 bytes of operation state per connection.
+* **No stdexec**: it does not build for AVR; the dedicated kernel with the same member protocol is the
+  path, and the error channel is a one-byte `errc` (§3.1), which `as_expected`-style code can use unchanged.
+* **Operation-state size is the number to lower** for the smallest part (levers in the footprint
+  report); on the ATmega328P the profile states the number of connections as a template argument.
+* **Not yet verified on hardware**: the echo servers ran against a W5500 model on the host; running
+  them on an ATmega328P with a W5500 module (or in simavr) is the first step of #3.
+
+Still open for the profiles: whether `std::execution` itself can replace the small kernel on the
+freestanding library, and the cost of `net::error_code` against the bare enum (§3.1).
