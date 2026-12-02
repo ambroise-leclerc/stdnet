@@ -94,7 +94,9 @@ The profile is **one thread plus interrupts**.
 
 ### 3.4 Time
 
-Timers need a `steady_clock::now()` backed by a hardware timer. The profile's
+Timers need a `steady_clock::now()` backed by a hardware timer. The toolchain has no `<chrono>`:
+durations come from ETL's `libstd` `chrono` or from a small type of the profile with the same
+members. The profile's
 `net::steady_clock` has a `duration` of integral ticks with a period chosen by the part's profile
 (milliseconds by default, and 1 µs where the timer allows it). Guarantees:
 
@@ -154,7 +156,8 @@ avr-gcc 14.2 from the modern-avr toolchain, the one ETL's CI uses.
 
 **Decision.** The embedded kernel builds on the toolchain's **freestanding libstdc++**
 (`<concepts>`, `<coroutine>`, `<expected>`, `<optional>`, `<variant>`, `<span>`; not `<system_error>`,
-hence §3.1). ETL provides the **hardware layer**; `ETLSTD` stays a fallback for older toolchains
+hence §3.1; nor `<chrono>`, `<cstring>`, `<string>` or `<vector>`, checked with the toolchain of the
+`avr` CI job). ETL provides the **hardware layer**; `ETLSTD` stays a fallback for older toolchains
 and is not a dependency of the profile.
 
 | ETL part | Use in the profile |
@@ -194,8 +197,16 @@ Each profile issue states the capacities, the flash and RAM budget and the examp
 The profile is conformant when one echo program, written once with only the names of §2 and the
 `net::error_code` of §3.1, compiles and passes **against hosted stdnet and against the embedded
 context** (on the host, over a mocked device; on the part, in simulation where a simulator
-exists). The program lives under `tests/embedded/` and is added with the spike (#1); the
-cross-builds and the footprint reports (flash, RAM, `avr-size`) are #8's.
+exists). The program lives under `tests/embedded/` and is added with the spike (#1).
+
+The cross-builds and the footprint reports are the CI job `avr` (#8): it builds every
+`tests/embedded/avr/*.cpp` for the ATmega328P, 1284P, 2560 and 4809 with the modern-avr GCC 14.2
+toolchain, prints flash and RAM per part in the job summary, and fails when an example does not fit
+(`python3 tests/embedded/avr/run.py`). Until the kernel exists the only example is `probe.cpp`: the
+freestanding facilities of §4 used together and an operation state in static storage, the floor
+that the kernel is measured against. Not done yet: running the examples in simavr with a mocked
+W5500, and the `arm-none-eabi` and ESP-IDF jobs, which exist for TLS (`embedded`, `esp-idf`) and
+join the profile as #5 and #6 start.
 
 ## 7. Open points for the spike (#1)
 
