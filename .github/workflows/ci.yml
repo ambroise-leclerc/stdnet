@@ -233,7 +233,9 @@ jobs:
           echo "$HOME/avr-toolchain/bin" >> "$GITHUB_PATH"
       - run: avr-g++ --version | head -n 1
       - run: python3 tests/embedded/avr/run.py --markdown avr-report.md
-      - run: if [ -f avr-report.md ]; then { echo "### AVR footprint"; cat avr-report.md; } >> "$GITHUB_STEP_SUMMARY"; fi
+      - run: python3 embedded/tools/footprint.py --markdown avr-echo-report.md
+      - run: |
+          { echo "### AVR footprint"; cat avr-report.md; echo; echo "### Echo server (#1): senders against callbacks"; cat avr-echo-report.md; } >> "$GITHUB_STEP_SUMMARY"
         if: always()
 
   esp-idf:
