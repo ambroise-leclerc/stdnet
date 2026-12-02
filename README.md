@@ -8,7 +8,7 @@ C++26 brings senders and receivers (`std::execution`). **stdnet** is a header-on
 what a standard networking library built on that model could look like: sockets, a TAPS
 connection layer and TLS 1.3, all as senders you can compose or `co_await`.
 
-**Version 0.4** · C++23 · Linux, macOS, Windows, ESP32, RP2040 · Apache 2.0 with LLVM exception
+**Version 0.5** · C++23 · Linux, macOS, Windows, ESP32, RP2040 · Apache 2.0 with LLVM exception
 
 ## Highlights
 
@@ -21,6 +21,7 @@ connection layer and TLS 1.3, all as senders you can compose or `co_await`.
 | **TLS 1.3, four engines** | A dependency-free built-in engine (client and server, reviewed for constant time), or OpenSSL, mbedTLS and Schannel. |
 | **Fast** | No heap allocation and no `epoll_ctl` per operation; server CPU per message on par with raw sockets and Asio. |
 | **Happy Eyeballs** | `initiate` races the resolved addresses (RFC 8305). |
+| **Embedded profile** | Specified in [docs/EMBEDDED.md](docs/EMBEDDED.md), with a spike (`embedded/`): a 280-line sender kernel and a W5500 echo server that fit an ATmega328P, measured against a callback version. Not yet run on hardware. |
 | **Named module** | `import stdnet;`, with feature-test macros in `<stdnet/version.hpp>`. |
 
 ## Contents
@@ -112,7 +113,7 @@ Consume stdnet with `add_subdirectory` or `FetchContent` and link `stdnet::stdne
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(stdnet GIT_REPOSITORY https://github.com/ambroise-leclerc/stdnet.git GIT_TAG v0.4)
+FetchContent_Declare(stdnet GIT_REPOSITORY https://github.com/ambroise-leclerc/stdnet.git GIT_TAG v0.5)
 FetchContent_MakeAvailable(stdnet)
 target_link_libraries(app PRIVATE stdnet::stdnet)
 ```
@@ -299,7 +300,7 @@ to pass, including platform builds, sanitizers, and the benchmark smoke test. Th
 requirements also apply to administrators; force pushes and branch deletion are disabled.
 No additional reviewer approval is required.
 
-After merging the release pull request, create the version tag (for example, `v0.4`) on the released commit in `main` and publish the corresponding
+After merging the release pull request, create the version tag (for example, `v0.5`) on the released commit in `main` and publish the corresponding
 GitHub release. Merge `main` back into `develop` before continuing development so both branches
 share the release history. Release fixes follow the same pull request and CI requirements.
 
