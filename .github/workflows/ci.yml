@@ -198,8 +198,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: |
-          for i in 1 2 3; do sudo timeout 120 apt-get update && break; done
-          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
+          .github/scripts/apt-install.sh gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
       - run: python3 tests/embedded/run.py --markdown embedded-report.md
       - run: if [ -f embedded-report.md ]; then cat embedded-report.md >> "$GITHUB_STEP_SUMMARY"; fi
         if: always()
@@ -297,8 +296,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: |
-          for i in 1 2 3; do sudo timeout 120 apt-get update && break; done
-          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib ninja-build
+          .github/scripts/apt-install.sh gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib ninja-build
       - run: git clone -q --depth 1 --branch 2.3.1 https://github.com/raspberrypi/pico-sdk.git ~/pico-sdk
       - name: Build
         run: |
