@@ -283,6 +283,7 @@ Not done yet:
 | [docs/SPEC.md](docs/SPEC.md) | The specification: design decisions, API, semantics |
 | [docs/TLS.md](docs/TLS.md) | TLS: engines, trust policy, identities, resumption, footprint, constant time, conformance |
 | [docs/TLS-AUDIT.md](docs/TLS-AUDIT.md) | Scope and material for the external audit |
+| [docs/EMBEDDED.md](docs/EMBEDDED.md) | The embedded profile of `<network>`: subset, deviations, hardware layer (specification) |
 | [docs/PERF.md](docs/PERF.md) | Benchmarks against raw sockets and Asio: method, statistics, results |
 | [docs/RESEARCH.md](docs/RESEARCH.md) | Survey of the papers the design is based on |
 
