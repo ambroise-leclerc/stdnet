@@ -47,18 +47,18 @@ through the context's pointers reach every `ready` and `complete`), not a measur
 
 | Part | Version | Flash (.text + .data) | RAM (.bss) | RAM without the buffers | Application object | Stack (worst case) |
 |---|---|---|---|---|---|---|
-| atmega328p | senders | 3600 B (11.0%) | 433 B (21.1%) | 305 B | 416 B | 81 B |
+| atmega328p | senders | 3656 B (11.2%) | 433 B (21.1%) | 305 B | 416 B | 81 B |
 | atmega328p | callbacks | 1668 B (5.1%) | 149 B (7.3%) | 21 B | 132 B | 70 B |
-| atmega2560 | senders | 3770 B (1.4%) | 433 B (5.3%) | 305 B | 416 B | 93 B |
+| atmega2560 | senders | 3826 B (1.5%) | 433 B (5.3%) | 305 B | 416 B | 93 B |
 | atmega2560 | callbacks | 1810 B (0.7%) | 149 B (1.8%) | 21 B | 132 B | 84 B |
 
-atmega328p: senders cost +1932 B of flash (2.16x), +284 B of RAM beyond the buffers, +11 B of stack.
+atmega328p: senders cost +1988 B of flash (2.19x), +284 B of RAM beyond the buffers, +11 B of stack.
 
-atmega2560: senders cost +1960 B of flash (2.08x), +284 B of RAM beyond the buffers, +9 B of stack.
+atmega2560: senders cost +2016 B of flash (2.11x), +284 B of RAM beyond the buffers, +9 B of stack.
 
 ## What it shows
 
-* **Flash**: the senders cost about 1.9 KB more, twice the callback version, 11% of an ATmega328P's flash.
+* **Flash**: the senders cost about 2 KB more, 2.2 times the callback version, 11% of an ATmega328P's flash.
   The kernel itself is small (the toolchain probe of #8 is 362 bytes); the bytes are the instantiations of
   the operation states and receivers of the pipeline, one set per distinct pipeline.
 * **RAM**: about 140 bytes of operation state per connection, against about 10 bytes of state for the callback
@@ -85,7 +85,7 @@ atmega2560: senders cost +1960 B of flash (2.08x), +284 B of RAM beyond the buff
 ## Recommendation
 
 * **Go** for the profiles that have the memory: ATmega644/1284P, ATmega2560, megaAVR 0-series and AVR Dx
-  (#3, #4), ARM Cortex-M (#5) and ESP32 (#6). On them, 1.9 KB of flash and about 140 bytes per connection
+  (#3, #4), ARM Cortex-M (#5) and ESP32 (#6). On them, 2 KB of flash and about 140 bytes per connection
   are small, and the sender vocabulary is the same as hosted stdnet.
 * **Go, with a budget, for the ATmega328P**: two connections take 21% of its 2 KB of RAM and the W5500 has
   eight sockets, so a sender server serving all of them would spend about 1 KB of RAM on operation states

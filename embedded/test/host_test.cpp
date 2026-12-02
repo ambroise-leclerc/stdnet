@@ -225,6 +225,7 @@ static void test_stop() {
     src.request_stop();
     ctx.poll();
     CHECK(out == 2);
+    CHECK(chip.status(3) == 0x00); // the stopped listener is closed
 }
 
 int main() {
