@@ -208,7 +208,8 @@ struct upon_error_sender {
 
 template <class S, class F>
 struct let_value_sender {
-    using inner_sender = apply_result_t<F, typename S::value_type>;
+    // f is called with the value kept in the operation state, as an lvalue.
+    using inner_sender = apply_result_t<F, std::add_lvalue_reference_t<typename S::value_type>>;
     using value_type = typename inner_sender::value_type;
     S s;
     F f;

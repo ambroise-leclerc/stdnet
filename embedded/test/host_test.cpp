@@ -61,6 +61,13 @@ static void test_kernel() {
     op.start();
     CHECK(done && out == 42);
 
+    // a handler that takes its argument by reference (the value lives in the operation state)
+    auto byref = sk::just(20) | sk::let_value([](int& v) { return sk::just(v + 1); });
+    auto byref_op = sk::connect(byref, int_receiver{&out, &done});
+    done = false;
+    byref_op.start();
+    CHECK(done && out == 21);
+
     // repeat_until runs a synchronous sender in a loop, without recursion
     int count = 0;
     auto r = sk::just(1) | sk::then([&count](int) { return ++count; }) | sk::repeat_until([](int n) { return n == 100000; });
