@@ -433,6 +433,7 @@ standard TLS or a platform library: user code of §9.1 does not change with the 
 | TLS 1.3 server: `listen` with `security_parameters`, `tls::stream`, built-in engine (#33) | Done — constant-time review on x86-64 and Cortex-M, no external audit ([TLS.md](TLS.md)) |
 | TLS 1.3 client: `initiate` with `security_parameters`, `tls::stream`, pinning and trust verification (#33) | Done — no Web PKI path validation in the built-in engine ([TLS.md](TLS.md)) |
 | TLS engines: concept, OpenSSL (Web PKI), mbedTLS, RFC 8449 record size limit, Cortex-M footprint (#33) | Done — mbedTLS not yet measured on ESP32 / RP2040 hardware ([TLS.md](TLS.md)) |
+| Embedded profile (microcontrollers) | Specified in [EMBEDDED.md](EMBEDDED.md), not implemented (#9) |
 | QUIC, framers, sequence-sender listener | Not started (§10) |
 | `std::execution` backend | stdexec (NVIDIA) today; switches to `<execution>` when `__cpp_lib_senders` is defined |
 | Configuration, feature detection, named module (§12) | Done — module built and tested with Clang; GCC 15 blocked by stdexec in the global module fragment |
