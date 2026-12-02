@@ -271,7 +271,8 @@ struct accept_sender {
 };
 
 // async_receive(ctx, id, buf, len): set_value(n) with the bytes read (one read of what is
-// available); n == 0 is the end of stream (the peer closed), as in SPEC §3.3.
+// available); n == 0 is the end of stream (the peer sent FIN), as in SPEC §3.3; a connection that
+// was reset completes with set_error(errc::connection_reset).
 template <class Spi>
 struct receive_sender {
     using value_type = std::uint16_t;
@@ -298,8 +299,12 @@ struct receive_sender {
         }
         static void complete(node* n) noexcept {
             auto& o = *static_cast<op*>(n);
-            if (o.stopped) o.r.set_stopped();
-            else o.r.set_value(o.dev().receive(o.id, o.buf, o.len));
+            if (o.stopped) return o.r.set_stopped();
+            const std::uint16_t got = o.dev().receive(o.id, o.buf, o.len);
+            // Nothing left to read: ESTABLISHED cannot be here with a length, CLOSE_WAIT is the peer's
+            // FIN (end of stream), anything else is a connection that was reset or timed out.
+            if (got == 0 && o.len != 0 && o.dev().status(o.id) != sr_close_wait) return o.r.set_error(errc::connection_reset);
+            o.r.set_value(got);
         }
     };
     template <class R>

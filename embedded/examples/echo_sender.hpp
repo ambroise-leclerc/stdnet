@@ -20,6 +20,7 @@ inline constexpr std::uint8_t connections = 2;
 template <class Spi>
 auto serve(w5::context<Spi>& ctx, std::uint8_t id, std::uint8_t* buf) {
     auto echo = w5::async_receive(ctx, id, buf, buffer_bytes)
+              | sk::upon_error([](sk::errc) { return std::uint16_t{0}; })
               | sk::let_value([&ctx, id, buf](std::uint16_t n) {
                     return w5::async_send(ctx, id, buf, n) | sk::upon_error([](sk::errc) { return std::uint16_t{0}; });
                 })
