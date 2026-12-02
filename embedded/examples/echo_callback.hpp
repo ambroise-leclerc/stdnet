@@ -35,7 +35,7 @@ public:
             } else if (sr == w5::sr_established || sr == w5::sr_close_wait) {
                 const std::uint16_t n = dev_.receive(id, buf_[id], buffer_bytes);
                 if (n != 0) on_data_(*this, id, buf_[id], n);
-                else if (sr == w5::sr_close_wait && dev_.tx_idle(id)) dev_.close(id); // after the last SEND
+                else if (sr == w5::sr_close_wait && dev_.tx_idle(id)) dev_.disconnect(id); // after the last SEND
             }
         }
     }

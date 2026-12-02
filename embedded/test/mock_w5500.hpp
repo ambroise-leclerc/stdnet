@@ -35,7 +35,7 @@ public:
         for (char c : s) rx_[id][rx_wr_[id]++ & (ring - 1)] = static_cast<std::uint8_t>(c);
         put16(sock_[id], 0x26, static_cast<std::uint16_t>(rx_wr_[id] - get16(sock_[id], 0x28)));
     }
-    void client_reset(int id) { sock_[id][0x03] = 0x00; }                            // RST: the socket is closed
+    void client_reset(int id) { sock_[id][0x03] = 0x00; reset(id); }                          // RST: the socket is closed
     void stall_tx(int id) { put16(sock_[id], 0x20, 0); }                             // the peer's window is full
     void client_close(int id) { sock_[id][0x03] = 0x1C; }                            // FIN: CLOSE_WAIT
     std::string client_receive(int id) { std::string r = std::move(sent_[id]); sent_[id].clear(); return r; }

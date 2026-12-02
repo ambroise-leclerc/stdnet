@@ -94,6 +94,9 @@ public:
         }
         if (status(id) == sr_init) command(id, cr_listen);
     }
+    // The TCP shutdown (FIN handshake); the socket is closed when the peer has answered or the
+    // chip's retransmission timeout expired.
+    void disconnect(std::uint8_t id) noexcept { command(id, cr_discon); }
     void close(std::uint8_t id) noexcept { command(id, cr_close); }
 
     // Reads up to `n` bytes from the receive buffer into `dst` and releases them.
@@ -248,7 +251,11 @@ struct accept_sender {
         }
         static bool ready(node* n) noexcept {
             auto& o = *static_cast<op*>(n);
-            return o.stop_requested() || o.connected();
+            if (o.stop_requested()) return true;
+            // A listener whose socket closed (a failed handshake, a reset) listens again.
+            const std::uint8_t sr = o.dev().status(o.id);
+            if (sr == sr_closed || sr == sr_init) o.dev().listen(o.id, o.port);
+            return sr == sr_established || sr == sr_close_wait;
         }
         static void complete(node* n) noexcept {
             auto& o = *static_cast<op*>(n);
@@ -334,8 +341,8 @@ struct send_sender {
     op<R> connect(R r) const noexcept { return op<R>(r, *ctx, id, data, len); }
 };
 
-// async_close(ctx, id): closes the socket once its last SEND is over (or the socket is gone), so that
-// the data a peer is owed is not discarded; completes with set_value().
+// async_close(ctx, id): shuts the connection down once its last SEND is over, so that the data a peer
+// is owed is not discarded, and completes with set_value() when the socket is closed.
 template <class Spi>
 struct close_sender {
     using value_type = void;
@@ -346,18 +353,26 @@ struct close_sender {
     struct op : detail::op_base<Spi, R> {
         using base = detail::op_base<Spi, R>;
         using node = typename base::node;
+        bool shutdown = false;
         op(R r, context<Spi>& c, std::uint8_t i) noexcept : base(r, c, i, &ready, &complete) {}
         op(const op&) = delete;
         void start() noexcept { this->ctx->add(*this); }
         static bool ready(node* n) noexcept {
             auto& o = *static_cast<op*>(n);
-            return o.stop_requested() || o.dev().tx_idle(o.id) || o.dev().status(o.id) == sr_closed;
+            if (o.stop_requested()) return true;
+            if (!o.shutdown) {
+                if (o.dev().status(o.id) != sr_closed) {
+                    if (!o.dev().tx_idle(o.id)) return false;
+                    o.dev().disconnect(o.id);
+                }
+                o.shutdown = true;
+            }
+            return o.dev().status(o.id) == sr_closed;
         }
         static void complete(node* n) noexcept {
             auto& o = *static_cast<op*>(n);
-            if (o.stopped) return o.r.set_stopped();
-            o.dev().close(o.id);
-            o.r.set_value();
+            if (o.stopped) o.r.set_stopped();
+            else o.r.set_value();
         }
     };
     template <class R>

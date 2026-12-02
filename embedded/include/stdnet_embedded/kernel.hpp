@@ -210,10 +210,13 @@ struct let_value_sender {
     class op {
         struct recv {
             op* self;
+            // The value is kept in the operation state: the sender that f returns may refer to it
+            // until it completes.
             template <class... Vs>
             void set_value(Vs&&... vs) noexcept {
+                if constexpr (sizeof...(Vs) != 0) self->arg_ = (..., std::forward<Vs>(vs));
                 auto& next = self->second_.emplace([&] {
-                    return stdnet::embedded::connect(self->f_(std::forward<Vs>(vs)...), self->r_);
+                    return stdnet::embedded::connect(self->call(), self->r_);
                 });
                 next.start();
             }
@@ -228,8 +231,16 @@ struct let_value_sender {
         void start() noexcept { first_.start(); }
 
     private:
+        struct no_value {};
+        using arg_type = std::conditional_t<std::is_void_v<typename S::value_type>, no_value, typename S::value_type>;
+        decltype(auto) call() {
+            if constexpr (std::is_void_v<typename S::value_type>) return f_();
+            else return f_(arg_);
+        }
+
         R r_;
         F f_;
+        arg_type arg_{};
         connect_result_t<S, recv> first_;
         manual<connect_result_t<inner_sender, R>> second_;
     };

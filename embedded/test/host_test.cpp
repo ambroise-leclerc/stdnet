@@ -98,6 +98,11 @@ static void test_echo(const char* name) {
     CHECK(chip.client_receive(1) == "second");
     CHECK(chip.client_receive(0) == "first");
 
+    // a listening socket that closes (a failed handshake) listens again
+    chip.client_reset(1);
+    settle(app);
+    CHECK(chip.status(1) == 0x14);
+
     // the peer closes: the socket is closed and listens again, and the next client is served
     chip.client_close(0);
     settle(app);
