@@ -2,7 +2,9 @@
 # apt-get update and install for the CI jobs, bounded in time: a mirror that stalls (a 463 MB
 # libstdc++-arm-none-eabi-newlib download took 9 minutes on one run, against under a minute usually) makes
 # the attempt fail after its limit and start again, resuming the partial download, instead of holding the
-# job for hours. Usage: apt-install.sh package...
+# job for hours. Only the downloads are killed on a timeout: the install itself then runs from the local
+# cache, unbounded, because interrupting dpkg while it unpacks would leave its database to repair.
+# Usage: apt-install.sh package...
 set -u
 sudo=""
 [ "$(id -u)" -ne 0 ] && sudo="sudo"
@@ -18,4 +20,5 @@ attempt() { # attempt <seconds> <apt-get arguments...>
 }
 
 attempt 120 update || exit 1
-attempt 300 install -y --no-install-recommends "$@" || exit 1
+attempt 300 install --download-only -y --no-install-recommends "$@" || exit 1
+$sudo apt-get "${opts[@]}" install -y --no-install-recommends "$@"
