@@ -218,7 +218,7 @@ ATmega2560. Full table and method: [embedded/docs/FOOTPRINT.md](../embedded/docs
 | ATmega328P, two connections | Flash | RAM beyond the buffers | Stack (estimate) |
 |---|---|---|---|
 | callbacks | 1668 B | 21 B | 70 B |
-| senders | 3442 B | 293 B | 80 B |
+| senders | 3462 B | 293 B | 80 B |
 
 * **The profile is viable**: the sender vocabulary of §2 runs on 8-bit AVR with no heap, no exceptions
   and no recursion, for 1.8 KB of flash and about 135 bytes of operation state per connection.

@@ -178,17 +178,20 @@ public:
         *tail = &n;
     }
 
-    // One pass: completes every ready operation, including those started by the completions.
-    // Never blocks. Returns the number of completions.
+    // One pass over the operations pending when it starts: completes the ready ones. An operation
+    // started by a completion waits for the next pass, so a busy connection cannot starve the others
+    // or keep poll() from returning. Never blocks. Returns the number of completions.
     std::uint8_t poll() noexcept {
+        std::uint8_t visits = 0;
+        for (const node* n = head_; n; n = n->next) ++visits;
         std::uint8_t done = 0;
-        for (node** pp = &head_; *pp;) {
+        node** pp = &head_;
+        while (visits-- != 0 && *pp) {
             node* n = *pp;
             if (n->ready(n)) {
-                *pp = n->next;
+                *pp = n->next; // unlinked before the completion, which may queue operations at the tail
                 n->complete(n);
                 ++done;
-                pp = &head_; // the list may have changed
             } else {
                 pp = &n->next;
             }
