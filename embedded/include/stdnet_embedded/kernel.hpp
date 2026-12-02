@@ -166,7 +166,7 @@ struct then_sender {
 template <class S, class F>
 struct upon_error_sender {
     using value_type = typename S::value_type;
-    static_assert(std::is_convertible_v<std::invoke_result_t<F&, errc>, value_type>,
+    static_assert(std::is_void_v<value_type> || std::is_convertible_v<std::invoke_result_t<F&, errc>, value_type>,
                   "the handler returns the upstream value type");
     S s;
     F f;
@@ -177,7 +177,14 @@ struct upon_error_sender {
             op* self;
             template <class... Vs>
             void set_value(Vs&&... vs) noexcept { self->r_.set_value(std::forward<Vs>(vs)...); }
-            void set_error(errc e) noexcept { self->r_.set_value(self->f_(e)); }
+            void set_error(errc e) noexcept {
+                if constexpr (std::is_void_v<value_type>) {
+                    self->f_(e);
+                    self->r_.set_value();
+                } else {
+                    self->r_.set_value(self->f_(e));
+                }
+            }
             void set_stopped() noexcept { self->r_.set_stopped(); }
             stop_token get_stop_token() const noexcept { return stdnet::embedded::get_stop_token(self->r_); }
         };
@@ -266,8 +273,13 @@ struct repeat_until_sender {
             op* self;
             template <class... Vs>
             void set_value(Vs&&... vs) noexcept {
-                if (self->done_(vs...)) return self->r_.set_value();
-                if (self->running_) self->again_ = true;
+                if (self->done_(vs...)) {
+                    // Completing may destroy the operation: tell a loop still running in start()
+                    // before, and do not touch the operation afterwards.
+                    if (self->loop_) self->loop_->done = true;
+                    return self->r_.set_value();
+                }
+                if (self->loop_) self->loop_->again = true;
                 else self->run();
             }
             void set_error(errc e) noexcept { self->r_.set_error(e); }
@@ -281,21 +293,29 @@ struct repeat_until_sender {
         void start() noexcept { run(); }
 
     private:
+        // A completion that happens while the inner operation is starting only sets a flag of this
+        // loop; one that comes later (from the context's poll) calls run() again. The flags are on the
+        // stack, so that nothing reads the operation after it completed downstream.
+        struct loop_state {
+            bool again = false;
+            bool done = false;
+        };
+
         void run() noexcept {
+            loop_state st;
+            loop_ = &st;
             do {
-                again_ = false;
-                running_ = true;
+                st.again = false;
                 auto& inner = inner_.emplace([&] { return stdnet::embedded::connect(s_, recv{this}); });
                 inner.start();
-                running_ = false;
-            } while (again_);
+            } while (st.again && !st.done);
+            if (!st.done) loop_ = nullptr;
         }
 
         R r_;
         P done_;
         S s_;
-        bool running_ = false;
-        bool again_ = false;
+        loop_state* loop_ = nullptr;
         manual<connect_result_t<S, recv>> inner_;
     };
 

@@ -47,18 +47,18 @@ through the context's pointers reach every `ready` and `complete`), not a measur
 
 | Part | Version | Flash (.text + .data) | RAM (.bss) | RAM without the buffers | Application object | Stack (worst case) |
 |---|---|---|---|---|---|---|
-| atmega328p | senders | 3278 B (10.0%) | 421 B (20.6%) | 293 B | 404 B | 78 B |
+| atmega328p | senders | 3334 B (10.2%) | 421 B (20.6%) | 293 B | 404 B | 80 B |
 | atmega328p | callbacks | 1668 B (5.1%) | 149 B (7.3%) | 21 B | 132 B | 70 B |
-| atmega2560 | senders | 3450 B (1.3%) | 421 B (5.1%) | 293 B | 404 B | 90 B |
+| atmega2560 | senders | 3504 B (1.3%) | 421 B (5.1%) | 293 B | 404 B | 92 B |
 | atmega2560 | callbacks | 1810 B (0.7%) | 149 B (1.8%) | 21 B | 132 B | 84 B |
 
-atmega328p: senders cost +1610 B of flash (1.97x), +272 B of RAM beyond the buffers, +8 B of stack.
+atmega328p: senders cost +1666 B of flash (2.00x), +272 B of RAM beyond the buffers, +10 B of stack.
 
-atmega2560: senders cost +1640 B of flash (1.91x), +272 B of RAM beyond the buffers, +6 B of stack.
+atmega2560: senders cost +1694 B of flash (1.94x), +272 B of RAM beyond the buffers, +8 B of stack.
 
 ## What it shows
 
-* **Flash**: the senders cost about 1.6 KB more, twice the callback version, 10% of an ATmega328P's flash.
+* **Flash**: the senders cost about 1.7 KB more, twice the callback version, 10% of an ATmega328P's flash.
   The kernel itself is small (the toolchain probe of #8 is 362 bytes); the bytes are the instantiations of
   the operation states and receivers of the pipeline, one set per distinct pipeline.
 * **RAM**: about 135 bytes of operation state per connection, against about 10 bytes of state for the callback
@@ -67,7 +67,7 @@ atmega2560: senders cost +1640 B of flash (1.91x), +272 B of RAM beyond the buff
   description). This is the number to lower; the obvious levers are not storing the sender in
   `repeat_until` (reconnect from a constexpr description), sharing the `ctx` and `id` captures, and
   dropping the per-node `ready` pointer by dispatching on the operation kind.
-* **Stack**: 70 to 90 bytes, within 8 bytes of the callback version: the sender chain does not recurse
+* **Stack**: 70 to 92 bytes, within 10 bytes of the callback version: the sender chain does not recurse
   (`repeat_until` turns synchronous completions into a loop, and the I/O completions come from `poll()`).
 * **Behaviour**: the same, checked against the W5500 model. The one difference is on purpose: the callback
   version spins when the transmit buffer is full, the sender version waits without blocking the loop.
@@ -85,7 +85,7 @@ atmega2560: senders cost +1640 B of flash (1.91x), +272 B of RAM beyond the buff
 ## Recommendation
 
 * **Go** for the profiles that have the memory: ATmega644/1284P, ATmega2560, megaAVR 0-series and AVR Dx
-  (#3, #4), ARM Cortex-M (#5) and ESP32 (#6). On them, 1.6 KB of flash and about 135 bytes per connection
+  (#3, #4), ARM Cortex-M (#5) and ESP32 (#6). On them, 1.7 KB of flash and about 135 bytes per connection
   are small, and the sender vocabulary is the same as hosted stdnet.
 * **Go, with a budget, for the ATmega328P**: two connections take 21% of its 2 KB of RAM and the W5500 has
   eight sockets, so a sender server serving all of them would spend about 1 KB of RAM on operation states

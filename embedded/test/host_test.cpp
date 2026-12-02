@@ -51,6 +51,29 @@ static void test_kernel() {
     rop.start();
     CHECK(done && count == 100000);
 
+    // upon_error on a void-valued sender compiles and passes the value through
+    auto ue = sk::just() | sk::upon_error([](sk::errc) {});
+    auto uop = sk::connect(ue, void_receiver{&done});
+    done = false;
+    uop.start();
+    CHECK(done);
+
+    // The receiver of a loop that completes synchronously may destroy the operation: nothing reads it
+    // afterwards (ASan watches this).
+    struct del_receiver {
+        void** slot;
+        void (*del)(void*);
+        void set_value() noexcept { del(*slot); }
+        void set_error(sk::errc) noexcept {}
+        void set_stopped() noexcept {}
+    };
+    auto once = sk::just(1) | sk::repeat_until([](int) { return true; });
+    using once_op = sk::connect_result_t<decltype(once), del_receiver>;
+    void* slot = nullptr;
+    auto* heap_op = new once_op(sk::connect(once, del_receiver{&slot, [](void* p) { delete static_cast<once_op*>(p); }}));
+    slot = heap_op;
+    heap_op->start();
+
 }
 
 // ---------------------------------------------------------------------------------- echo servers
