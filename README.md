@@ -117,6 +117,9 @@ FetchContent_MakeAvailable(stdnet)
 target_link_libraries(app PRIVATE stdnet::stdnet)
 ```
 
+As a dependency, stdnet adds nothing to the host's `cmake --install`; configure with
+`-DSTDNET_INSTALL=ON` to install its headers anyway (the default when stdnet is the top-level project).
+
 `std::execution` comes from the standard library when it provides senders
 (`__cpp_lib_senders`); otherwise CMake fetches NVIDIA's [stdexec](https://github.com/NVIDIA/stdexec)
 at a pinned commit.
