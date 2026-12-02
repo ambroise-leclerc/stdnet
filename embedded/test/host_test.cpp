@@ -28,6 +28,30 @@ struct int_receiver {
     void set_stopped() noexcept { *out = -2; *done = true; }
 };
 
+// Senders that complete synchronously with an error or a stop request.
+struct failing {
+    using value_type = int;
+    bool stop;
+    template <class R>
+    struct op {
+        R r;
+        bool stop;
+        void start() noexcept {
+            if (stop) r.set_stopped();
+            else r.set_error(sk::errc::connection_reset);
+        }
+    };
+    template <class R>
+    op<R> connect(R r) const { return {r, stop}; }
+};
+struct del_receiver2 {
+    void** slot;
+    void (*del)(void*);
+    void set_value() noexcept {}
+    void set_error(sk::errc) noexcept { del(*slot); }
+    void set_stopped() noexcept { del(*slot); }
+};
+
 static void test_kernel() {
     int out = 0;
     bool done = false;
@@ -73,6 +97,16 @@ static void test_kernel() {
     auto* heap_op = new once_op(sk::connect(once, del_receiver{&slot, [](void* p) { delete static_cast<once_op*>(p); }}));
     slot = heap_op;
     heap_op->start();
+
+    // The same when the repeated sender fails or is stopped synchronously.
+    for (bool stop : {false, true}) {
+        auto bad = failing{stop} | sk::repeat_until([](int) { return false; });
+        using bad_op = sk::connect_result_t<decltype(bad), del_receiver2>;
+        void* bslot = nullptr;
+        auto* bop = new bad_op(sk::connect(bad, del_receiver2{&bslot, [](void* p) { delete static_cast<bad_op*>(p); }}));
+        bslot = bop;
+        bop->start();
+    }
 
 }
 

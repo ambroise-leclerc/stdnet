@@ -282,8 +282,14 @@ struct repeat_until_sender {
                 if (self->loop_) self->loop_->again = true;
                 else self->run();
             }
-            void set_error(errc e) noexcept { self->r_.set_error(e); }
-            void set_stopped() noexcept { self->r_.set_stopped(); }
+            void set_error(errc e) noexcept {
+                if (self->loop_) self->loop_->done = true;
+                self->r_.set_error(e);
+            }
+            void set_stopped() noexcept {
+                if (self->loop_) self->loop_->done = true;
+                self->r_.set_stopped();
+            }
             stop_token get_stop_token() const noexcept { return stdnet::embedded::get_stop_token(self->r_); }
         };
 
