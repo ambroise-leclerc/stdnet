@@ -36,7 +36,7 @@ def run(cmd, **kw):
 def stack_depth(ci, return_address):
     """Worst-case stack of main, from the call graph. A call through a pointer (the context's poll
     calls ready and complete of the operation in front of it) is taken to reach every ready and
-    complete of the program."""
+    complete of the program, and the callback version's data handler."""
     text = ci.read_text()
     use, label = {}, {}
     for m in re.finditer(r'node: \{ title: "([^"]*)" label: "((?:[^"\\]|\\.)*)"', text):
@@ -47,7 +47,7 @@ def stack_depth(ci, return_address):
     edges = {}
     for m in re.finditer(r'edge: \{ sourcename: "([^"]*)" targetname: "([^"]*)"', text):
         edges.setdefault(m.group(1), set()).add(m.group(2))
-    indirect = [t for t, lab in label.items() if re.search(r"::(ready|complete)\(", lab)]
+    indirect = [t for t, lab in label.items() if re.search(r"::(ready|complete|echo)\(", lab)]
     memo = {}
 
     def depth(f, stack=()):
