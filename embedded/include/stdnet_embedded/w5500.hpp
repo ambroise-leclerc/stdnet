@@ -263,9 +263,9 @@ struct accept_sender {
         static void complete(node* n) noexcept {
             auto& o = *static_cast<op*>(n);
             if (o.stopped) {
-                // No peer yet: the socket stops listening, so that a later accept configures it afresh.
-                const std::uint8_t sr = o.dev().status(o.id);
-                if (sr != sr_established && sr != sr_close_wait) o.dev().close(o.id);
+                // The accept was cancelled: nobody will get this connection, so the socket stops
+                // listening or drops the peer that just arrived, and a later accept configures it afresh.
+                o.dev().close(o.id);
                 o.r.set_stopped();
             } else {
                 o.r.set_value();

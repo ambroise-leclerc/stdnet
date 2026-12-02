@@ -47,14 +47,14 @@ through the context's pointers reach every `ready` and `complete`), not a measur
 
 | Part | Version | Flash (.text + .data) | RAM (.bss) | RAM without the buffers | Application object | Stack (worst case) |
 |---|---|---|---|---|---|---|
-| atmega328p | senders | 3656 B (11.2%) | 433 B (21.1%) | 305 B | 416 B | 81 B |
+| atmega328p | senders | 3640 B (11.1%) | 433 B (21.1%) | 305 B | 416 B | 81 B |
 | atmega328p | callbacks | 1668 B (5.1%) | 149 B (7.3%) | 21 B | 132 B | 70 B |
-| atmega2560 | senders | 3826 B (1.5%) | 433 B (5.3%) | 305 B | 416 B | 93 B |
+| atmega2560 | senders | 3810 B (1.5%) | 433 B (5.3%) | 305 B | 416 B | 93 B |
 | atmega2560 | callbacks | 1810 B (0.7%) | 149 B (1.8%) | 21 B | 132 B | 84 B |
 
-atmega328p: senders cost +1988 B of flash (2.19x), +284 B of RAM beyond the buffers, +11 B of stack.
+atmega328p: senders cost +1972 B of flash (2.18x), +284 B of RAM beyond the buffers, +11 B of stack.
 
-atmega2560: senders cost +2016 B of flash (2.11x), +284 B of RAM beyond the buffers, +9 B of stack.
+atmega2560: senders cost +2000 B of flash (2.10x), +284 B of RAM beyond the buffers, +9 B of stack.
 
 ## What it shows
 
