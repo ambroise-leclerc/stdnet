@@ -35,7 +35,7 @@ public:
             } else if (sr == w5::sr_established || sr == w5::sr_close_wait) {
                 const std::uint16_t n = dev_.receive(id, buf_[id], buffer_bytes);
                 if (n != 0) on_data_(*this, id, buf_[id], n);
-                else if (sr == w5::sr_close_wait) dev_.close(id);
+                else if (sr == w5::sr_close_wait && dev_.tx_idle(id)) dev_.close(id); // after the last SEND
             }
         }
     }
@@ -44,7 +44,10 @@ public:
 
 private:
     static void echo(app& a, std::uint8_t id, const std::uint8_t* data, std::uint16_t n) {
-        while (a.dev_.tx_free(id) < n) {}
+        while (!a.dev_.can_send(id, n)) {
+            const std::uint8_t sr = a.dev_.status(id);
+            if (sr != w5::sr_established && sr != w5::sr_close_wait) return; // the connection is gone
+        }
         a.dev_.send(id, data, n);
     }
 

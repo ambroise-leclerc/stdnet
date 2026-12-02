@@ -1,4 +1,4 @@
-// Minimal sender kernel of the embedded spike (#1): just, then, let_value, repeat_until, a
+// Minimal sender kernel of the embedded spike (#1): just, then, let_value, upon_error, repeat_until, a
 // single-threaded stop token and the connect/start member protocol of C++26 (set_value,
 // set_error, set_stopped). Freestanding: no exceptions, no allocation, no <system_error>; the error
 // channel carries a one-byte enum (docs/EMBEDDED.md §3.1). Operation states live in the caller's
@@ -159,6 +159,44 @@ struct then_sender {
     op<R> connect(R r) const { return op<R>(s, f, r); }
 };
 
+// ---------------------------------------------------------------------------------- upon_error
+
+// Turns the error channel into a value: set_error(e) becomes set_value(f(e)), whose type is the
+// upstream value type. Values and stop requests pass through.
+template <class S, class F>
+struct upon_error_sender {
+    using value_type = typename S::value_type;
+    static_assert(std::is_convertible_v<std::invoke_result_t<F&, errc>, value_type>,
+                  "the handler returns the upstream value type");
+    S s;
+    F f;
+
+    template <class R>
+    class op {
+        struct recv {
+            op* self;
+            template <class... Vs>
+            void set_value(Vs&&... vs) noexcept { self->r_.set_value(std::forward<Vs>(vs)...); }
+            void set_error(errc e) noexcept { self->r_.set_value(self->f_(e)); }
+            void set_stopped() noexcept { self->r_.set_stopped(); }
+            stop_token get_stop_token() const noexcept { return stdnet::embedded::get_stop_token(self->r_); }
+        };
+
+    public:
+        op(const S& s, F f, R r) : r_(r), f_(f), inner_(stdnet::embedded::connect(s, recv{this})) {}
+        op(const op&) = delete;
+        void start() noexcept { inner_.start(); }
+
+    private:
+        R r_;
+        F f_;
+        connect_result_t<S, recv> inner_;
+    };
+
+    template <class R>
+    op<R> connect(R r) const { return op<R>(s, f, r); }
+};
+
 // ---------------------------------------------------------------------------------- let_value
 
 template <class S, class F>
@@ -262,6 +300,8 @@ template <class F>
 struct let_value_closure { F f; };
 template <class P>
 struct repeat_until_closure { P done; };
+template <class F>
+struct upon_error_closure { F f; };
 
 template <class F>
 then_closure<F> then(F f) { return {f}; }
@@ -269,11 +309,15 @@ template <class F>
 let_value_closure<F> let_value(F f) { return {f}; }
 template <class P>
 repeat_until_closure<P> repeat_until(P done) { return {done}; }
+template <class F>
+upon_error_closure<F> upon_error(F f) { return {f}; }
 
 template <sender S, class F>
 then_sender<S, F> operator|(S s, then_closure<F> c) { return {s, c.f}; }
 template <sender S, class F>
 let_value_sender<S, F> operator|(S s, let_value_closure<F> c) { return {s, c.f}; }
+template <sender S, class F>
+upon_error_sender<S, F> operator|(S s, upon_error_closure<F> c) { return {s, c.f}; }
 template <sender S, class P>
 repeat_until_sender<S, P> operator|(S s, repeat_until_closure<P> c) { return {s, c.done}; }
 

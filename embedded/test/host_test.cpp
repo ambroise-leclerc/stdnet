@@ -109,6 +109,31 @@ static void test_echo(const char* name) {
     CHECK(chip.client_receive(0) == "again");
 }
 
+// A connection reset while an echo is waiting to be sent ends that connection only; the socket
+// listens again. (The callback version would spin on the stalled buffer, which a single-threaded test
+// cannot unstall, so this one is for the sender version.)
+static void test_reset() {
+    mock_w5500 chip;
+    echo_sender::app<mock_w5500> app(chip);
+    const std::uint8_t mac[6] = {2, 0, 0, 0, 0, 1}, ip[4] = {10, 0, 0, 2}, gw[4] = {10, 0, 0, 1}, mask[4] = {255, 255, 255, 0};
+    CHECK(app.begin(mac, ip, gw, mask));
+    app.start();
+    settle(app);
+    chip.connect_client(0);
+    settle(app);
+    chip.stall_tx(0);
+    chip.client_send(0, "x");
+    settle(app);
+    CHECK(chip.status(0) == 0x17); // the echo is waiting for room
+    chip.client_reset(0);
+    settle(app);
+    CHECK(chip.status(0) == 0x14); // the socket accepts again
+    chip.connect_client(0);
+    chip.client_send(0, "ok");
+    settle(app);
+    CHECK(chip.client_receive(0) == "ok");
+}
+
 // A stop request completes a pending accept with set_stopped().
 static void test_stop() {
     mock_w5500 chip;
@@ -137,6 +162,7 @@ int main() {
     test_kernel();
     test_echo<echo_sender::app<mock_w5500>>("senders");
     test_echo<echo_callback::app<mock_w5500>>("callbacks");
+    test_reset();
     test_stop();
     if (failures == 0) std::printf("all passed\n");
     return failures == 0 ? 0 : 1;

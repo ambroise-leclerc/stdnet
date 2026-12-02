@@ -35,6 +35,8 @@ public:
         for (char c : s) rx_[id][rx_wr_[id]++ & (ring - 1)] = static_cast<std::uint8_t>(c);
         put16(sock_[id], 0x26, static_cast<std::uint16_t>(rx_wr_[id] - get16(sock_[id], 0x28)));
     }
+    void client_reset(int id) { sock_[id][0x03] = 0x00; }                            // RST: the socket is closed
+    void stall_tx(int id) { put16(sock_[id], 0x20, 0); }                             // the peer's window is full
     void client_close(int id) { sock_[id][0x03] = 0x1C; }                            // FIN: CLOSE_WAIT
     std::string client_receive(int id) { std::string r = std::move(sent_[id]); sent_[id].clear(); return r; }
     std::uint8_t status(int id) const { return sock_[id][0x03]; }
@@ -71,6 +73,7 @@ private:
             const std::uint16_t wr = get16(s, 0x24);
             for (std::uint16_t p = tx_rd_[id]; p != wr; ++p) sent_[id] += static_cast<char>(tx_[id][p & (ring - 1)]);
             tx_rd_[id] = wr;
+            put16(s, 0x22, wr); // Sn_TX_RD follows once the data is out
             break;
         }
         case 0x40: put16(s, 0x26, static_cast<std::uint16_t>(rx_wr_[id] - get16(s, 0x28))); break; // RECV

@@ -16,7 +16,7 @@ inline constexpr std::uint8_t common_block = 0;
 inline constexpr std::uint16_t reg_mr = 0x0000, reg_gar = 0x0001, reg_subr = 0x0005, reg_shar = 0x0009,
                                reg_sipr = 0x000F, reg_versionr = 0x0039;
 inline constexpr std::uint16_t sn_mr = 0x0000, sn_cr = 0x0001, sn_ir = 0x0002, sn_sr = 0x0003, sn_port = 0x0004,
-                               sn_tx_fsr = 0x0020, sn_tx_wr = 0x0024, sn_rx_rsr = 0x0026, sn_rx_rd = 0x0028;
+                               sn_tx_fsr = 0x0020, sn_tx_rd = 0x0022, sn_tx_wr = 0x0024, sn_rx_rsr = 0x0026, sn_rx_rd = 0x0028;
 inline constexpr std::uint8_t cr_open = 0x01, cr_listen = 0x02, cr_discon = 0x08, cr_close = 0x10, cr_send = 0x20,
                               cr_recv = 0x40;
 inline constexpr std::uint8_t sr_closed = 0x00, sr_init = 0x13, sr_listen = 0x14, sr_established = 0x17,
@@ -54,6 +54,14 @@ public:
         read(block, addr, b, 2);
         return static_cast<std::uint16_t>(b[0] << 8 | b[1]);
     }
+    std::uint16_t read16_stable(std::uint8_t block, std::uint16_t addr) noexcept {
+        std::uint16_t v = read16(block, addr);
+        for (;;) {
+            const std::uint16_t again = read16(block, addr);
+            if (again == v) return v;
+            v = again;
+        }
+    }
     void write16(std::uint8_t block, std::uint16_t addr, std::uint16_t v) noexcept {
         const std::uint8_t b[2] = {static_cast<std::uint8_t>(v >> 8), static_cast<std::uint8_t>(v)};
         write(block, addr, b, 2);
@@ -62,8 +70,16 @@ public:
     // Socket registers.
     static constexpr std::uint8_t reg_block(std::uint8_t id) noexcept { return static_cast<std::uint8_t>(1 + 4 * id); }
     std::uint8_t status(std::uint8_t id) noexcept { return read8(reg_block(id), sn_sr); }
-    std::uint16_t rx_size(std::uint8_t id) noexcept { return read16(reg_block(id), sn_rx_rsr); }
-    std::uint16_t tx_free(std::uint8_t id) noexcept { return read16(reg_block(id), sn_tx_fsr); }
+    // Sn_RX_RSR, Sn_TX_FSR and Sn_TX_RD change while the chip works: a 16-bit read can see the two
+    // bytes of different values, so they are read until two consecutive reads agree (datasheet §4.2).
+    std::uint16_t rx_size(std::uint8_t id) noexcept { return read16_stable(reg_block(id), sn_rx_rsr); }
+    std::uint16_t tx_free(std::uint8_t id) noexcept { return read16_stable(reg_block(id), sn_tx_fsr); }
+    // True when the last SEND is over: the chip has moved Sn_TX_RD up to Sn_TX_WR.
+    bool tx_idle(std::uint8_t id) noexcept {
+        return read16_stable(reg_block(id), sn_tx_rd) == read16(reg_block(id), sn_tx_wr);
+    }
+    // A new SEND may be issued: the previous one is over and `n` bytes fit.
+    bool can_send(std::uint8_t id, std::uint16_t n) noexcept { return tx_idle(id) && tx_free(id) >= n; }
     void command(std::uint8_t id, std::uint8_t cmd) noexcept {
         write8(reg_block(id), sn_cr, cmd);
         while (read8(reg_block(id), sn_cr) != 0) {}
@@ -92,7 +108,7 @@ public:
         return n;
     }
 
-    // Copies `n` bytes into the transmit buffer and sends them; the caller has checked tx_free().
+    // Copies `n` bytes into the transmit buffer and sends them; the caller has checked can_send().
     void send(std::uint8_t id, const std::uint8_t* src, std::uint16_t n) noexcept {
         const std::uint16_t wr = read16(reg_block(id), sn_tx_wr);
         ring_write(static_cast<std::uint8_t>(2 + 4 * id), wr, src, n);
@@ -301,7 +317,7 @@ struct send_sender {
         void start() noexcept { this->ctx->add(*this); }
         static bool ready(node* n) noexcept {
             auto& o = *static_cast<op*>(n);
-            return o.stop_requested() || o.len == 0 || o.len > buffer_size || o.dev().tx_free(o.id) >= o.len ||
+            return o.stop_requested() || o.len == 0 || o.len > buffer_size || o.dev().can_send(o.id, o.len) ||
                    !o.connected();
         }
         static void complete(node* n) noexcept {
@@ -318,6 +334,38 @@ struct send_sender {
     op<R> connect(R r) const noexcept { return op<R>(r, *ctx, id, data, len); }
 };
 
+// async_close(ctx, id): closes the socket once its last SEND is over (or the socket is gone), so that
+// the data a peer is owed is not discarded; completes with set_value().
+template <class Spi>
+struct close_sender {
+    using value_type = void;
+    context<Spi>* ctx;
+    std::uint8_t id;
+
+    template <class R>
+    struct op : detail::op_base<Spi, R> {
+        using base = detail::op_base<Spi, R>;
+        using node = typename base::node;
+        op(R r, context<Spi>& c, std::uint8_t i) noexcept : base(r, c, i, &ready, &complete) {}
+        op(const op&) = delete;
+        void start() noexcept { this->ctx->add(*this); }
+        static bool ready(node* n) noexcept {
+            auto& o = *static_cast<op*>(n);
+            return o.stop_requested() || o.dev().tx_idle(o.id) || o.dev().status(o.id) == sr_closed;
+        }
+        static void complete(node* n) noexcept {
+            auto& o = *static_cast<op*>(n);
+            if (o.stopped) return o.r.set_stopped();
+            o.dev().close(o.id);
+            o.r.set_value();
+        }
+    };
+    template <class R>
+    op<R> connect(R r) const noexcept { return op<R>(r, *ctx, id); }
+};
+
+template <class Spi>
+close_sender<Spi> async_close(context<Spi>& c, std::uint8_t id) noexcept { return {&c, id}; }
 template <class Spi>
 accept_sender<Spi> async_accept(context<Spi>& c, std::uint8_t id, std::uint16_t port) noexcept { return {&c, id, port}; }
 template <class Spi>
