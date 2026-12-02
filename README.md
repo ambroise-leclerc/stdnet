@@ -284,6 +284,7 @@ Not done yet:
 | [docs/SPEC.md](docs/SPEC.md) | The specification: design decisions, API, semantics |
 | [docs/TLS.md](docs/TLS.md) | TLS: engines, trust policy, identities, resumption, footprint, constant time, conformance |
 | [docs/TLS-AUDIT.md](docs/TLS-AUDIT.md) | Scope and material for the external audit |
+| [docs/CHANGELOG.md](docs/CHANGELOG.md) | What changed in each version, and what to do to migrate |
 | [docs/EMBEDDED.md](docs/EMBEDDED.md) | The embedded profile of `<network>`: subset, deviations, hardware layer (specification) |
 | [docs/PERF.md](docs/PERF.md) | Benchmarks against raw sockets and Asio: method, statistics, results |
 | [docs/RESEARCH.md](docs/RESEARCH.md) | Survey of the papers the design is based on |
@@ -294,7 +295,9 @@ Not done yet:
 feature and fix branches from `develop`, and target `develop` with their pull requests.
 
 `main` is reserved for official releases. To prepare a release, set `project(VERSION)` in
-`CMakeLists.txt` and the version in this README on `develop`, then open a pull request
+`CMakeLists.txt` and the version in this README on `develop`, add the version to
+[docs/CHANGELOG.md](docs/CHANGELOG.md) (newest first, one line per entry, with its references;
+unreleased changes go under `## Unreleased`), then open a pull request
 from `develop` to `main`. Merging requires an up-to-date branch and all nine required CI checks
 to pass, including platform builds, sanitizers, and the benchmark smoke test. These
 requirements also apply to administrators; force pushes and branch deletion are disabled.
