@@ -1,0 +1,233 @@
+# The embedded profile of `<network>`
+
+This document specifies the **embedded profile** of [SPEC.md](SPEC.md): the subset of `<network>`
+that a microcontroller implementation provides, and its documented deviations (#2). It is the
+reference for the profile issues: the spike (#1), the cross-builds (#8), the hardware layer (#7)
+and the per-part profiles (#3 to #6), tracked by #9.
+
+**Status: specification.** Nothing in this document is implemented yet, and the names it introduces
+(`net::error_code`, `io_context<Sockets, Timers>`, `net::steady_clock`) are a proposal that the
+spike confirms or changes. The spike (#1) is a
+go/no-go gate: it measures a sender kernel and a W5500 echo server on AVR against a callback
+baseline, and this text is revised with its results. The TLS side of the embedded story (Cortex-M
+and ESP32, built-in and mbedTLS engines) is already measured; see [TLS.md](TLS.md).
+
+## 1. Principle
+
+**Code written against the profile compiles and behaves the same against hosted stdnet.** The
+profile removes and restricts; it never adds a name or changes a meaning that hosted stdnet does
+not have. An embedded program is therefore developed and tested on a PC, then rebuilt for the part.
+
+Everything of SPEC that the profile does not list is **absent**: it is not declared, except for
+the names SPEC §12 asks to stay declared and fail to compile when used (TLS, below).
+
+## 2. What the profile keeps
+
+| Area | Kept as in SPEC |
+|---|---|
+| Buffers (§4) | `mutable_buffer`, `const_buffer`, the buffer sequence concepts, `buffer()`, `buffer_size`, `buffer_copy` |
+| Sender factories (§8.5) | `async_accept`, `async_connect`, `async_receive`, `async_send`, `async_read`, `async_write`, `async_receive_from`, `async_send_to`, `async_wait` (when the backend can report readiness) |
+| Completion signatures (§3.1) | `set_value_t(Values...)`, `set_error_t(error_code)`, `set_stopped_t()` |
+| End of stream (§3.3) | `set_value(0)`, never an error |
+| Completion | no inline completion: `start()` never completes the operation; the completion runs from the context's `run()` or `poll()` (SPEC D3, the default `STDNET_INLINE_DEPTH` of 0) |
+| Cancellation | stop tokens (`set_stopped()`); `close()` and `cancel()` complete pending operations with `operation_canceled` |
+| Timers (§6) | `async_resume_after`, `async_resume_at` |
+| TAPS (§9) | `transport_properties`, `endpoint`, `preconnection`, `select()` (it is `constexpr`, so the choice of protocol stack is made at compile time and costs no code on the part), `initiate`, `listen`, `connection` over TCP and UDP |
+| Context (§5) | `run`, `run_one`, `run_for`, `run_until`, `poll`, `stop`, `restart`, `work_guard`, `outstanding_work` |
+
+## 3. Deviations
+
+### 3.1 Error type
+
+`std::error_code` needs `<system_error>`, which the freestanding libstdc++ of the AVR toolchain
+does not ship. Decision:
+
+* Hosted stdnet is unchanged: the error channel carries `std::error_code`.
+* The profile defines `net::error_code`, a trivially copyable pair of an `int` and a pointer to a
+  constant `error_category` (the same layout and the same `value()`, `category()`, `message()`,
+  `operator bool` and comparisons as `std::error_code`), and `net::errc`, an enum of the
+  conditions the profile reports (`operation_canceled`, `connection_refused`,
+  `connection_reset`, `timed_out`, `address_in_use`, `not_connected`, `message_size`,
+  `no_buffer_space`, `host_not_found`, `not_supported`, …).
+* `net::error_code` **is** `std::error_code` in hosted builds (an alias), so a program that names
+  `net::error_code` and compares with `net::errc` is portable; one that names `std::error_code`
+  or `std::errc` is not, and does not compile on the part.
+* `message()` returns a `const char*` from a table in flash, and is the only function of the
+  type that needs a table: a program that never calls it pays nothing for the messages
+  (the table is a separate object that the linker drops).
+* `as_expected` (§3.2) is unchanged: it yields `expected<V, net::error_code>` (`<expected>` is
+  available on the freestanding library).
+* The exception channel is not used: the profile builds with `-fno-exceptions -fno-rtti`, and an
+  operation that could throw reports an error instead.
+
+### 3.2 No heap
+
+* Operation states live in the caller's storage (the state of `connect`ed senders is an object of
+  compile-time size, as in any `std::execution` program): a whole server can sit in static
+  storage and its RAM use is known at link time.
+* A context has **compile-time capacities**: `io_context<Sockets, Timers>` (the capacities are
+  template arguments; the type alias `net::io_context` names the part's default). Opening more
+  sockets than the capacity fails with `no_buffer_space`; starting more timers than the capacity
+  completes with `no_buffer_space`.
+* No `std::function`, no `shared_ptr`, no allocation in a sender, in `run()` or in a completion.
+* The profile has no `resolve_results<P>` (a `vector`): resolution returns a fixed-capacity
+  sequence (§3.5).
+* Allocation-dependent hosted features are **absent**: the `task` coroutine type (§3.7) without a
+  frame allocator, `async_resolve` of a host name on parts without DNS.
+
+### 3.3 Concurrency
+
+The profile is **one thread plus interrupts**.
+
+* `run()` is called from one thread (the main loop). `io_context::stop()` may be called from an
+  interrupt handler; nothing else on the context may.
+* An interrupt handler may do only what the backend documents as ISR-safe: read or write device
+  registers and set a flag that the backend reads in `poll()`. It never starts or completes an
+  operation. The hand-off from an interrupt to the poll loop is a single-producer,
+  single-consumer flag word with the critical sections of the hardware layer (§4): interrupts are
+  disabled only around the flag read-modify-write.
+* The stop token of an operation may be triggered from an interrupt handler: the token's
+  callback only sets a flag, and the operation completes with `set_stopped()` from the next
+  `poll()`.
+* Consequently `run_for` and `run_until` busy-poll (or sleep in the part's idle mode when the
+  backend provides a wake-up source); there is no thread to block.
+
+### 3.4 Time
+
+Timers need a `steady_clock::now()` backed by a hardware timer. The toolchain has no `<chrono>`:
+durations come from ETL's `libstd` `chrono` or from a small type of the profile with the same
+members. The profile's
+`net::steady_clock` has a `duration` of integral ticks with a period chosen by the part's profile
+(milliseconds by default, and 1 µs where the timer allows it). Guarantees:
+
+* monotonic, never goes backwards, and does not wrap within the lifetime of a program (a 64-bit
+  count assembled from the timer's overflow interrupt, read without tearing);
+* a timer completes no earlier than its deadline and, if the main loop polls, within one loop
+  iteration of it; no tighter bound is given, since the main loop's latency is the program's.
+
+### 3.5 Name resolution
+
+* IP literals only (`make_address`, `noexcept`) on the smallest parts.
+* A DNS client over a UDP socket (`async_resolve` of a host name) on parts that can afford it
+  (Cortex-M and ESP32 profiles); it needs a configured server and completes with a fixed-capacity
+  `resolve_results` (default 4 endpoints; extra answers are dropped, and the capacity is a
+  template argument).
+* Zone identifiers and IPv6 are accepted where the backend supports IPv6; the W5500 does not.
+
+### 3.6 Security
+
+TLS is out of reach on 8-bit parts (16 KiB records, the transcript and the certificate do not fit
+in 2 to 16 KB of RAM, [TLS.md](TLS.md)). The profile therefore:
+
+* keeps the TLS names declared (`security_parameters`, `tls::stream`, …) so that portable code
+  compiles; they fail to compile when used with a TLS engine on a part that has none
+  (`STDNET_TLS_ENGINE=none`, SPEC §12);
+* makes `security_parameters{}` report `error::not_supported` at run time, never a silent
+  fallback to cleartext; only `security_parameters::disabled()` works;
+* offers the built-in and the mbedTLS engines on the parts that can host them (Cortex-M with at
+  least 24 KiB of RAM per engine, ESP32).
+
+### 3.7 Coroutines
+
+Optional. `task` and the `await`-style code of the hosted examples need a coroutine frame, so the
+profile allows them **only with a user-provided frame allocator** (a `promise_type`
+`operator new` that takes the storage from a pool the program owns). Without one the coroutine
+header is not included and the profile's examples are written with senders.
+
+### 3.8 Sockets and the backend
+
+A backend implements the socket layer for one network device, behind the same `io_context`:
+
+| Backend | Parts | Stack | Notes |
+|---|---|---|---|
+| W5500 (SPI) | AVR, Cortex-M, ESP32 | in the chip (8 hardware sockets, TCP and UDP, IPv4) | the part's main loop is a poll loop over the chip's interrupt register, the role epoll plays on Linux |
+| lwIP (`NO_SYS=1`, raw API) | Cortex-M, ESP32 | on the part | callbacks of the raw API are turned into flags for `poll()` |
+| BSD sockets of the SDK (lwIP sockets) | ESP32 (ESP-IDF) | on the part | the closest to hosted stdnet: the poll reactor over `select`/`poll` |
+
+The number of simultaneously open sockets is the backend's (8 on the W5500). The `socket` option
+set is reduced to what the backend can honour: `reuse_address`, `keep_alive`,
+`ip::tcp_no_delay` and the buffer sizes where they exist; an option the backend does not offer
+reports `not_supported`.
+
+## 4. The hardware layer and the choice of ETL (#7)
+
+Evaluated on [ETL](https://github.com/ambroise-leclerc/ETL) at `a104633` (2026-07-22), with
+avr-gcc 14.2 from the modern-avr toolchain, the one ETL's CI uses.
+
+**Decision.** The embedded kernel builds on the toolchain's **freestanding libstdc++**
+(`<concepts>`, `<coroutine>`, `<expected>`, `<optional>`, `<variant>`, `<span>`; not `<system_error>`,
+hence §3.1; nor `<chrono>`, `<cstring>`, `<string>` or `<vector>`, checked with the toolchain of the
+`avr` CI job). ETL provides the **hardware layer**; `ETLSTD` stays a fallback for older toolchains
+and is not a dependency of the profile.
+
+| ETL part | Use in the profile |
+|---|---|
+| `ioports.h`, `ETLDevice.h`, `architecture/*` | compile-time pins for the W5500 chip select, interrupt and reset (`sbi`/`cbi`, no run-time cost) |
+| `Interrupts::disable/saveStatus/restoreStatus` (AVR) | the critical sections of §3.3 |
+| `libstd` `chrono` with `Device::McuFrequency`, `this_thread::sleep_for` | durations, and the cycle-accurate delays of the W5500 reset |
+| `CircularBuffer` | fixed-capacity queues of the context |
+| Mock device and Catch2 host tests | host tests of the embedded context against a mocked W5500 |
+| `cmake/avr-gcc-toolchain.cmake` and the CI | the AVR job of #8 |
+| `FreeStore` | an optional pool for coroutine frames on larger parts |
+
+**To contribute to ETL** (issues to open there; none blocks the spike, which can carry a minimal
+SPI and timer of its own):
+
+* an SPI driver (required by the W5500 and the ENC28J60);
+* a hardware timer and tick driver (`steady_clock::now()`);
+* the devices the profiles target: ATmega1284P, ATmega2560, ATmega4809 and the AVR Dx;
+* two defects found while compiling for AVR: `interrupts.h` includes `<map>`, `<list>` and
+  `<functional>` unconditionally and defines `MOCK` unconditionally, so a second `etl::Interrupts`
+  (the mock) is defined next to the AVR one; `uart.h` contains `if defined (__Mock_Mock__)`
+  without the `#`, so the mock UART is included unconditionally and the build fails.
+
+## 5. Parts and profiles
+
+| Profile | Issue | Parts | Network | TLS |
+|---|---|---|---|---|
+| classic megaAVR | #3 | ATmega328P, 644P, 1284P, 2560 | W5500 over SPI | none |
+| megaAVR 0-series and AVR Dx | #4 | ATmega4809, AVR128DA/DB | W5500 over SPI | none |
+| ARM Cortex-M | #5 | RP2040, RP2350, STM32 | W5500 or lwIP | built-in or mbedTLS |
+| ESP32 | #6 | ESP32, ESP32-C3 | ESP-IDF's lwIP sockets | mbedTLS or built-in |
+
+Each profile issue states the capacities, the flash and RAM budget and the examples it must build.
+
+## 6. Conformance
+
+The profile is conformant when one echo program, written once with only the names of §2 and the
+`net::error_code` of §3.1, compiles and passes **against hosted stdnet and against the embedded
+context** (on the host, over a mocked device; on the part, in simulation where a simulator
+exists). The program lives under `tests/embedded/` and is added with the spike (#1).
+
+The cross-builds and the footprint reports are the CI job `avr` (#8): it builds every
+`tests/embedded/avr/*.cpp` for the ATmega328P, 1284P, 2560 and 4809 with the modern-avr GCC 14.2
+toolchain, prints flash and RAM per part in the job summary, and fails when an example does not fit
+(`python3 tests/embedded/avr/run.py`). Until the kernel exists the only example is `probe.cpp`: the
+freestanding facilities of §4 used together and an operation state in static storage, the floor
+that the kernel is measured against. Not done yet: running the examples in simavr with a mocked
+W5500, and the `arm-none-eabi` and ESP-IDF jobs, which exist for TLS (`embedded`, `esp-idf`) and
+join the profile as #5 and #6 start.
+
+## 7. Results of the spike (#1)
+
+A sender kernel (`just`, `then`, `let_value`, `upon_error`, `repeat_until`, a stop token) and a W5500 context were
+written on the freestanding libstdc++ (`embedded/`, the kernel is 280 lines), and a TCP echo
+server was built with senders and with callbacks on the same W5500 driver for the ATmega328P and the
+ATmega2560. Full table and method: [embedded/docs/FOOTPRINT.md](../embedded/docs/FOOTPRINT.md).
+
+| ATmega328P, two connections | Flash | RAM beyond the buffers | Stack (estimate) |
+|---|---|---|---|
+| callbacks | 1668 B | 21 B | 70 B |
+| senders | 3640 B | 305 B | 81 B |
+
+* **The profile is viable**: the sender vocabulary of §2 runs on 8-bit AVR with no heap, no exceptions
+  and no recursion, for 2 KB of flash and about 140 bytes of operation state per connection.
+* **No stdexec**: it does not build for AVR; the dedicated kernel with the same member protocol is the
+  path, and the error channel is a one-byte `errc` (§3.1), which `as_expected`-style code can use unchanged.
+* **Operation-state size is the number to lower** for the smallest part (levers in the footprint
+  report); on the ATmega328P the profile states the number of connections as a template argument.
+* **Not yet verified on hardware**: the echo servers ran against a W5500 model on the host; running
+  them on an ATmega328P with a W5500 module (or in simavr) is the first step of #3.
+
+Still open for the profiles: whether `std::execution` itself can replace the small kernel on the
+freestanding library, and the cost of `net::error_code` against the bare enum (§3.1).

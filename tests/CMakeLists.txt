@@ -147,3 +147,14 @@ int stdnet_standalone_${id}() { return 0; }
 endforeach()
 add_library(stdnet_standalone_headers OBJECT ${STDNET_HEADER_TUS})
 target_link_libraries(stdnet_standalone_headers PRIVATE stdnet::stdnet)
+
+# The embedded spike (#1): the sender kernel and the echo servers against a W5500 model.
+add_executable(stdnet_embedded_tests ${PROJECT_SOURCE_DIR}/embedded/test/host_test.cpp)
+target_include_directories(stdnet_embedded_tests PRIVATE ${PROJECT_SOURCE_DIR}/embedded/include)
+target_compile_features(stdnet_embedded_tests PRIVATE cxx_std_23)
+if(MSVC)
+    target_compile_options(stdnet_embedded_tests PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(stdnet_embedded_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME stdnet_embedded_tests COMMAND stdnet_embedded_tests)

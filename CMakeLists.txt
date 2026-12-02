@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
-project(stdnet VERSION 0.2.0 LANGUAGES CXX
+project(stdnet VERSION 0.5.0 LANGUAGES CXX
         DESCRIPTION "A prospective C++29 <network> header built on std::execution")
 
 set(STDNET_IS_TOP_LEVEL ${PROJECT_IS_TOP_LEVEL})
 option(STDNET_BUILD_TESTS "Build stdnet tests" ${STDNET_IS_TOP_LEVEL})
 option(STDNET_BUILD_EXAMPLES "Build stdnet examples" ${STDNET_IS_TOP_LEVEL})
+option(STDNET_INSTALL "Generate the install rules (headers, config_site.hpp); off when stdnet is a dependency of another project" ${STDNET_IS_TOP_LEVEL})
 option(STDNET_BUILD_BENCH "Build the benchmark suite (fetches Asio)" OFF)
 option(STDNET_USE_STDEXEC "Use NVIDIA stdexec even if the standard library provides std::execution" OFF)
 set(STDNET_STDEXEC_TAG "fc5937a544db908edbde37c9aa67b8d308e6a788" CACHE STRING "stdexec commit to fetch")
@@ -167,5 +168,7 @@ if(STDNET_BUILD_BENCH)
     add_subdirectory(bench)
 endif()
 
-install(DIRECTORY include/ DESTINATION include)
-install(FILES ${STDNET_CONFIG_DIR}/stdnet/config_site.hpp DESTINATION include/stdnet)
+if(STDNET_INSTALL)
+    install(DIRECTORY include/ DESTINATION include)
+    install(FILES ${STDNET_CONFIG_DIR}/stdnet/config_site.hpp DESTINATION include/stdnet)
+endif()

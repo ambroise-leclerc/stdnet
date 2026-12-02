@@ -42,7 +42,7 @@ jobs:
     container: gcc:16.2
     steps:
       - uses: actions/checkout@v7
-      - run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build python3 openssl
+      - run: for i in 1 2 3; do timeout 120 apt-get update && break; done && apt-get install -y --no-install-recommends cmake ninja-build python3 openssl
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG" "-DCMAKE_CXX_FLAGS=-Wall -Wextra -Werror"
       - run: cmake --build build -j 4
       - run: ctest --test-dir build --output-on-failure --no-tests=error
@@ -194,11 +194,11 @@ jobs:
     # The built-in TLS engine on Cortex-M0, M0+, M3, M4 and M33 (#33 phase 3): constant-time traces
     # under QEMU, a TLS 1.3 handshake on the emulated boards, and the footprint report.
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
+          .github/scripts/apt-install.sh gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
       - run: python3 tests/embedded/run.py --markdown embedded-report.md
       - run: if [ -f embedded-report.md ]; then cat embedded-report.md >> "$GITHUB_STEP_SUMMARY"; fi
         if: always()
@@ -207,6 +207,36 @@ jobs:
         with:
           name: embedded-report
           path: embedded-report.md
+
+  avr:
+    # The embedded profile's examples cross-built for AVR (#8): modern-avr GCC 14.2 with the freestanding
+    # libstdc++ (the toolchain ETL's CI uses), sized with avr-size and checked against each part's flash
+    # and RAM. The report is the job's summary.
+    runs-on: ubuntu-24.04
+    env:
+      AVR_TOOLCHAIN_URL: https://github.com/modern-avr/toolchain/releases/download/v14.2.0/toolchain-atmelavr-libstdcxx.linux_x86_64.tar.gz
+      AVR_TOOLCHAIN_SHA256: 139fb9f03c0ddbcd94a74048141ed0ca461fa8701bc5752a73c2f6814d1f1391
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v4
+        id: toolchain-cache
+        with:
+          path: ~/avr-toolchain.tar.gz
+          key: avr-toolchain-${{ env.AVR_TOOLCHAIN_SHA256 }}
+      - name: Download the toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        run: curl -fsSL --retry 3 -o ~/avr-toolchain.tar.gz "$AVR_TOOLCHAIN_URL"
+      - name: Install the toolchain
+        run: |
+          echo "$AVR_TOOLCHAIN_SHA256  $HOME/avr-toolchain.tar.gz" | sha256sum -c -
+          mkdir ~/avr-toolchain && tar -xzf ~/avr-toolchain.tar.gz -C ~/avr-toolchain
+          echo "$HOME/avr-toolchain/bin" >> "$GITHUB_PATH"
+      - run: avr-g++ --version | head -n 1
+      - run: python3 tests/embedded/avr/run.py --markdown avr-report.md
+      - run: python3 embedded/tools/footprint.py --markdown avr-echo-report.md
+      - run: |
+          { echo "### AVR footprint"; cat avr-report.md; echo; echo "### Echo server (#1): senders against callbacks"; cat avr-echo-report.md; } >> "$GITHUB_STEP_SUMMARY"
+        if: always()
 
   esp-idf:
     # The built-in and the mbedTLS engines on ESP32 (#54): ESP-IDF 5.5 (its mbedTLS 3.6.7), built for
@@ -257,6 +287,7 @@ jobs:
     # The built-in engine on RP2040 and RP2350 (#54): pico-sdk 2.3.1, the ROSC as generator. Built
     # only (QEMU has no RP2040): the image's size; the handshake on a board is not run in CI.
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -265,8 +296,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib ninja-build
+          .github/scripts/apt-install.sh gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib ninja-build
       - run: git clone -q --depth 1 --branch 2.3.1 https://github.com/raspberrypi/pico-sdk.git ~/pico-sdk
       - name: Build
         run: |

@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build gnutls-bin
+      - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y --no-install-recommends ninja-build gnutls-bin
       - name: Build the built-in engine's test programs
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DSTDNET_TLS_ENGINE=builtin
@@ -98,7 +98,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+      - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y --no-install-recommends ninja-build
       - name: Build the built-in server
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DSTDNET_TLS_ENGINE=builtin
@@ -120,7 +120,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+      - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y --no-install-recommends ninja-build
       - run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DSTDNET_TLS_ENGINE=builtin
           cmake --build build --target stdnet_tls_client
@@ -134,7 +134,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+      - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y --no-install-recommends ninja-build
       - run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++-18 -DSTDNET_BUILD_FUZZ=ON -DSTDNET_BUILD_EXAMPLES=OFF
           cmake --build build --target stdnet_fuzz_tls
