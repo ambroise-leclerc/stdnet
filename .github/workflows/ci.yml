@@ -291,7 +291,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        board: [pico, pico2]
+        board: [pico, pico2, pico_w]
     name: pico-sdk-${{ matrix.board }}
     steps:
       - uses: actions/checkout@v7
@@ -304,8 +304,15 @@ jobs:
           PICO_SDK_PATH=~/pico-sdk cmake -S tests/embedded/pico -B pico-build -G Ninja -DPICO_BOARD=${{ matrix.board }} -DCMAKE_BUILD_TYPE=MinSizeRel
           cmake --build pico-build
           arm-none-eabi-size pico-build/stdnet_tls_pico.elf | tee size.txt
+      - name: Network backends (#5)
+        # The W5500 echo server on SPI0 (every board) and, on the Pico W, the echo server over lwIP.
+        run: |
+          PICO_SDK_PATH=~/pico-sdk git -C ~/pico-sdk submodule update --init --depth 1 lib/lwip lib/cyw43-driver
+          PICO_SDK_PATH=~/pico-sdk cmake -S tests/embedded/pico-net -B pico-net-build -G Ninja -DPICO_BOARD=${{ matrix.board }} -DCMAKE_BUILD_TYPE=MinSizeRel -DWIFI_SSID=ci -DWIFI_PASSWORD=ci
+          cmake --build pico-net-build
+          arm-none-eabi-size pico-net-build/*.elf | tee net-size.txt
       - run: |
-          { echo "### pico-sdk ${{ matrix.board }}"; echo '```'; cat size.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### pico-sdk ${{ matrix.board }}"; echo '```'; cat size.txt; echo; cat net-size.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   bench-smoke:
     # Functional check of the benchmark suite; CI runners are too noisy for absolute numbers.

@@ -187,7 +187,7 @@ SPI and timer of its own):
 |---|---|---|---|---|
 | classic megaAVR (§8) | #3 | ATmega328P, 644P, 1284P, 2560 | W5500 over SPI | none |
 | megaAVR 0-series and AVR Dx (§9) | #4 | ATmega4809, AVR128DA/DB | W5500 over SPI | none |
-| ARM Cortex-M | #5 | RP2040, RP2350, STM32 | W5500 or lwIP | built-in or mbedTLS |
+| ARM Cortex-M (§10) | #5 | RP2040, RP2350, STM32 | W5500 or lwIP | built-in or mbedTLS |
 | ESP32 | #6 | ESP32, ESP32-C3 | ESP-IDF's lwIP sockets | mbedTLS or built-in |
 
 Each profile issue states the capacities, the flash and RAM budget and the examples it must build.
@@ -298,3 +298,37 @@ sized for.
 Not done: running on a 4809 or a Dx with a W5500 module (the register names are those of the headers the
 toolchain compiles; the clock, SPI and TCB0 setup is untested on silicon), and ETL's device definitions for
 these parts, which do not exist there (§4).
+
+## 10. ARM Cortex-M: RP2040 and RP2350 (#5)
+
+**Does stdexec build for a Cortex-M?** No, not as is. Arm GNU Toolchain 14.3.rel1 (GCC 14.3, newlib, no
+threads), the stdexec commit pinned in `CMakeLists.txt`, `-std=c++23 -Os -fno-exceptions -fno-rtti`, for
+`cortex-m0plus` and `cortex-m33`: a program that only connects and starts a `just | then` sender
+(`tests/embedded/probes/stdexec-cortex-m.cpp`, no `sync_wait`, no thread pool) already stops on
+`std::atomic<T*>::wait` and `notify_one` in `stdexec/__detail/__atomic_intrusive_queue.hpp` (the `run_loop`
+that `execution.hpp` pulls in), absent from this libstdc++ without a thread model; with `sync_wait` and the
+thread pool it also stops on `std::mutex` and `std::condition_variable`. The hosted senders, which are
+stdexec's, cannot be reused by shimming a header; the dedicated kernel of §7 is the path on Cortex-M too, and
+what is shared with the AVR profiles is the whole of it: the kernel, the W5500 context, the DNS client and the
+examples. Revisit when stdexec offers a configuration without `run_loop` and the atomics' wait (a feature
+request to make upstream).
+
+**Two backends**, both in `embedded/` and both built by the `pico-sdk` CI job
+(`tests/embedded/pico-net/`, pico-sdk 2.3.1) for the Pico, Pico 2 and Pico W:
+
+| Backend | Context | Example | Flash | RAM (static) |
+|---|---|---|---|---|
+| W5500 over SPI0 | `w5500::context` unchanged, with a `pico_spi` (pico-sdk `spi0`, 20 MHz) as the driver's `Spi` | `echo_sender.hpp`, the program of §7 | 13.9 KB | 2.0 KB |
+| lwIP raw API (`NO_SYS=1`) | `lwip_backend::context` (`lwip.hpp`): the callbacks record, `poll()` completes | `echo_lwip.hpp` on a Pico W, through `pico_cyw43_arch_lwip_poll` | 297 KB (the CYW43 firmware is about 230 KB of it) | 32.5 KB |
+
+The lwIP context has the same members as the W5500 one (`async_accept` on a `listener`, `async_receive`,
+`async_send`, `async_close`, `async_connect`, `async_wait`) and the same completion signatures; a program's
+composition does not change, only the context and the connection objects. The main loop is
+`cyw43_arch_poll(); ctx.poll();`. The two contexts share their list-and-poll shape by copy; a common base is the
+next refactor, once a third backend asks for it.
+
+TLS on these parts is the built-in engine (§7 of TLS.md: the handshake on core 1 of the RP2040) or mbedTLS
+behind `security_parameters`; joining TLS to the lwIP sockets (`tls::stream` over `lwip_backend`) is not done.
+**Not run on hardware**: the images are built, not flashed; the lwIP backend has no host test (its callbacks
+need lwIP), so what it has beyond compiling against lwIP 2.2 is reading. STM32 with lwIP over Ethernet: not
+started. Throughput and latency figures: not measured.
