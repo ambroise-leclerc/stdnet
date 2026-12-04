@@ -1,5 +1,5 @@
-// SPI master for a W5500 module on the ATmega328P and the ATmega2560 (#1): hardware SPI at F_CPU/4,
-// chip select on the SS pin driven by hand.
+// SPI master for a W5500 module on the classic megaAVR parts (#1, #3): hardware SPI at F_CPU/2, chip
+// select on the SS pin driven by hand, and a 1 ms tick on Timer1.
 #pragma once
 
 #include <avr/io.h>
@@ -8,6 +8,9 @@
 #if defined(__AVR_ATmega2560__)
 // SS = PB0, SCK = PB1, MOSI = PB2, MISO = PB3
 inline constexpr uint8_t spi_ss = 0, spi_sck = 1, spi_mosi = 2;
+#elif defined(__AVR_ATmega644P__) || defined(__AVR_ATmega1284P__)
+// SS = PB4, MOSI = PB5, MISO = PB6, SCK = PB7
+inline constexpr uint8_t spi_ss = 4, spi_mosi = 5, spi_sck = 7;
 #elif defined(__AVR_ATmega328P__)
 // SS = PB2, MOSI = PB3, MISO = PB4, SCK = PB5
 inline constexpr uint8_t spi_ss = 2, spi_mosi = 3, spi_sck = 5;
@@ -30,3 +33,12 @@ struct avr_spi {
         return SPDR;
     }
 };
+
+// Timer1 in CTC mode, one compare interrupt per millisecond (F_CPU / 64 / 1000 counts): the interrupt
+// handler of the program calls the context's tick().
+inline void timer_start_1ms() noexcept {
+    TCCR1A = 0;
+    TCCR1B = static_cast<uint8_t>(1 << WGM12 | 1 << CS11 | 1 << CS10);
+    OCR1A = static_cast<uint16_t>(F_CPU / 64 / 1000 - 1);
+    TIMSK1 = static_cast<uint8_t>(1 << OCIE1A);
+}

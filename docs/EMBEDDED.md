@@ -185,7 +185,7 @@ SPI and timer of its own):
 
 | Profile | Issue | Parts | Network | TLS |
 |---|---|---|---|---|
-| classic megaAVR | #3 | ATmega328P, 644P, 1284P, 2560 | W5500 over SPI | none |
+| classic megaAVR (§8) | #3 | ATmega328P, 644P, 1284P, 2560 | W5500 over SPI | none |
 | megaAVR 0-series and AVR Dx | #4 | ATmega4809, AVR128DA/DB | W5500 over SPI | none |
 | ARM Cortex-M | #5 | RP2040, RP2350, STM32 | W5500 or lwIP | built-in or mbedTLS |
 | ESP32 | #6 | ESP32, ESP32-C3 | ESP-IDF's lwIP sockets | mbedTLS or built-in |
@@ -231,3 +231,28 @@ ATmega2560. Full table and method: [embedded/docs/FOOTPRINT.md](../embedded/docs
 
 Still open for the profiles: whether `std::execution` itself can replace the small kernel on the
 freestanding library, and the cost of `net::error_code` against the bare enum (§3.1).
+
+## 8. The classic megaAVR profile (#3)
+
+ATmega328P, 644P, 1284P and 2560 with a W5500. What exists (`embedded/`, tested on the host against the W5500
+model, cross-built for AVR by the `avr` job):
+
+| Part of §2 | In the profile | Where |
+|---|---|---|
+| `async_accept`, `async_receive`, `async_send`, close | TCP server side, one socket per connection | `w5500.hpp` |
+| `async_connect` | TCP client: `errc::timed_out` when the chip gave up, `errc::connection_refused` on a reset | `w5500.hpp` |
+| `async_receive_from`, `async_send_to` | UDP, the datagram's source in `datagram`, a timeout in ticks, `errc::message_size` over 2 KiB | `w5500.hpp` |
+| timers | `async_wait(ctx, ticks)` on the context's 16-bit tick counter, advanced by `tick()` from a timer interrupt (Timer1, 1 ms, in `examples/avr/board.hpp`) or by `advance()` from the loop; wrap-around safe for intervals under 32768 ticks | `w5500.hpp` |
+| name resolution (§3.5) | an A query over one UDP socket: `dns::build_query`, `dns::parse_answer` (compressed names, CNAME chains, NXDOMAIN) and the sender `dns::async_resolve`, which drops answers to other queries | `dns.hpp` |
+
+Differences from the hosted names, all of §3: addresses are four bytes and ports integers, a socket is
+chosen by its number (0 to 7), a connection is its socket, the error is `errc`. The number of
+connections is the number of operation states the program builds; the W5500's eight sockets are the
+limit, and on the ATmega328P two to four connections fit in its 2 KiB of RAM (footprint table in the
+`avr` job's summary and in [embedded/docs/FOOTPRINT.md](../embedded/docs/FOOTPRINT.md)).
+
+Examples: the echo server (§7), `http_status.hpp` (a status page, two connections) and `http_client.hpp`
+(resolve, connect, GET, close, wait, repeat). Device support is the SPI pins of `board.hpp` for the four
+parts; ETL's device layer (§4) is not used by the examples yet. **Not run on a W5500 module**, only against
+the model written from the datasheet: the retransmission timeout, the PHY link and ARP failures are the
+chip's, and the first run on hardware is still to do.
