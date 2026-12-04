@@ -123,27 +123,33 @@ public:
             return false;
         }
         pcb_ = tcp_listen(p); // frees `p` and returns the smaller listening PCB (null when out of memory)
-        if (pcb_ == nullptr) return false;
+        if (pcb_ == nullptr) {
+            tcp_close(p); // `p` is still ours on failure: release it and its port
+            return false;
+        }
         tcp_arg(pcb_, this);
         tcp_accept(pcb_, &on_accept);
         return true;
     }
-    tcp_pcb* take() noexcept {
-        tcp_pcb* p = pending_;
-        pending_ = nullptr;
-        return p;
+    // Hands the pending connection, with what it received and how it ended since lwIP accepted it, to `dst`.
+    void take(connection& dst) noexcept {
+        dst = pending_;
+        pending_ = connection{};
+        if (dst.pcb != nullptr) tcp_arg(dst.pcb, &dst); // the callbacks now record into the caller's object
     }
-    bool has_pending() const noexcept { return pending_ != nullptr; }
+    bool has_pending() const noexcept { return pending_.in_use; }
 
 private:
     static err_t on_accept(void* arg, tcp_pcb* newpcb, err_t err) noexcept {
         auto& l = *static_cast<listener*>(arg);
-        if (err != ERR_OK || newpcb == nullptr || l.pending_ != nullptr) return ERR_MEM; // lwIP aborts it
-        l.pending_ = newpcb;
+        if (err != ERR_OK || newpcb == nullptr || l.pending_.in_use) return ERR_MEM; // lwIP aborts it
+        // The connection records from now on, so that data, a FIN or a reset that arrive before the
+        // operation takes it are kept (and a reset cannot leave a dangling PCB behind).
+        detail::attach(l.pending_, newpcb);
         return ERR_OK;
     }
     tcp_pcb* pcb_ = nullptr;
-    tcp_pcb* pending_ = nullptr;
+    connection pending_;
 };
 
 // ------------------------------------------------------------------------- senders
@@ -204,7 +210,7 @@ struct accept_sender {
         static void complete(node* n) noexcept {
             auto& o = *static_cast<op*>(n);
             if (o.stopped) return o.r.set_stopped();
-            detail::attach(*o.conn, o.l->take());
+            o.l->take(*o.conn);
             o.r.set_value();
         }
     };
@@ -283,10 +289,22 @@ struct send_sender {
             : base(r, c, &ready, &complete), conn(co), data(d), len(l) {}
         op(const op&) = delete;
         void start() noexcept { this->ctx->add(*this); }
+        bool written = false, refused = false;
         static bool ready(node* n) noexcept {
             auto& o = *static_cast<op*>(n);
-            return o.stop_requested() || o.len == 0 || o.conn->failed || o.conn->pcb == nullptr ||
-                   o.len > TCP_SND_BUF || tcp_sndbuf(o.conn->pcb) >= o.len;
+            if (o.stop_requested() || o.len == 0 || o.conn->failed || o.conn->pcb == nullptr || o.len > TCP_SND_BUF) return true;
+            if (tcp_sndbuf(o.conn->pcb) < o.len) return false;
+            // The send buffer has the room, but the segment queue or the memory pool may not: ERR_MEM is
+            // backpressure, the write is tried again after the next acknowledgements.
+            const err_t e = tcp_write(o.conn->pcb, o.data, o.len, TCP_WRITE_FLAG_COPY);
+            if (e == ERR_MEM) return false;
+            if (e == ERR_OK) {
+                tcp_output(o.conn->pcb);
+                o.written = true;
+            } else {
+                o.refused = true;
+            }
+            return true;
         }
         static void complete(node* n) noexcept {
             auto& o = *static_cast<op*>(n);
@@ -294,8 +312,7 @@ struct send_sender {
             if (o.len == 0) return o.r.set_value(std::uint16_t{0});
             if (o.conn->failed || o.conn->pcb == nullptr) return o.r.set_error(errc::connection_reset);
             if (o.len > TCP_SND_BUF) return o.r.set_error(errc::no_buffer_space);
-            if (tcp_write(o.conn->pcb, o.data, o.len, TCP_WRITE_FLAG_COPY) != ERR_OK) return o.r.set_error(errc::no_buffer_space);
-            tcp_output(o.conn->pcb);
+            if (!o.written) return o.r.set_error(o.refused ? errc::connection_reset : errc::no_buffer_space);
             o.r.set_value(o.len);
         }
     };
@@ -353,7 +370,7 @@ struct connect_sender {
                 refused = true;
             } else {
                 detail::attach(*conn, p);
-                tcp_connect(p, &ip, port, &detail::on_connected);
+                if (tcp_connect(p, &ip, port, &detail::on_connected) != ERR_OK) refused = true; // no callback will come
             }
             this->ctx->add(*this);
         }
