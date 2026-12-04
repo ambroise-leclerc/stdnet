@@ -15,7 +15,7 @@ namespace sk = stdnet::embedded;
 namespace w5 = stdnet::embedded::w5500;
 namespace dns = stdnet::embedded::dns;
 
-inline constexpr std::uint16_t query_id = 0x5D01, dns_local_port = 5301, tcp_local_port = 40001;
+inline constexpr std::uint16_t first_query_id = 0x5D01, dns_local_port = 5301, tcp_local_port = 40001;
 inline constexpr std::uint16_t dns_timeout = 2000, period = 10000; // ticks of 1 ms
 inline constexpr std::uint16_t buffer_bytes = 128;
 
@@ -26,6 +26,7 @@ struct state {
     std::uint8_t server[4];     // the DNS server
     std::uint8_t address[4] = {};
     dns::result found = dns::result::malformed;
+    std::uint16_t query_id = first_query_id; // changes every round
     std::uint16_t qlen = 0;     // of the query built at the start of each round
     std::uint16_t status_bytes = 0; // what the last round read
     std::uint8_t buf[buffer_bytes];
@@ -37,10 +38,11 @@ auto fetch(w5::context<Spi>& ctx, state& st) {
     constexpr std::uint8_t dns_sock = 0, tcp_sock = 1; // the UDP socket stays open between rounds
     // The answer overwrites the query in the buffer: each round builds it again.
     auto round = sk::just()
-               | sk::then([&st] { st.qlen = dns::build_query(st.buf, buffer_bytes, st.host, query_id); })
+               | sk::then([&st] { ++st.query_id;
+                   st.qlen = dns::build_query(st.buf, buffer_bytes, st.host, st.query_id); })
                | sk::let_value([&ctx, &st] {
                      return dns::async_resolve(ctx, dns_sock, dns_local_port, st.server, st.buf, st.qlen, buffer_bytes,
-                                               st.found, st.address, query_id, dns_timeout);
+                                               st.found, st.address, st.query_id, dns_timeout);
                  })
                | sk::let_value([&st] { return sk::check(st.found == dns::result::found, sk::errc::host_not_found); })
                | sk::let_value([&ctx, &st] {

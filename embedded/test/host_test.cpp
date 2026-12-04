@@ -424,6 +424,9 @@ static void test_dns() {
     CHECK(t.chip.dest_port(5) == 53 && t.chip.dest_ip(5) == 0x0A000001u);
     auto sent = t.chip.client_receive(5);
     CHECK(sent.size() == qlen && sent[0] == 0x12);
+    const std::uint8_t spoofer[4] = {10, 0, 0, 66};
+    t.chip.udp_arrive(5, spoofer, 53, dns_answer(0x1234, wire.data(), 13, true)); // right id, wrong source
+    t.chip.udp_arrive(5, server, 4444, dns_answer(0x1234, wire.data(), 13, true)); // right id, wrong port
     t.chip.udp_arrive(5, server, 53, dns_answer(0x9999, wire.data(), 13, true));
     for (int i = 0; i != 4; ++i) t.ctx.poll();
     CHECK(o.kind == 0);
@@ -474,7 +477,7 @@ static void test_http_client() {
     const std::string wire("\7example\3org\0", 13);
     CHECK(chip.dest_port(0) == 53);
     CHECK(!chip.client_receive(0).empty()); // the query
-    chip.udp_arrive(0, dns_server, 53, dns_answer(http_client::query_id, wire.data(), 13, true));
+    chip.udp_arrive(0, dns_server, 53, dns_answer(static_cast<std::uint16_t>(http_client::first_query_id + 1), wire.data(), 13, true));
     settle(app);
     CHECK(chip.status(1) == 0x15 && chip.dest_port(1) == 80 && chip.dest_ip(1) == 0x5DB8D822u); // connecting to the answer
     chip.peer_accepts(1);
@@ -492,7 +495,7 @@ static void test_http_client() {
     settle(app);
     CHECK(!chip.client_receive(0).empty()); // a new query
     // the name does not exist: the round ends with an error and the next one starts after the period
-    chip.udp_arrive(0, dns_server, 53, dns_answer(http_client::query_id, wire.data(), 13, false, 3));
+    chip.udp_arrive(0, dns_server, 53, dns_answer(static_cast<std::uint16_t>(http_client::first_query_id + 2), wire.data(), 13, false, 3));
     settle(app);
     CHECK(chip.status(1) == 0 && app.result().status_bytes == 0);
 }

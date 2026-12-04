@@ -89,18 +89,22 @@ inline result parse_answer(const std::uint8_t* b, std::uint16_t len, std::uint16
 
 // async_resolve(ctx, sock, local_port, server, buf, qlen, cap, out, id, timeout): sends the query that
 // build_query() put in `buf` (`qlen` bytes) from UDP socket `sock` and completes with set_value() once
-// an answer to query `id` arrived; `out` is then the parse_answer() result and `ip` its address. An answer
-// to another query (a stray datagram) is dropped and the wait goes on; set_error(errc::timed_out) when
+// an answer to the query `query_id` (read at each datagram, so that a program can change it
+// per round) arrived from `server` port 53; `out` is then the parse_answer() result and `ip` its address. An answer
+// to another query or from another source (a stray datagram) is dropped and the wait goes on; set_error(errc::timed_out) when
 // no answer came within `timeout` ticks of the last datagram. The answer overwrites the query in `buf`,
 // `cap` bytes long: 512 for a full answer (a longer one is truncated and dropped as malformed).
 template <class Spi>
 auto async_resolve(w5500::context<Spi>& ctx, std::uint8_t sock, std::uint16_t local_port,
                    const std::uint8_t (&server)[4], std::uint8_t* buf, std::uint16_t qlen, std::uint16_t cap,
-                   result& out, std::uint8_t (&ip)[4], std::uint16_t query_id, std::uint16_t timeout) noexcept {
+                   result& out, std::uint8_t (&ip)[4], const std::uint16_t& query_id, std::uint16_t timeout) noexcept {
     const std::uint8_t srv[4] = {server[0], server[1], server[2], server[3]};
     auto answer = w5500::async_receive_from(ctx, sock, local_port, buf, cap, timeout)
-                | then([buf, &out, &ip, query_id](w5500::datagram d) {
-                      out = parse_answer(buf, d.size, query_id, ip);
+                | then([buf, &out, &ip, &query_id, srv](w5500::datagram d) {
+                      // Only the server we asked, from its DNS port, is believed.
+                      const bool ours = d.port == port && d.from[0] == srv[0] && d.from[1] == srv[1] &&
+                                        d.from[2] == srv[2] && d.from[3] == srv[3];
+                      out = ours ? parse_answer(buf, d.size, query_id, ip) : result::malformed;
                       return out;
                   })
                 | repeat_until([](result r) { return r != result::malformed; });
