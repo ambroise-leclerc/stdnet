@@ -70,7 +70,12 @@ struct connection {
 
 namespace detail {
 
+// Non-blocking, and no SIGPIPE on a write to a closed peer where MSG_NOSIGNAL does not exist (macOS).
 inline bool make_nonblocking(int fd) noexcept {
+#ifdef SO_NOSIGPIPE
+    const int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
     const int flags = ::fcntl(fd, F_GETFL, 0);
     return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
@@ -325,10 +330,12 @@ struct connect_sender {
             auto& o = *static_cast<op*>(n);
             if (o.stop_requested() || o.failed) return true;
             pollfd p{o.conn->fd, POLLOUT, 0};
-            if (::poll(&p, 1, 0) <= 0) return false;
+            const int ready_fds = ::poll(&p, 1, 0);
+            if (ready_fds < 0) return errno == EINTR ? false : o.fail(errno);
+            if (ready_fds == 0) return false;
             int err = 0;
             socklen_t n_err = sizeof err;
-            ::getsockopt(o.conn->fd, SOL_SOCKET, SO_ERROR, &err, &n_err);
+            if (::getsockopt(o.conn->fd, SOL_SOCKET, SO_ERROR, &err, &n_err) != 0) return o.fail(errno);
             return err != 0 ? o.fail(err) : true;
         }
         static void complete(node* n) noexcept {
