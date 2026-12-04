@@ -188,7 +188,7 @@ SPI and timer of its own):
 | classic megaAVR (§8) | #3 | ATmega328P, 644P, 1284P, 2560 | W5500 over SPI | none |
 | megaAVR 0-series and AVR Dx (§9) | #4 | ATmega4809, AVR128DA/DB | W5500 over SPI | none |
 | ARM Cortex-M (§10) | #5 | RP2040, RP2350, STM32 | W5500 or lwIP | built-in or mbedTLS |
-| ESP32 | #6 | ESP32, ESP32-C3 | ESP-IDF's lwIP sockets | mbedTLS or built-in |
+| ESP32 (§11) | #6 | ESP32, ESP32-C3 | ESP-IDF's lwIP sockets | mbedTLS or built-in |
 
 Each profile issue states the capacities, the flash and RAM budget and the examples it must build.
 
@@ -332,3 +332,26 @@ behind `security_parameters`; joining TLS to the lwIP sockets (`tls::stream` ove
 **Not run on hardware**: the images are built, not flashed; the lwIP backend has no host test (its callbacks
 need lwIP), so what it has beyond compiling against lwIP 2.2 is reading. STM32 with lwIP over Ethernet: not
 started. Throughput and latency figures: not measured.
+
+## 11. ESP32 (#6)
+
+ESP-IDF runs lwIP's BSD sockets on FreeRTOS, so the profile has two routes on it, and the build of each is
+checked by the CI job `esp-idf-net` for the `esp32` (Xtensa) and `esp32c3` (RISC-V) targets.
+
+**The embedded kernel over non-blocking sockets** (`embedded/include/stdnet_embedded/bsd.hpp`): the sender
+vocabulary of §8 and §10 (`async_accept` on a `listener`, `async_receive`, `async_send`, `async_close`,
+`async_connect`, `async_wait`), where each pending operation tries its system call during `poll()` and
+completes when the call did not answer `EAGAIN`. No `select`, no thread, no allocation; the main task
+loops `if (ctx.poll() == 0) vTaskDelay(1);` so that the idle task runs. The same header builds on
+Linux and macOS, and `embedded/test/bsd_test.cpp` runs it against real loopback sockets under the sanitizers
+(echo with two clients and a close, a status page, `async_connect` with the connection refused,
+end of stream, timers). `embedded/examples/http_status_bsd.hpp` is the status page of §8 over it;
+`tests/embedded/esp-idf-net/` is the ESP-IDF application (Wi-Fi station, then the page on port 80).
+
+**The hosted stdnet** (`include/stdnet`, `STDNET_BACKEND=poll`, stdexec): `tests/embedded/esp-idf-hosted/`
+builds one translation unit with the ESP-IDF toolchain and the job prints the errors, so that the list of what
+breaks (the `eventfd` wake-up of the reactor, threads, `getaddrinfo`, the atomics of stdexec) comes from the
+compiler and not from this text; the step does not fail the job. The choice between the two routes by flash
+use is made on the sizes of the job summary (the status page against the hosted build). Neither the WebSocket
+peer for a WebFront UI nor TLS over the sockets context (`tls::stream` on `bsd::connection`, with the mbedTLS
+engine of #54) is done. QEMU has no Wi-Fi, so the application is built, not run; the host test is what runs it.

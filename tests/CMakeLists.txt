@@ -158,3 +158,13 @@ else()
     target_compile_options(stdnet_embedded_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 add_test(NAME stdnet_embedded_tests COMMAND stdnet_embedded_tests)
+
+# The BSD-sockets backend of the embedded profile (#6): the echo server and the client senders over
+# real loopback sockets. POSIX only (the same header builds under ESP-IDF's lwIP sockets).
+if(UNIX)
+    add_executable(stdnet_embedded_bsd_tests ${PROJECT_SOURCE_DIR}/embedded/test/bsd_test.cpp)
+    target_include_directories(stdnet_embedded_bsd_tests PRIVATE ${PROJECT_SOURCE_DIR}/embedded/include)
+    target_compile_features(stdnet_embedded_bsd_tests PRIVATE cxx_std_23)
+    target_compile_options(stdnet_embedded_bsd_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME stdnet_embedded_bsd_tests COMMAND stdnet_embedded_bsd_tests)
+endif()
