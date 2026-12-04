@@ -20,7 +20,7 @@ MAIN = ROOT / "examples" / "avr" / "main.cpp"
 
 PARTS = {  # part: (flash, RAM, bytes of a return address)
     "atmega328p": (32 * 1024, 2 * 1024, 2),
-    "atmega1284p": (128 * 1024, 16 * 1024, 3),
+    "atmega1284p": (128 * 1024, 16 * 1024, 2),
     "atmega2560": (256 * 1024, 8 * 1024, 3),
 }
 VARIANTS = {"senders": "ECHO_SENDERS", "callbacks": "ECHO_CALLBACKS"}
@@ -33,7 +33,11 @@ FLAGS = ["-std=c++23", "-Os", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-s
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, check=True, capture_output=True, text=True, **kw).stdout
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        raise SystemExit(f"failed: {' '.join(cmd[:4])}")
+    return r.stdout
 
 
 def stack_depth(ci, return_address):

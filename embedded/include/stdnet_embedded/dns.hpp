@@ -59,7 +59,7 @@ enum class result : std::uint8_t { found, not_found, malformed };
 // answer without an address (NXDOMAIN, an empty answer); `malformed` is anything else, including a
 // different transaction id.
 inline result parse_answer(const std::uint8_t* b, std::uint16_t len, std::uint16_t id, std::uint8_t (&ip)[4]) noexcept {
-    if (len < 12 || (b[0] << 8 | b[1]) != id || !(b[2] & 0x80)) return result::malformed;
+    if (len < 12 || static_cast<std::uint16_t>(b[0] << 8 | b[1]) != id || !(b[2] & 0x80)) return result::malformed;
     const std::uint8_t rcode = b[3] & 0x0F;
     const std::uint16_t questions = static_cast<std::uint16_t>(b[4] << 8 | b[5]);
     const std::uint16_t answers = static_cast<std::uint16_t>(b[6] << 8 | b[7]);

@@ -256,3 +256,17 @@ Examples: the echo server (§7), `http_status.hpp` (a status page, two connectio
 parts; ETL's device layer (§4) is not used by the examples yet. **Not run on a W5500 module**, only against
 the model written from the datasheet: the retransmission timeout, the PHY link and ARP failures are the
 chip's, and the first run on hardware is still to do.
+
+Measured with the modern-avr GCC 14.2 build of `embedded/tools/footprint.py` (`-Os`, flash = `.text` +
+`.data`, RAM = `.bss`, which holds the operation states and the buffers; the ATmega328P column is the
+tight one):
+
+| Example (ATmega328P) | Flash | RAM | Stack (estimate) |
+|---|---|---|---|
+| echo server, senders, 2 connections | 3656 B (11.2%) | 435 B (21.2%) | 81 B |
+| status page, 2 connections (2 x (64 + 128) B of buffers) | 4062 B (12.4%) | 659 B (32.2%) | 89 B |
+| client: DNS, connect, GET (one 128 B buffer) | 7926 B (24.2%) | 467 B (22.8%) | 228 B |
+
+The client is the largest because each of its steps is another instantiation of the kernel's templates; it
+still leaves three quarters of the ATmega328P's flash. The same programs on the 1284P and 2560 differ by under
+2% in flash.
