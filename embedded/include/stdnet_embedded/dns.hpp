@@ -90,7 +90,7 @@ inline result parse_answer(const std::uint8_t* b, std::uint16_t len, std::uint16
 // async_resolve(ctx, sock, local_port, server, buf, qlen, cap, out, id, timeout): sends the query that
 // build_query() put in `buf` (`qlen` bytes) from UDP socket `sock` and completes with set_value() once
 // an answer to the query `query_id` (read at each datagram, so that a program can change it
-// per round) arrived from `server` port 53; `out` is then the parse_answer() result and `ip` its address. An answer
+// per round; it must outlive the operation) arrived from `server` port 53; `out` is then the parse_answer() result and `ip` its address. An answer
 // to another query or from another source (a stray datagram) is dropped and the wait goes on; set_error(errc::timed_out) when
 // no answer came within `timeout` ticks of the last datagram. The answer overwrites the query in `buf`,
 // `cap` bytes long: 512 for a full answer (a longer one is truncated and dropped as malformed).

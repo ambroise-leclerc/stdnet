@@ -416,8 +416,9 @@ static void test_dns() {
     std::uint8_t buf[128], out[4] = {};
     const std::uint16_t qlen = dns::build_query(buf, sizeof buf, "example.org", 0x1234);
     dns::result res = dns::result::malformed;
+    const std::uint16_t qid = 0x1234; // read by reference at each datagram: it must outlive the operation
     outcome o;
-    auto s = dns::async_resolve(t.ctx, 5, 5300, server, buf, qlen, sizeof buf, res, out, 0x1234, 100);
+    auto s = dns::async_resolve(t.ctx, 5, 5300, server, buf, qlen, sizeof buf, res, out, qid, 100);
     auto op = sk::connect(s, outcome_receiver{&o});
     op.start();
     t.ctx.poll();
@@ -435,7 +436,7 @@ static void test_dns() {
     CHECK(o.kind == 1 && res == dns::result::found && out[0] == 0x5D && out[3] == 0x22);
     // no answer: timed_out
     outcome o2;
-    auto op2 = sk::connect(dns::async_resolve(t.ctx, 5, 5300, server, buf, qlen, sizeof buf, res, out, 0x1234, 100), outcome_receiver{&o2});
+    auto op2 = sk::connect(dns::async_resolve(t.ctx, 5, 5300, server, buf, qlen, sizeof buf, res, out, qid, 100), outcome_receiver{&o2});
     op2.start();
     t.ctx.poll();
     t.ctx.advance(100);
