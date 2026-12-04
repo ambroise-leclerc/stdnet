@@ -25,7 +25,10 @@ using example_app = http_client::app<avr_spi>;
 
 #if defined(HTTP_STATUS) || defined(HTTP_CLIENT)
 static example_app* running;
-ISR(TIMER1_COMPA_vect) { running->tick(); }
+ISR(BOARD_TICK_VECTOR) {
+    tick_acknowledge();
+    running->tick();
+}
 #endif
 
 int main() {

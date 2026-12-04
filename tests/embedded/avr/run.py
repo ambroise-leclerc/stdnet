@@ -20,6 +20,7 @@ PARTS = {
     "atmega1284p": (128 * 1024, 16 * 1024, 16_000_000),
     "atmega2560": (256 * 1024, 8 * 1024, 16_000_000),
     "atmega4809": (48 * 1024, 6 * 1024, 16_000_000),
+    "avr128da48": (128 * 1024, 16 * 1024, 16_000_000),
 }
 
 FLAGS = ["-std=c++23", "-Os", "-fno-exceptions", "-fno-rtti", "-ffunction-sections", "-fdata-sections",

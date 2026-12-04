@@ -186,7 +186,7 @@ SPI and timer of its own):
 | Profile | Issue | Parts | Network | TLS |
 |---|---|---|---|---|
 | classic megaAVR (§8) | #3 | ATmega328P, 644P, 1284P, 2560 | W5500 over SPI | none |
-| megaAVR 0-series and AVR Dx | #4 | ATmega4809, AVR128DA/DB | W5500 over SPI | none |
+| megaAVR 0-series and AVR Dx (§9) | #4 | ATmega4809, AVR128DA/DB | W5500 over SPI | none |
 | ARM Cortex-M | #5 | RP2040, RP2350, STM32 | W5500 or lwIP | built-in or mbedTLS |
 | ESP32 | #6 | ESP32, ESP32-C3 | ESP-IDF's lwIP sockets | mbedTLS or built-in |
 
@@ -270,3 +270,31 @@ tight one):
 The client is the largest because each of its steps is another instantiation of the kernel's templates; it
 still leaves three quarters of the ATmega328P's flash. The same programs on the 1284P and 2560 differ by under
 2% in flash.
+
+## 9. megaAVR 0-series and AVR Dx (#4)
+
+The W5500 context, the kernel, the DNS client and the examples of §8 are used unchanged; only the board
+layer differs (`embedded/examples/avr/board_xmega.hpp`): SPI0 on PA4/PA5/PA6 with PA7 as chip select, the
+16 MHz system clock (a CCP-protected write: the 0-series switches its prescaler off, the Dx select the 16 MHz
+high-frequency oscillator), and a 1 ms tick on TCB0. The 0-series and the Dx share the peripheral names but not
+every constant (`TCB_CLKSEL_CLKDIV2_gc` against `TCB_CLKSEL_DIV2_gc`), which the layer hides behind the part test.
+
+Built and sized by the `avr` job for the **ATmega4809** and the **AVR128DA48** with the modern-avr GCC 14.2
+(the `avrxmega3` and `avrxmega4` multilibs):
+
+| Example | ATmega4809 flash / RAM | AVR128DA48 flash / RAM |
+|---|---|---|
+| echo server, senders | 3672 B (7.5%) / 435 B (7.1%) | 3772 B (2.9%) / 435 B (2.7%) |
+| status page | 4102 B (8.3%) / 659 B (10.7%) | 4210 B (3.2%) / 659 B (4.0%) |
+| client with DNS | 7884 B (16.0%) / 467 B (7.6%) | 7992 B (6.1%) / 467 B (2.9%) |
+
+**Coroutines** (`tests/embedded/avr/coroutine.cpp`): a task whose frame comes from a static pool through the
+promise's `operator new` (a full pool gives an empty handle through
+`get_return_object_on_allocation_failure`, no exception), suspended on an event that the loop fires, costs 524 B
+of flash and 102 B of RAM (two 48-byte frames) on the ATmega4809 and 614 B and 102 B on the AVR128DA48. They fit
+easily on these parts; what they cost is the frame size, which the compiler fixes per coroutine and the pool must be
+sized for.
+
+Not done: running on a 4809 or a Dx with a W5500 module (the register names are those of the headers the
+toolchain compiles; the clock, SPI and TCB0 setup is untested on silicon), and ETL's device definitions for
+these parts, which do not exist there (§4).

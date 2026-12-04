@@ -22,6 +22,8 @@ PARTS = {  # part: (flash, RAM, bytes of a return address)
     "atmega328p": (32 * 1024, 2 * 1024, 2),
     "atmega1284p": (128 * 1024, 16 * 1024, 2),
     "atmega2560": (256 * 1024, 8 * 1024, 3),
+    "atmega4809": (48 * 1024, 6 * 1024, 2),
+    "avr128da48": (128 * 1024, 16 * 1024, 2),
 }
 VARIANTS = {"senders": "ECHO_SENDERS", "callbacks": "ECHO_CALLBACKS"}
 # The profile's other examples (#3), sized by the same build; they have no callback twin.

@@ -2,6 +2,9 @@
 // select on the SS pin driven by hand, and a 1 ms tick on Timer1.
 #pragma once
 
+#if defined(__AVR_ATmega4809__) || defined(__AVR_AVR128DA48__) || defined(__AVR_AVR128DB48__)
+#include "board_xmega.hpp"
+#else
 #include <avr/io.h>
 #include <stdint.h>
 
@@ -36,9 +39,13 @@ struct avr_spi {
 
 // Timer1 in CTC mode, one compare interrupt per millisecond (F_CPU / 64 / 1000 counts): the interrupt
 // handler of the program calls the context's tick().
+#define BOARD_TICK_VECTOR TIMER1_COMPA_vect
+inline void tick_acknowledge() noexcept {} // the compare interrupt clears its own flag
 inline void timer_start_1ms() noexcept {
     TCCR1A = 0;
     TCCR1B = static_cast<uint8_t>(1 << WGM12 | 1 << CS11 | 1 << CS10);
     OCR1A = static_cast<uint16_t>(F_CPU / 64 / 1000 - 1);
     TIMSK1 = static_cast<uint8_t>(1 << OCIE1A);
 }
+
+#endif // classic megaAVR
