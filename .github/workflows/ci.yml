@@ -306,6 +306,7 @@ jobs:
           idf.py build
           idf.py size | tee size.txt
       - name: Hosted stdnet probe
+        if: always()
         continue-on-error: true
         shell: bash
         run: |
