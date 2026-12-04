@@ -21,6 +21,7 @@ inline void clock_16mhz() noexcept {
     _PROTECTED_WRITE(CLKCTRL.MCLKCTRLB, 0);
 #else
     _PROTECTED_WRITE(CLKCTRL.OSCHFCTRLA, CLKCTRL_FRQSEL_16M_gc);
+    _PROTECTED_WRITE(CLKCTRL.MCLKCTRLB, 0); // no prescaler (the reset state on the Dx, written so that it does not depend on it)
     while (!(CLKCTRL.MCLKSTATUS & CLKCTRL_OSCHFS_bm)) {}
 #endif
 }
