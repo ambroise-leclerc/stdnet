@@ -11,7 +11,13 @@
 
 #include <fcntl.h>
 #include <netinet/in.h>
+#if __has_include(<poll.h>)
 #include <poll.h>
+#elif __has_include(<sys/poll.h>)
+#include <sys/poll.h>
+#else
+#include <lwip/sockets.h> // ESP-IDF: poll() and struct pollfd come with the lwIP sockets
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
