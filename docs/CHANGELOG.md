@@ -7,6 +7,22 @@ Each version opens with a short summary, then lists `Breaking`, `Added`, `Change
 categories are omitted). An entry is one line that says what changes for you and ends with its references. Mechanisms and
 measurements live in the cited issue, pull request or guide. The GitHub releases and the Git history keep the detailed text.
 
+## [0.6.0] - 2026-12-05
+
+stdnet 0.6 extends the embedded profile from the W5500 echo spike to the targets of its roadmap: connect, UDP, timers and a DNS client on the W5500, the megaAVR 0-series and AVR Dx, Cortex-M with lwIP or a W5500, and ESP32 on BSD sockets. No breaking change. Nothing has run on hardware yet; the builds are cross-compiled in CI and the backends are tested against models on the host.
+
+### Added
+- Connect, send and receive datagrams, wait on timers and resolve names (DNS A query) on the W5500 context, with a status-page and an HTTP client example, for the ATmega328P, 1284P and 2560 (#3).
+- Build the embedded examples for the ATmega4809 and the AVR128DA48, and run C++ coroutines from a static pool on AVR (#4).
+- Use the embedded profile on Cortex-M: an lwIP raw-API backend for the Pico W, a W5500 echo server on the RP2040, builds for pico, pico2 and pico_w in CI (#5).
+- Use the embedded profile on ESP32 through non-blocking BSD sockets, tested on the loopback under sanitizers, with an ESP-IDF status page built for esp32 and esp32c3 in CI (#6).
+
+### Changed
+- Include `<poll.h>` through `<sys/poll.h>` or `<lwip/sockets.h>` where it is missing, as on ESP-IDF (#6).
+
+### Fixed
+- Build the DNS parser on 16-bit `int` targets without wrapping, and believe only answers from the queried server (#3).
+
 ## [0.5.0] - 2026-12-02
 
 stdnet 0.5 prepares the embedded profile: its specification, an AVR cross-build in CI, and a spike that runs a TCP echo server on
@@ -76,6 +92,7 @@ First release of stdnet, a header-only exploration of a prospective C++29 `<netw
 - CMake integration as `stdnet::stdnet`, using the standard library's senders when available and a pinned NVIDIA stdexec otherwise.
 - HTTP server, HTTP client and sender-only echo examples, and a benchmark suite against raw sockets and Asio.
 
+[0.6.0]: https://github.com/ambroise-leclerc/stdnet/compare/v0.5...v0.6
 [0.5.0]: https://github.com/ambroise-leclerc/stdnet/compare/v0.4...v0.5
 [0.4.0]: https://github.com/ambroise-leclerc/stdnet/compare/v0.3...v0.4
 [0.3.0]: https://github.com/ambroise-leclerc/stdnet/compare/v0.2...v0.3
