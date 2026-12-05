@@ -348,10 +348,23 @@ Linux and macOS, and `embedded/test/bsd_test.cpp` runs it against real loopback 
 end of stream, timers). `embedded/examples/http_status_bsd.hpp` is the status page of §8 over it;
 `tests/embedded/esp-idf-net/` is the ESP-IDF application (Wi-Fi station, then the page on port 80).
 
-**The hosted stdnet** (`include/stdnet`, `STDNET_BACKEND=poll`, stdexec): `tests/embedded/esp-idf-hosted/`
-builds one translation unit with the ESP-IDF toolchain and the job prints the errors, so that the list of what
-breaks (the `eventfd` wake-up of the reactor, threads, `getaddrinfo`, the atomics of stdexec) comes from the
-compiler and not from this text; the step does not fail the job. The choice between the two routes by flash
-use is made on the sizes of the job summary (the status page against the hosted build). Neither the WebSocket
+**The hosted stdnet** (`include/stdnet`, `STDNET_BACKEND=poll`, stdexec at the pinned commit):
+`tests/embedded/esp-idf-hosted/` builds one translation unit (an `io_context` and a `run_one()`) with ESP-IDF 5.5
+and GCC 14.4 for the esp32; the job prints the compiler's errors and does not fail on them. What broke, in the order
+the compiler met it:
+
+1. `<poll.h>` does not exist in ESP-IDF (`poll()` comes with `lwip/sockets.h`): fixed in `detail/platform.hpp`.
+2. The library throws `std::system_error`: the application needs `CONFIG_COMPILER_CXX_EXCEPTIONS=y` (off by default in
+   ESP-IDF, and it costs flash and RAM); this is why the embedded profile of §3.1 reports errors as values.
+3. With those two done, stdexec, `<atomic>`, `<mutex>` and the thread pieces **compile** on Xtensa (FreeRTOS provides
+   the pthread layer), unlike on bare-metal Cortex-M (§10), and the program fails only at link time:
+   `undefined reference to pipe`, the fallback of the reactor's wake-up (`io_context.hpp`) where there is no
+   `eventfd`. The two ways out are `esp_vfs_eventfd` (registered at start-up, then the Linux branch applies) or a
+   loopback socket pair. Not done.
+
+So the hosted route is close on ESP32 and costs the exceptions and the thread machinery; the choice between it and the
+kernel route is then made on the size of the linked images, which the probe cannot give until the wake-up is
+resolved. The sockets route's image, with Wi-Fi, is 505 KB of flash code and 95 KB of read-only data on the esp32.
+Neither the WebSocket
 peer for a WebFront UI nor TLS over the sockets context (`tls::stream` on `bsd::connection`, with the mbedTLS
 engine of #54) is done. QEMU has no Wi-Fi, so the application is built, not run; the host test is what runs it.
