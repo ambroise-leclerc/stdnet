@@ -407,6 +407,10 @@ static void test_dns() {
     CHECK(ip[0] == 0x5D && ip[3] == 0x22);
     CHECK(dns::parse_answer(reinterpret_cast<const std::uint8_t*>(ok.data()), static_cast<std::uint16_t>(ok.size()), 0x1235, ip) == dns::result::malformed); // another query
     CHECK(dns::parse_answer(reinterpret_cast<const std::uint8_t*>(ok.data()), static_cast<std::uint16_t>(ok.size() - 3), 0x1234, ip) == dns::result::malformed); // truncated
+    auto huge = ok; // an RDLENGTH that would wrap a 16-bit sum on AVR
+    huge[huge.size() - 6] = static_cast<char>(0xFF);
+    huge[huge.size() - 5] = static_cast<char>(0xF0);
+    CHECK(dns::parse_answer(reinterpret_cast<const std::uint8_t*>(huge.data()), static_cast<std::uint16_t>(huge.size()), 0x1234, ip) == dns::result::malformed);
     auto nx = dns_answer(0x1234, wire.data(), 13, false, 3);
     CHECK(dns::parse_answer(reinterpret_cast<const std::uint8_t*>(nx.data()), static_cast<std::uint16_t>(nx.size()), 0x1234, ip) == dns::result::not_found);
 

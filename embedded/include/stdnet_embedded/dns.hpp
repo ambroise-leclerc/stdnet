@@ -46,7 +46,7 @@ inline std::uint16_t skip_name(const std::uint8_t* b, std::uint16_t len, std::ui
     while (p < len) {
         const std::uint8_t c = b[p];
         if (c == 0) return static_cast<std::uint16_t>(p + 1);
-        if ((c & 0xC0) == 0xC0) return p + 2 <= len ? static_cast<std::uint16_t>(p + 2) : std::uint16_t{0};
+        if ((c & 0xC0) == 0xC0) return len - p >= 2 ? static_cast<std::uint16_t>(p + 2) : std::uint16_t{0};
         p = static_cast<std::uint16_t>(p + 1 + c);
     }
     return 0;
@@ -66,18 +66,18 @@ inline result parse_answer(const std::uint8_t* b, std::uint16_t len, std::uint16
     std::uint16_t p = 12;
     for (std::uint16_t q = 0; q != questions; ++q) {
         p = detail::skip_name(b, len, p);
-        if (p == 0 || p + 4 > len) return result::malformed;
+        if (p == 0 || len - p < 4) return result::malformed; // subtractions: no 16-bit wrap on AVR
         p = static_cast<std::uint16_t>(p + 4);
     }
     if (rcode != 0) return result::not_found;
     for (std::uint16_t a = 0; a != answers; ++a) {
         p = detail::skip_name(b, len, p);
-        if (p == 0 || p + 10 > len) return result::malformed;
+        if (p == 0 || len - p < 10) return result::malformed;
         const std::uint16_t type = static_cast<std::uint16_t>(b[p] << 8 | b[p + 1]);
         const std::uint16_t cls = static_cast<std::uint16_t>(b[p + 2] << 8 | b[p + 3]);
         const std::uint16_t rdlen = static_cast<std::uint16_t>(b[p + 8] << 8 | b[p + 9]);
         p = static_cast<std::uint16_t>(p + 10);
-        if (p + rdlen > len) return result::malformed;
+        if (rdlen > len - p) return result::malformed;
         if (type == type_a && cls == class_in && rdlen == 4) {
             for (std::uint8_t i = 0; i != 4; ++i) ip[i] = b[p + i];
             return result::found;
