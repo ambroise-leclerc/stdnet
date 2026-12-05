@@ -8,7 +8,7 @@ C++26 brings senders and receivers (`std::execution`). **stdnet** is a header-on
 what a standard networking library built on that model could look like: sockets, a TAPS
 connection layer and TLS 1.3, all as senders you can compose or `co_await`.
 
-**Version 0.5** · C++23 · Linux, macOS, Windows, ESP32, RP2040 · Apache 2.0 with LLVM exception
+**Version 0.6** · C++23 · Linux, macOS, Windows, ESP32, RP2040 · Apache 2.0 with LLVM exception
 
 ## Highlights
 
@@ -113,7 +113,7 @@ Consume stdnet with `add_subdirectory` or `FetchContent` and link `stdnet::stdne
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(stdnet GIT_REPOSITORY https://github.com/ambroise-leclerc/stdnet.git GIT_TAG v0.5)
+FetchContent_Declare(stdnet GIT_REPOSITORY https://github.com/ambroise-leclerc/stdnet.git GIT_TAG v0.6)
 FetchContent_MakeAvailable(stdnet)
 target_link_libraries(app PRIVATE stdnet::stdnet)
 ```
