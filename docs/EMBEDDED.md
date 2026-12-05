@@ -185,10 +185,10 @@ SPI and timer of its own):
 
 | Profile | Issue | Parts | Network | TLS |
 |---|---|---|---|---|
-| classic megaAVR | #3 | ATmega328P, 644P, 1284P, 2560 | W5500 over SPI | none |
-| megaAVR 0-series and AVR Dx | #4 | ATmega4809, AVR128DA/DB | W5500 over SPI | none |
-| ARM Cortex-M | #5 | RP2040, RP2350, STM32 | W5500 or lwIP | built-in or mbedTLS |
-| ESP32 | #6 | ESP32, ESP32-C3 | ESP-IDF's lwIP sockets | mbedTLS or built-in |
+| classic megaAVR (§8) | #3 | ATmega328P, 644P, 1284P, 2560 | W5500 over SPI | none |
+| megaAVR 0-series and AVR Dx (§9) | #4 | ATmega4809, AVR128DA/DB | W5500 over SPI | none |
+| ARM Cortex-M (§10) | #5 | RP2040, RP2350, STM32 | W5500 or lwIP | built-in or mbedTLS |
+| ESP32 (§11) | #6 | ESP32, ESP32-C3 | ESP-IDF's lwIP sockets | mbedTLS or built-in |
 
 Each profile issue states the capacities, the flash and RAM budget and the examples it must build.
 
@@ -231,3 +231,140 @@ ATmega2560. Full table and method: [embedded/docs/FOOTPRINT.md](../embedded/docs
 
 Still open for the profiles: whether `std::execution` itself can replace the small kernel on the
 freestanding library, and the cost of `net::error_code` against the bare enum (§3.1).
+
+## 8. The classic megaAVR profile (#3)
+
+ATmega328P, 644P, 1284P and 2560 with a W5500. What exists (`embedded/`, tested on the host against the W5500
+model, cross-built for AVR by the `avr` job):
+
+| Part of §2 | In the profile | Where |
+|---|---|---|
+| `async_accept`, `async_receive`, `async_send`, close | TCP server side, one socket per connection | `w5500.hpp` |
+| `async_connect` | TCP client: `errc::timed_out` when the chip gave up, `errc::connection_refused` on a reset | `w5500.hpp` |
+| `async_receive_from`, `async_send_to` | UDP, the datagram's source in `datagram`, a timeout in ticks, `errc::message_size` over 2 KiB | `w5500.hpp` |
+| timers | `async_wait(ctx, ticks)` on the context's 16-bit tick counter, advanced by `tick()` from a timer interrupt (Timer1, 1 ms, in `examples/avr/board.hpp`) or by `advance()` from the loop; wrap-around safe for intervals under 32768 ticks | `w5500.hpp` |
+| name resolution (§3.5) | an A query over one UDP socket: `dns::build_query`, `dns::parse_answer` (compressed names, CNAME chains, NXDOMAIN) and the sender `dns::async_resolve`, which drops answers to other queries | `dns.hpp` |
+
+Differences from the hosted names, all of §3: addresses are four bytes and ports integers, a socket is
+chosen by its number (0 to 7), a connection is its socket, the error is `errc`. The number of
+connections is the number of operation states the program builds; the W5500's eight sockets are the
+limit, and on the ATmega328P two to four connections fit in its 2 KiB of RAM (footprint table in the
+`avr` job's summary and in [embedded/docs/FOOTPRINT.md](../embedded/docs/FOOTPRINT.md)).
+
+Examples: the echo server (§7), `http_status.hpp` (a status page, two connections) and `http_client.hpp`
+(resolve, connect, GET, close, wait, repeat). Device support is the SPI pins of `board.hpp` for the four
+parts; ETL's device layer (§4) is not used by the examples yet. **Not run on a W5500 module**, only against
+the model written from the datasheet: the retransmission timeout, the PHY link and ARP failures are the
+chip's, and the first run on hardware is still to do.
+
+Measured with the modern-avr GCC 14.2 build of `embedded/tools/footprint.py` (`-Os`, flash = `.text` +
+`.data`, RAM = `.bss`, which holds the operation states and the buffers; the ATmega328P column is the
+tight one):
+
+| Example (ATmega328P) | Flash | RAM | Stack (estimate) |
+|---|---|---|---|
+| echo server, senders, 2 connections | 3656 B (11.2%) | 435 B (21.2%) | 81 B |
+| status page, 2 connections (2 x (64 + 128) B of buffers) | 4062 B (12.4%) | 659 B (32.2%) | 89 B |
+| client: DNS, connect, GET (one 128 B buffer) | 7926 B (24.2%) | 467 B (22.8%) | 228 B |
+
+The client is the largest because each of its steps is another instantiation of the kernel's templates; it
+still leaves three quarters of the ATmega328P's flash. The same programs on the 1284P and 2560 differ by under
+2% in flash.
+
+## 9. megaAVR 0-series and AVR Dx (#4)
+
+The W5500 context, the kernel, the DNS client and the examples of §8 are used unchanged; only the board
+layer differs (`embedded/examples/avr/board_xmega.hpp`): SPI0 on PA4/PA5/PA6 with PA7 as chip select, the
+16 MHz system clock (a CCP-protected write: the 0-series switches its prescaler off, the Dx select the 16 MHz
+high-frequency oscillator), and a 1 ms tick on TCB0. The 0-series and the Dx share the peripheral names but not
+every constant (`TCB_CLKSEL_CLKDIV2_gc` against `TCB_CLKSEL_DIV2_gc`), which the layer hides behind the part test.
+
+Built and sized by the `avr` job for the **ATmega4809** and the **AVR128DA48** with the modern-avr GCC 14.2
+(the `avrxmega3` and `avrxmega4` multilibs):
+
+| Example | ATmega4809 flash / RAM | AVR128DA48 flash / RAM |
+|---|---|---|
+| echo server, senders | 3672 B (7.5%) / 435 B (7.1%) | 3772 B (2.9%) / 435 B (2.7%) |
+| status page | 4102 B (8.3%) / 659 B (10.7%) | 4210 B (3.2%) / 659 B (4.0%) |
+| client with DNS | 7884 B (16.0%) / 467 B (7.6%) | 7992 B (6.1%) / 467 B (2.9%) |
+
+**Coroutines** (`tests/embedded/avr/coroutine.cpp`): a task whose frame comes from a static pool through the
+promise's `operator new` (a full pool gives an empty handle through
+`get_return_object_on_allocation_failure`, no exception), suspended on an event that the loop fires, costs 524 B
+of flash and 102 B of RAM (two 48-byte frames) on the ATmega4809 and 614 B and 102 B on the AVR128DA48. They fit
+easily on these parts; what they cost is the frame size, which the compiler fixes per coroutine and the pool must be
+sized for.
+
+Not done: running on a 4809 or a Dx with a W5500 module (the register names are those of the headers the
+toolchain compiles; the clock, SPI and TCB0 setup is untested on silicon), and ETL's device definitions for
+these parts, which do not exist there (§4).
+
+## 10. ARM Cortex-M: RP2040 and RP2350 (#5)
+
+**Does stdexec build for a Cortex-M?** No, not as is. Arm GNU Toolchain 14.3.rel1 (GCC 14.3, newlib, no
+threads), the stdexec commit pinned in `CMakeLists.txt`, `-std=c++23 -Os -fno-exceptions -fno-rtti`, for
+`cortex-m0plus` and `cortex-m33`: a program that only connects and starts a `just | then` sender
+(`tests/embedded/probes/stdexec-cortex-m.cpp`, no `sync_wait`, no thread pool) already stops on
+`std::atomic<T*>::wait` and `notify_one` in `stdexec/__detail/__atomic_intrusive_queue.hpp` (the `run_loop`
+that `execution.hpp` pulls in), absent from this libstdc++ without a thread model; with `sync_wait` and the
+thread pool it also stops on `std::mutex` and `std::condition_variable`. The hosted senders, which are
+stdexec's, cannot be reused by shimming a header; the dedicated kernel of §7 is the path on Cortex-M too, and
+what is shared with the AVR profiles is the whole of it: the kernel, the W5500 context, the DNS client and the
+examples. Revisit when stdexec offers a configuration without `run_loop` and the atomics' wait (a feature
+request to make upstream).
+
+**Two backends**, both in `embedded/` and both built by the `pico-sdk` CI job
+(`tests/embedded/pico-net/`, pico-sdk 2.3.1) for the Pico, Pico 2 and Pico W:
+
+| Backend | Context | Example | Flash | RAM (static) |
+|---|---|---|---|---|
+| W5500 over SPI0 | `w5500::context` unchanged, with a `pico_spi` (pico-sdk `spi0`, 20 MHz) as the driver's `Spi` | `echo_sender.hpp`, the program of §7 | 13.9 KB | 2.0 KB |
+| lwIP raw API (`NO_SYS=1`) | `lwip_backend::context` (`lwip.hpp`): the callbacks record, `poll()` completes | `echo_lwip.hpp` on a Pico W, through `pico_cyw43_arch_lwip_poll` | 297 KB (the CYW43 firmware is about 230 KB of it) | 32.5 KB |
+
+The lwIP context has the same members as the W5500 one (`async_accept` on a `listener`, `async_receive`,
+`async_send`, `async_close`, `async_connect`, `async_wait`) and the same completion signatures; a program's
+composition does not change, only the context and the connection objects. The main loop is
+`cyw43_arch_poll(); ctx.poll();`. The two contexts share their list-and-poll shape by copy; a common base is the
+next refactor, once a third backend asks for it.
+
+TLS on these parts is the built-in engine (§7 of TLS.md: the handshake on core 1 of the RP2040) or mbedTLS
+behind `security_parameters`; joining TLS to the lwIP sockets (`tls::stream` over `lwip_backend`) is not done.
+**Not run on hardware**: the images are built, not flashed; the lwIP backend has no host test (its callbacks
+need lwIP), so what it has beyond compiling against lwIP 2.2 is reading. STM32 with lwIP over Ethernet: not
+started. Throughput and latency figures: not measured.
+
+## 11. ESP32 (#6)
+
+ESP-IDF runs lwIP's BSD sockets on FreeRTOS, so the profile has two routes on it, and the build of each is
+checked by the CI job `esp-idf-net` for the `esp32` (Xtensa) and `esp32c3` (RISC-V) targets.
+
+**The embedded kernel over non-blocking sockets** (`embedded/include/stdnet_embedded/bsd.hpp`): the sender
+vocabulary of §8 and §10 (`async_accept` on a `listener`, `async_receive`, `async_send`, `async_close`,
+`async_connect`, `async_wait`), where each pending operation tries its system call during `poll()` and
+completes when the call did not answer `EAGAIN`. No `select`, no thread, no allocation; the main task
+loops `if (ctx.poll() == 0) vTaskDelay(1);` so that the idle task runs. The same header builds on
+Linux and macOS, and `embedded/test/bsd_test.cpp` runs it against real loopback sockets under the sanitizers
+(echo with two clients and a close, a status page, `async_connect` with the connection refused,
+end of stream, timers). `embedded/examples/http_status_bsd.hpp` is the status page of §8 over it;
+`tests/embedded/esp-idf-net/` is the ESP-IDF application (Wi-Fi station, then the page on port 80).
+
+**The hosted stdnet** (`include/stdnet`, `STDNET_BACKEND=poll`, stdexec at the pinned commit):
+`tests/embedded/esp-idf-hosted/` builds one translation unit (an `io_context` and a `run_one()`) with ESP-IDF 5.5
+and GCC 14.4 for the esp32; the job prints the compiler's errors and does not fail on them. What broke, in the order
+the compiler met it:
+
+1. `<poll.h>` does not exist in ESP-IDF (`poll()` comes with `lwip/sockets.h`): fixed in `detail/platform.hpp`.
+2. The library throws `std::system_error`: the application needs `CONFIG_COMPILER_CXX_EXCEPTIONS=y` (off by default in
+   ESP-IDF, and it costs flash and RAM); this is why the embedded profile of §3.1 reports errors as values.
+3. With those two done, stdexec, `<atomic>`, `<mutex>` and the thread pieces **compile** on Xtensa (FreeRTOS provides
+   the pthread layer), unlike on bare-metal Cortex-M (§10), and the program fails only at link time:
+   `undefined reference to pipe`, the fallback of the reactor's wake-up (`io_context.hpp`) where there is no
+   `eventfd`. The two ways out are `esp_vfs_eventfd` (registered at start-up, then the Linux branch applies) or a
+   loopback socket pair. Not done.
+
+So the hosted route is close on ESP32 and costs the exceptions and the thread machinery; the choice between it and the
+kernel route is then made on the size of the linked images, which the probe cannot give until the wake-up is
+resolved. The sockets route's image, with Wi-Fi, is 505 KB of flash code and 95 KB of read-only data on the esp32.
+Neither the WebSocket
+peer for a WebFront UI nor TLS over the sockets context (`tls::stream` on `bsd::connection`, with the mbedTLS
+engine of #54) is done. QEMU has no Wi-Fi, so the application is built, not run; the host test is what runs it.

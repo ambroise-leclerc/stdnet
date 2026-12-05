@@ -283,6 +283,55 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  esp-idf-net:
+    # The sockets backend on ESP32 (#6): the status page on lwIP sockets (embedded/examples/http_status_bsd.hpp),
+    # built for esp32 and esp32c3 (QEMU has no Wi-Fi: built, not run), and a probe of the hosted stdnet
+    # (poll backend, stdexec) built with the same toolchain, whose errors are the list of what breaks.
+    runs-on: ubuntu-24.04
+    container: espressif/idf:release-v5.5
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32, esp32c3]
+    name: esp-idf-net-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Status page on lwIP sockets
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          cd tests/embedded/esp-idf-net
+          idf.py set-target ${{ matrix.target }}
+          idf.py build
+          idf.py size | tee size.txt
+      - name: Hosted stdnet probe
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cmake -S . -B /tmp/stdnet-cfg -DSTDNET_BACKEND=poll -DSTDNET_USE_STDEXEC=ON -DSTDNET_BUILD_TESTS=OFF -DSTDNET_BUILD_EXAMPLES=OFF
+          export STDEXEC_PATH=$(find /tmp/stdnet-cfg/_deps -maxdepth 1 -type d -name 'stdexec-src' | head -1)
+          export STDNET_GEN=/tmp/stdnet-cfg/stdnet-config
+          cd tests/embedded/esp-idf-hosted
+          idf.py set-target ${{ matrix.target }}
+          idf.py build 2>&1 | tee build.log
+      - if: always()
+        shell: bash
+        run: |
+          {
+            echo "### ESP-IDF ${{ matrix.target }}: sockets backend"
+            echo '```'
+            tail -8 tests/embedded/esp-idf-net/size.txt || true
+            echo '```'
+            echo "### ESP-IDF ${{ matrix.target }}: hosted stdnet probe (errors)"
+            echo '```'
+            grep -E "error|Error" tests/embedded/esp-idf-hosted/build.log | head -20 || echo "no error"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   pico-sdk:
     # The built-in engine on RP2040 and RP2350 (#54): pico-sdk 2.3.1, the ROSC as generator. Built
     # only (QEMU has no RP2040): the image's size; the handshake on a board is not run in CI.
@@ -291,7 +340,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        board: [pico, pico2]
+        board: [pico, pico2, pico_w]
     name: pico-sdk-${{ matrix.board }}
     steps:
       - uses: actions/checkout@v7
@@ -304,8 +353,15 @@ jobs:
           PICO_SDK_PATH=~/pico-sdk cmake -S tests/embedded/pico -B pico-build -G Ninja -DPICO_BOARD=${{ matrix.board }} -DCMAKE_BUILD_TYPE=MinSizeRel
           cmake --build pico-build
           arm-none-eabi-size pico-build/stdnet_tls_pico.elf | tee size.txt
+      - name: Network backends (#5)
+        # The W5500 echo server on SPI0 (every board) and, on the Pico W, the echo server over lwIP.
+        run: |
+          PICO_SDK_PATH=~/pico-sdk git -C ~/pico-sdk submodule update --init --depth 1 lib/lwip lib/cyw43-driver
+          PICO_SDK_PATH=~/pico-sdk cmake -S tests/embedded/pico-net -B pico-net-build -G Ninja -DPICO_BOARD=${{ matrix.board }} -DCMAKE_BUILD_TYPE=MinSizeRel -DWIFI_SSID=ci -DWIFI_PASSWORD=ci
+          cmake --build pico-net-build
+          arm-none-eabi-size pico-net-build/*.elf | tee net-size.txt
       - run: |
-          { echo "### pico-sdk ${{ matrix.board }}"; echo '```'; cat size.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### pico-sdk ${{ matrix.board }}"; echo '```'; cat size.txt; echo; cat net-size.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   bench-smoke:
     # Functional check of the benchmark suite; CI runners are too noisy for absolute numbers.

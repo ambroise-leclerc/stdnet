@@ -17,7 +17,9 @@
 
 namespace stdnet::embedded {
 
-enum class errc : std::uint8_t { operation_canceled = 1, connection_reset, no_buffer_space, not_supported };
+enum class errc : std::uint8_t {
+    operation_canceled = 1, connection_reset, no_buffer_space, not_supported, timed_out, connection_refused, message_size, host_not_found
+};
 
 // Single-threaded stop token: request_stop() may be called from an interrupt handler.
 class stop_token {
@@ -117,6 +119,29 @@ struct just_sender<void> {
 inline just_sender<void> just() noexcept { return {}; }
 template <class T>
 just_sender<T> just(T v) noexcept { return {v}; }
+
+// ---------------------------------------------------------------------------------- check
+
+// Completes with set_value() when `ok`, with set_error(e) otherwise: a branch that fails, for a
+// let_value handler whose other branch is another sender of the same type.
+struct check_sender {
+    using value_type = void;
+    bool ok;
+    errc e;
+    template <class R>
+    struct op {
+        R r;
+        bool ok;
+        errc e;
+        void start() noexcept {
+            if (ok) r.set_value();
+            else r.set_error(e);
+        }
+    };
+    template <class R>
+    op<R> connect(R r) const { return {r, ok, e}; }
+};
+inline check_sender check(bool ok, errc e) noexcept { return {ok, e}; }
 
 // ---------------------------------------------------------------------------------- then
 
