@@ -16,12 +16,13 @@ inline constexpr std::uint8_t common_block = 0;
 inline constexpr std::uint16_t reg_mr = 0x0000, reg_gar = 0x0001, reg_subr = 0x0005, reg_shar = 0x0009,
                                reg_sipr = 0x000F, reg_versionr = 0x0039;
 inline constexpr std::uint16_t sn_mr = 0x0000, sn_cr = 0x0001, sn_ir = 0x0002, sn_sr = 0x0003, sn_port = 0x0004,
-                               sn_tx_fsr = 0x0020, sn_tx_rd = 0x0022, sn_tx_wr = 0x0024, sn_rx_rsr = 0x0026, sn_rx_rd = 0x0028;
-inline constexpr std::uint8_t cr_open = 0x01, cr_listen = 0x02, cr_discon = 0x08, cr_close = 0x10, cr_send = 0x20,
+                               sn_dipr = 0x000C, sn_dport = 0x0010, sn_tx_fsr = 0x0020, sn_tx_rd = 0x0022, sn_tx_wr = 0x0024, sn_rx_rsr = 0x0026, sn_rx_rd = 0x0028;
+inline constexpr std::uint8_t cr_open = 0x01, cr_listen = 0x02, cr_connect = 0x04, cr_discon = 0x08, cr_close = 0x10, cr_send = 0x20,
                               cr_recv = 0x40;
-inline constexpr std::uint8_t sr_closed = 0x00, sr_init = 0x13, sr_listen = 0x14, sr_established = 0x17,
-                              sr_close_wait = 0x1C;
-inline constexpr std::uint8_t mr_tcp = 0x01;
+inline constexpr std::uint8_t sr_closed = 0x00, sr_init = 0x13, sr_listen = 0x14, sr_syn_sent = 0x15,
+                              sr_established = 0x17, sr_close_wait = 0x1C, sr_udp = 0x22;
+inline constexpr std::uint8_t ir_timeout = 0x08; // Sn_IR: the connection or a transmission timed out
+inline constexpr std::uint8_t mr_tcp = 0x01, mr_udp = 0x02;
 inline constexpr std::uint16_t buffer_size = 2048; // the reset value of Sn_RXBUF_SIZE and Sn_TXBUF_SIZE (2 KiB)
 
 template <class Spi>
@@ -94,6 +95,54 @@ public:
         }
         if (status(id) == sr_init) command(id, cr_listen);
     }
+    // Client side: opens a TCP socket on the local `port` and starts the connection to ip:port. A
+    // socket that is not closed (a previous connection that ended) is closed first.
+    void connect_to(std::uint8_t id, std::uint16_t local_port, const std::uint8_t (&ip)[4], std::uint16_t port) noexcept {
+        if (status(id) != sr_closed) command(id, cr_close);
+        clear_flags(id); // the flags of the previous life of the socket
+        write8(reg_block(id), sn_mr, mr_tcp);
+        write16(reg_block(id), sn_port, local_port);
+        command(id, cr_open);
+        write(reg_block(id), sn_dipr, ip, 4);
+        write16(reg_block(id), sn_dport, port);
+        command(id, cr_connect);
+    }
+    bool timed_out(std::uint8_t id) noexcept { return (read8(reg_block(id), sn_ir) & ir_timeout) != 0; }
+    void clear_flags(std::uint8_t id) noexcept { write8(reg_block(id), sn_ir, 0xFF); }
+
+    // Opens a UDP socket on `port` when it is closed.
+    void open_udp(std::uint8_t id, std::uint16_t port) noexcept {
+        if (status(id) != sr_closed) return;
+        write8(reg_block(id), sn_mr, mr_udp);
+        write16(reg_block(id), sn_port, port);
+        command(id, cr_open);
+    }
+    // Reads the datagram at the head of the receive buffer: the chip stores each as an 8-byte header
+    // (source address, source port, length) followed by the data. Bytes beyond `cap` are dropped.
+    // Returns the number of bytes copied.
+    std::uint16_t receive_datagram(std::uint8_t id, std::uint8_t* dst, std::uint16_t cap, std::uint8_t (&from)[4],
+                                   std::uint16_t& from_port) noexcept {
+        const std::uint16_t rd = read16(reg_block(id), sn_rx_rd);
+        std::uint8_t head[8];
+        const auto block = static_cast<std::uint8_t>(3 + 4 * id);
+        ring_read(block, rd, head, 8);
+        for (std::uint8_t i = 0; i != 4; ++i) from[i] = head[i];
+        from_port = static_cast<std::uint16_t>(head[4] << 8 | head[5]);
+        const auto size = static_cast<std::uint16_t>(head[6] << 8 | head[7]);
+        const std::uint16_t n = size < cap ? size : cap;
+        if (n != 0) ring_read(block, static_cast<std::uint16_t>(rd + 8), dst, n);
+        write16(reg_block(id), sn_rx_rd, static_cast<std::uint16_t>(rd + 8 + size));
+        command(id, cr_recv);
+        return n;
+    }
+    // Sends one datagram: the destination registers, then the data (the caller has checked can_send()).
+    void send_datagram(std::uint8_t id, const std::uint8_t (&ip)[4], std::uint16_t port, const std::uint8_t* src,
+                       std::uint16_t n) noexcept {
+        write(reg_block(id), sn_dipr, ip, 4);
+        write16(reg_block(id), sn_dport, port);
+        send(id, src, n);
+    }
+
     // The TCP shutdown (FIN handshake); the socket is closed when the peer has answered or the
     // chip's retransmission timeout expired.
     void disconnect(std::uint8_t id) noexcept { command(id, cr_discon); }
@@ -171,6 +220,23 @@ public:
     explicit context(device<Spi>& dev) noexcept : dev_(dev) {}
     device<Spi>& dev() noexcept { return dev_; }
 
+    // The clock of the timers (SPEC §4 of docs/EMBEDDED.md): the board calls tick() from a hardware
+    // timer's interrupt, or advance() from the poll loop, and a tick is whatever period it chooses.
+    // The counter wraps; now() reads it until two reads agree, since a 16-bit read on an 8-bit part
+    // is not atomic.
+    void tick() noexcept { now_ = static_cast<std::uint16_t>(now_ + 1); }
+    void advance(std::uint16_t ticks) noexcept { now_ = static_cast<std::uint16_t>(now_ + ticks); }
+    std::uint16_t now() const noexcept {
+        std::uint16_t v = now_;
+        for (;;) {
+            const std::uint16_t again = now_;
+            if (again == v) return v;
+            v = again;
+        }
+    }
+    // True once `deadline` has been reached (valid for intervals under 32768 ticks).
+    bool reached(std::uint16_t deadline) const noexcept { return static_cast<std::int16_t>(now() - deadline) >= 0; }
+
     void add(node& n) noexcept {
         node** tail = &head_;
         while (*tail) tail = &(*tail)->next;
@@ -202,6 +268,7 @@ public:
 private:
     device<Spi>& dev_;
     node* head_ = nullptr;
+    volatile std::uint16_t now_ = 0;
 };
 
 namespace detail {
@@ -375,7 +442,10 @@ struct close_sender {
             auto& o = *static_cast<op*>(n);
             if (o.stop_requested()) return true;
             if (!o.shutdown) {
-                if (o.dev().status(o.id) != sr_closed) {
+                const std::uint8_t sr = o.dev().status(o.id);
+                if (sr == sr_udp) {
+                    o.dev().close(o.id); // no handshake to wait for
+                } else if (sr != sr_closed) {
                     if (!o.dev().tx_idle(o.id)) return false;
                     o.dev().disconnect(o.id);
                 }
@@ -393,6 +463,212 @@ struct close_sender {
     op<R> connect(R r) const noexcept { return op<R>(r, *ctx, id); }
 };
 
+// async_connect(ctx, id, local_port, ip, port): opens socket `id` as a TCP client and completes with
+// set_value() once connected; set_error(errc::timed_out) when the chip gave up (its retransmission
+// timeout, about 200 ms x 8 by default), errc::connection_refused when the peer reset the attempt.
+template <class Spi>
+struct connect_sender {
+    using value_type = void;
+    context<Spi>* ctx;
+    std::uint8_t id;
+    std::uint16_t local_port;
+    std::uint8_t ip[4];
+    std::uint16_t port;
+
+    template <class R>
+    struct op : detail::op_base<Spi, R> {
+        using base = detail::op_base<Spi, R>;
+        using node = typename base::node;
+        std::uint16_t local_port;
+        std::uint8_t ip[4];
+        std::uint16_t port;
+        op(R r, const connect_sender& s) noexcept
+            : base(r, *s.ctx, s.id, &ready, &complete), local_port(s.local_port), ip{s.ip[0], s.ip[1], s.ip[2], s.ip[3]},
+              port(s.port) {}
+        op(const op&) = delete;
+        void start() noexcept {
+            this->dev().connect_to(this->id, local_port, ip, port);
+            this->ctx->add(*this);
+        }
+        static bool ready(node* n) noexcept {
+            auto& o = *static_cast<op*>(n);
+            if (o.stop_requested()) return true;
+            // SYN_SENT is the attempt in progress; CLOSED is the chip giving up or the peer's reset.
+            return o.dev().status(o.id) != sr_syn_sent;
+        }
+        static void complete(node* n) noexcept {
+            auto& o = *static_cast<op*>(n);
+            if (o.stopped) {
+                o.dev().close(o.id);
+                return o.r.set_stopped();
+            }
+            if (o.dev().status(o.id) == sr_established) return o.r.set_value();
+            const bool timeout = o.dev().timed_out(o.id);
+            o.dev().clear_flags(o.id);
+            o.dev().close(o.id);
+            o.r.set_error(timeout ? errc::timed_out : errc::connection_refused);
+        }
+    };
+    template <class R>
+    op<R> connect(R r) const noexcept { return op<R>(r, *this); }
+};
+
+// What a datagram came with: its size (bytes copied into the buffer) and its source.
+struct datagram {
+    std::uint16_t size = 0;
+    std::uint8_t from[4] = {};
+    std::uint16_t port = 0;
+};
+
+// async_receive_from(ctx, id, local_port, buf, len, timeout): opens socket `id` as a UDP socket on
+// `local_port` when it is closed and completes with the next datagram (bytes beyond `len` are
+// dropped); set_error(errc::timed_out) after `timeout` ticks when it is not 0.
+template <class Spi>
+struct receive_from_sender {
+    using value_type = datagram;
+    context<Spi>* ctx;
+    std::uint8_t id;
+    std::uint16_t local_port;
+    std::uint8_t* buf;
+    std::uint16_t len;
+    std::uint16_t timeout;
+
+    template <class R>
+    struct op : detail::op_base<Spi, R> {
+        using base = detail::op_base<Spi, R>;
+        using node = typename base::node;
+        std::uint16_t local_port;
+        std::uint8_t* buf;
+        std::uint16_t len;
+        std::uint16_t timeout;
+        std::uint16_t deadline = 0;
+        bool expired = false;
+        op(R r, const receive_from_sender& s) noexcept
+            : base(r, *s.ctx, s.id, &ready, &complete), local_port(s.local_port), buf(s.buf), len(s.len),
+              timeout(s.timeout) {}
+        op(const op&) = delete;
+        void start() noexcept {
+            this->dev().open_udp(this->id, local_port);
+            deadline = static_cast<std::uint16_t>(this->ctx->now() + timeout);
+            this->ctx->add(*this);
+        }
+        static bool ready(node* n) noexcept {
+            auto& o = *static_cast<op*>(n);
+            if (o.stop_requested() || o.dev().rx_size(o.id) != 0) return true;
+            o.expired = o.timeout != 0 && o.ctx->reached(o.deadline);
+            return o.expired;
+        }
+        static void complete(node* n) noexcept {
+            auto& o = *static_cast<op*>(n);
+            if (o.stopped) return o.r.set_stopped();
+            if (o.dev().rx_size(o.id) == 0) return o.r.set_error(errc::timed_out);
+            datagram d;
+            d.size = o.dev().receive_datagram(o.id, o.buf, o.len, d.from, d.port);
+            o.r.set_value(d);
+        }
+    };
+    template <class R>
+    op<R> connect(R r) const noexcept { return op<R>(r, *this); }
+};
+
+// async_send_to(ctx, id, local_port, ip, port, data, len): opens socket `id` as a UDP socket on
+// `local_port` when it is closed and sends one datagram; set_value(len) once it is in the transmit
+// buffer, errc::message_size when it does not fit the 2 KiB buffer.
+template <class Spi>
+struct send_to_sender {
+    using value_type = std::uint16_t;
+    context<Spi>* ctx;
+    std::uint8_t id;
+    std::uint16_t local_port;
+    std::uint8_t ip[4];
+    std::uint16_t port;
+    const std::uint8_t* data;
+    std::uint16_t len;
+
+    template <class R>
+    struct op : detail::op_base<Spi, R> {
+        using base = detail::op_base<Spi, R>;
+        using node = typename base::node;
+        std::uint16_t local_port;
+        std::uint8_t ip[4];
+        std::uint16_t port;
+        const std::uint8_t* data;
+        std::uint16_t len;
+        op(R r, const send_to_sender& s) noexcept
+            : base(r, *s.ctx, s.id, &ready, &complete), local_port(s.local_port), ip{s.ip[0], s.ip[1], s.ip[2], s.ip[3]},
+              port(s.port), data(s.data), len(s.len) {}
+        op(const op&) = delete;
+        void start() noexcept {
+            this->dev().open_udp(this->id, local_port);
+            this->ctx->add(*this);
+        }
+        static bool ready(node* n) noexcept {
+            auto& o = *static_cast<op*>(n);
+            return o.stop_requested() || o.len > buffer_size || o.dev().can_send(o.id, o.len);
+        }
+        static void complete(node* n) noexcept {
+            auto& o = *static_cast<op*>(n);
+            if (o.stopped) return o.r.set_stopped();
+            if (o.len > buffer_size) return o.r.set_error(errc::message_size);
+            o.dev().send_datagram(o.id, o.ip, o.port, o.data, o.len);
+            o.r.set_value(o.len);
+        }
+    };
+    template <class R>
+    op<R> connect(R r) const noexcept { return op<R>(r, *this); }
+};
+
+// async_wait(ctx, ticks): completes with set_value() after `ticks` of the context's clock.
+template <class Spi>
+struct wait_sender {
+    using value_type = void;
+    context<Spi>* ctx;
+    std::uint16_t ticks;
+
+    template <class R>
+    struct op : detail::op_base<Spi, R> {
+        using base = detail::op_base<Spi, R>;
+        using node = typename base::node;
+        std::uint16_t ticks;
+        std::uint16_t deadline = 0;
+        op(R r, context<Spi>& c, std::uint16_t t) noexcept : base(r, c, 0, &ready, &complete), ticks(t) {}
+        op(const op&) = delete;
+        void start() noexcept {
+            deadline = static_cast<std::uint16_t>(this->ctx->now() + ticks);
+            this->ctx->add(*this);
+        }
+        static bool ready(node* n) noexcept {
+            auto& o = *static_cast<op*>(n);
+            return o.stop_requested() || o.ctx->reached(o.deadline);
+        }
+        static void complete(node* n) noexcept {
+            auto& o = *static_cast<op*>(n);
+            if (o.stopped) o.r.set_stopped();
+            else o.r.set_value();
+        }
+    };
+    template <class R>
+    op<R> connect(R r) const noexcept { return op<R>(r, *ctx, ticks); }
+};
+
+template <class Spi>
+wait_sender<Spi> async_wait(context<Spi>& c, std::uint16_t ticks) noexcept { return {&c, ticks}; }
+template <class Spi>
+connect_sender<Spi> async_connect(context<Spi>& c, std::uint8_t id, std::uint16_t local_port,
+                                  const std::uint8_t (&ip)[4], std::uint16_t port) noexcept {
+    return {&c, id, local_port, {ip[0], ip[1], ip[2], ip[3]}, port};
+}
+template <class Spi>
+receive_from_sender<Spi> async_receive_from(context<Spi>& c, std::uint8_t id, std::uint16_t local_port,
+                                            std::uint8_t* buf, std::uint16_t len, std::uint16_t timeout = 0) noexcept {
+    return {&c, id, local_port, buf, len, timeout};
+}
+template <class Spi>
+send_to_sender<Spi> async_send_to(context<Spi>& c, std::uint8_t id, std::uint16_t local_port,
+                                  const std::uint8_t (&ip)[4], std::uint16_t port, const std::uint8_t* data,
+                                  std::uint16_t len) noexcept {
+    return {&c, id, local_port, {ip[0], ip[1], ip[2], ip[3]}, port, data, len};
+}
 template <class Spi>
 close_sender<Spi> async_close(context<Spi>& c, std::uint8_t id) noexcept { return {&c, id}; }
 template <class Spi>

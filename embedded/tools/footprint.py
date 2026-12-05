@@ -20,17 +20,26 @@ MAIN = ROOT / "examples" / "avr" / "main.cpp"
 
 PARTS = {  # part: (flash, RAM, bytes of a return address)
     "atmega328p": (32 * 1024, 2 * 1024, 2),
+    "atmega1284p": (128 * 1024, 16 * 1024, 2),
     "atmega2560": (256 * 1024, 8 * 1024, 3),
+    "atmega4809": (48 * 1024, 6 * 1024, 2),
+    "avr128da48": (128 * 1024, 16 * 1024, 2),
 }
 VARIANTS = {"senders": "ECHO_SENDERS", "callbacks": "ECHO_CALLBACKS"}
-BUFFER_BYTES = 2 * 64  # two connections, 64 bytes each, in both versions
+# The profile's other examples (#3), sized by the same build; they have no callback twin.
+EXAMPLES = {"http status page": "HTTP_STATUS", "http client with DNS": "HTTP_CLIENT"}
+BUFFER_BYTES = 2 * 64  # two connections, 64 bytes each, in both echo versions
 FLAGS = ["-std=c++23", "-Os", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", "-ffunction-sections",
          "-fdata-sections", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Wl,--gc-sections", "-fstack-usage",
          "-fcallgraph-info=su"]
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, check=True, capture_output=True, text=True, **kw).stdout
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        raise SystemExit(f"failed: {' '.join(cmd[:4])}")
+    return r.stdout
 
 
 def stack_depth(ci, return_address):
@@ -92,13 +101,13 @@ def main():
     with tempfile.TemporaryDirectory() as t:
         tmp = pathlib.Path(t)
         for mcu, (flash, ram, ra) in PARTS.items():
-            for name, macro in VARIANTS.items():
+            for name, macro in {**VARIANTS, **EXAMPLES}.items():
                 f, m, bss, app, stack = build(mcu, macro, tmp, ra)
                 fits = f <= flash and m + stack <= ram
                 failed |= not fits
-                rows.append((mcu, name, f, bss, bss - BUFFER_BYTES, app, stack, flash, ram, fits))
+                rows.append((mcu, name, f, bss, bss - BUFFER_BYTES if name in VARIANTS else bss, app, stack, flash, ram, fits))
 
-    out = ["| Part | Version | Flash (.text + .data) | RAM (.bss) | RAM without the buffers | Application object | Stack (worst case) |",
+    out = ["| Part | Version | Flash (.text + .data) | RAM (.bss) | RAM without the buffers (echo: 2 x 64 B) | Application object | Stack (worst case) |",
            "|---|---|---|---|---|---|---|"]
     for mcu, name, f, bss, nobuf, app, stack, flash, ram, fits in rows:
         out.append(f"| {mcu} | {name} | {f} B ({100 * f / flash:.1f}%) | {bss} B ({100 * bss / ram:.1f}%) | {nobuf} B | "
