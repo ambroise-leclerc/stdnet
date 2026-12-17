@@ -348,23 +348,42 @@ Linux and macOS, and `embedded/test/bsd_test.cpp` runs it against real loopback 
 end of stream, timers). `embedded/examples/http_status_bsd.hpp` is the status page of §8 over it;
 `tests/embedded/esp-idf-net/` is the ESP-IDF application (Wi-Fi station, then the page on port 80).
 
-**The hosted stdnet** (`include/stdnet`, `STDNET_BACKEND=poll`, stdexec at the pinned commit):
-`tests/embedded/esp-idf-hosted/` builds one translation unit (an `io_context` and a `run_one()`) with ESP-IDF 5.5
-and GCC 14.4 for the esp32; the job prints the compiler's errors and does not fail on them. What broke, in the order
-the compiler met it:
+**The hosted stdnet** (`include/stdnet`, `STDNET_BACKEND=poll`, stdexec at the pinned commit) builds and **runs**
+with ESP-IDF 5.5 (GCC 14.4) on the esp32 and the esp32c3. `tests/embedded/esp-idf-hosted/` is an application that
+echoes a message over lwIP's loopback interface with `async_accept`, `async_connect`, `async_write` and `async_read`,
+waits on a timer and schedules a sender from another thread, with the `io_context` run by a `std::thread` (a FreeRTOS
+task under ESP-IDF's pthread layer); the CI job `esp-idf-net` runs it under Espressif's QEMU. What it took, in the
+order it broke:
 
-1. `<poll.h>` does not exist in ESP-IDF (`poll()` comes with `lwip/sockets.h`): fixed in `detail/platform.hpp`.
+1. `<poll.h>` does not exist in ESP-IDF; `<sys/poll.h>` does (a `poll()` written over the VFS `select()`, so that it
+   sees sockets and eventfds alike): fixed in `detail/platform.hpp`.
 2. The library throws `std::system_error`: the application needs `CONFIG_COMPILER_CXX_EXCEPTIONS=y` (off by default in
    ESP-IDF, and it costs flash and RAM); this is why the embedded profile of §3.1 reports errors as values.
-3. With those two done, stdexec, `<atomic>`, `<mutex>` and the thread pieces **compile** on Xtensa (FreeRTOS provides
-   the pthread layer), unlike on bare-metal Cortex-M (§10), and the program fails only at link time:
-   `undefined reference to pipe`, the fallback of the reactor's wake-up (`io_context.hpp`) where there is no
-   `eventfd`. The two ways out are `esp_vfs_eventfd` (registered at start-up, then the Linux branch applies) or a
-   loopback socket pair. Not done.
+3. stdexec, `<atomic>`, `<mutex>` and the thread pieces compile on Xtensa and RISC-V (FreeRTOS provides the pthread
+   layer), unlike on bare-metal Cortex-M (§10).
+4. The reactor's wake-up fell back to `pipe()`, which ESP-IDF does not have: `io_context.hpp` now uses ESP-IDF's
+   `eventfd` (registering its VFS driver, with ESP-IDF's default of 5 eventfds, unless the application did; one per
+   `io_context`). That eventfd reads exactly 8 bytes and never answers `EAGAIN`, so the drain reads once.
+5. lwIP's `sendmsg()` refuses `MSG_NOSIGNAL` with `EOPNOTSUPP` (ESP-IDF defines the macro, and has no `SIGPIPE`):
+   `send_flags` is 0 there.
 
-So the hosted route is close on ESP32 and costs the exceptions and the thread machinery; the choice between it and the
-kernel route is then made on the size of the linked images, which the probe cannot give until the wake-up is
-resolved. The sockets route's image, with Wi-Fi, is 505 KB of flash code and 95 KB of read-only data on the esp32.
-Neither the WebSocket
-peer for a WebFront UI nor TLS over the sockets context (`tls::stream` on `bsd::connection`, with the mbedTLS
-engine of #54) is done. QEMU has no Wi-Fi, so the application is built, not run; the host test is what runs it.
+**Which route on ESP32.** The same program (echo and timer over loopback) is also written with the embedded kernel
+(`main/kernel.cpp`, `STDNET_ESP_ROUTE=kernel`: no stdexec, no thread, no exception) and built in its own image, so that
+the job compares them on the same chip (ESP-IDF 5.5, `-Os`, QEMU):
+
+| esp32 | Flash code | Read-only data | IRAM | Static DRAM | Heap low-water |
+|---|---|---|---|---|---|
+| Hosted stdnet (stdexec, exceptions, a thread) | 161.4 KB | 99.6 KB | 47.5 KB | 17.3 KB | 276.7 KB |
+| Embedded kernel (`bsd.hpp`) | 130.8 KB | 48.5 KB | 46.7 KB | 14.7 KB | 288.0 KB |
+| Difference | +30.7 KB | +51.1 KB | +0.7 KB | +2.6 KB | 11.3 KB less free |
+
+(esp32c3: 202.5 KB and 160.7 KB of flash code, 305.8 KB and 317.4 KB of heap low-water.) About 82 KB of flash and
+14 KB of RAM is the price of stdexec, the exceptions and the thread on this program: a few percent of a 4 MB part with
+320 KB of RAM. **Decision:** on ESP32 both routes are supported. The hosted stdnet is the route for code shared with
+hosted targets (the same sources, coroutines, `task`, TAPS); the embedded kernel is the route for the smallest image,
+for builds without exceptions, and for code shared with the AVR and Cortex-M profiles. The figures of each image are in
+the job summary of `esp-idf-net`.
+
+The sockets route's image of the status page, with Wi-Fi, is 505 KB of flash code and 95 KB of read-only data on the
+esp32. QEMU has no Wi-Fi, so that application is built, not run; the host test and the loopback programs above are
+what runs the code. Neither the WebSocket peer for a WebFront UI nor TLS over the sockets context is done yet.

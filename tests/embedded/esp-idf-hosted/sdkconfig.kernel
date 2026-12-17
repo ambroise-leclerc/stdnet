@@ -1,0 +1,3 @@
+# The kernel route (STDNET_ESP_ROUTE=kernel): no exception, no RTTI (ESP-IDF's defaults).
+CONFIG_COMPILER_CXX_EXCEPTIONS=n
+CONFIG_COMPILER_CXX_RTTI=n

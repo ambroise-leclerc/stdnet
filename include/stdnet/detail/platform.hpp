@@ -99,7 +99,8 @@ inline void set_iov(iovec_type& v, const void* p, std::size_t n) noexcept {
     v.iov_base = const_cast<void*>(p);
     v.iov_len = n;
 }
-#if defined(MSG_NOSIGNAL)
+// ESP-IDF defines MSG_NOSIGNAL, but lwIP's sendmsg() refuses it (EOPNOTSUPP), and there is no SIGPIPE there.
+#if defined(MSG_NOSIGNAL) && !defined(ESP_PLATFORM)
 inline constexpr int send_flags = MSG_NOSIGNAL;
 #else
 inline constexpr int send_flags = 0;

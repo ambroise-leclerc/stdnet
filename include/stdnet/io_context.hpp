@@ -19,6 +19,8 @@
 #if STDNET_EPOLL
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#elif defined(ESP_PLATFORM)
+#include <esp_vfs_eventfd.h> // ESP-IDF (#6): no pipe(); eventfd through its VFS
 #endif
 
 namespace stdnet::inline STDNET_CONFIG_NAMESPACE {
@@ -185,6 +187,17 @@ public:
         ::getsockname(fd_, reinterpret_cast<::sockaddr*>(&a), &len);
         ::connect(fd_, reinterpret_cast<::sockaddr*>(&a), sizeof a);
         rfd_ = fd_;
+#elif defined(ESP_PLATFORM)
+        // ESP-IDF has no pipe(). Its eventfd needs the VFS driver, registered here unless the
+        // application did it (ESP_ERR_INVALID_STATE), with ESP-IDF's default of 5 eventfds; an
+        // application that runs more io_contexts registers it first with more.
+        esp_vfs_eventfd_config_t config{};
+        config.max_fds = 5;
+        if (const esp_err_t e = ::esp_vfs_eventfd_register(&config); e != ESP_OK && e != ESP_ERR_INVALID_STATE)
+            throw std::system_error(std::make_error_code(std::errc::not_enough_memory), "esp_vfs_eventfd_register");
+        fd_ = ::eventfd(0, 0); // its read() never blocks: it answers 0 when nothing was signalled
+        if (fd_ < 0) throw std::system_error(last_error(), "eventfd");
+        rfd_ = fd_;
 #else
         int p[2];
         if (::pipe(p) != 0) throw std::system_error(last_error(), "pipe");
@@ -206,7 +219,7 @@ public:
     native_handle_type read_handle() const noexcept { return rfd_; }
 
     void signal() noexcept {
-#if STDNET_EPOLL
+#if STDNET_EPOLL || defined(ESP_PLATFORM)
         std::uint64_t one = 1;
         [[maybe_unused]] auto r = ::write(fd_, &one, sizeof one);
 #elif STDNET_WINDOWS
@@ -219,10 +232,15 @@ public:
     }
 
     void drain() noexcept {
+#if defined(ESP_PLATFORM) && !STDNET_EPOLL
+        // ESP-IDF's eventfd reads exactly 8 bytes, resets the counter and never fails with EAGAIN.
+        std::uint64_t value = 0;
+        [[maybe_unused]] auto r = ::read(rfd_, &value, sizeof value);
+#elif STDNET_WINDOWS
         char buf[64];
-#if STDNET_WINDOWS
         while (::recv(rfd_, buf, sizeof buf, 0) > 0) {}
 #else
+        char buf[64];
         while (::read(rfd_, buf, sizeof buf) > 0) {}
 #endif
     }
