@@ -180,6 +180,9 @@ private:
     }
 
     void step() noexcept {
+        // A stop requested while this operation waited for the other one's transfer, or between two
+        // transfers, is seen here; one requested during a transfer of its own, by the backend.
+        if (stdnet::embedded::get_stop_token(r_).stop_requested()) return finish_stopped();
         auto& e = s_->engine();
         auto& t = s_->transfer_turns();
         // 1. What the engine has to send goes first (handshake flights, alerts, KeyUpdate answers).

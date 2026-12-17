@@ -386,11 +386,42 @@ static void test_w5500() {
     CHECK(eof.kind == 1 && eof.n == 0);
 }
 
+// A send that waits for the transfer of a receive (which is flushing the engine's output) and whose stop
+// is requested meanwhile completes stopped once that transfer ends. The send is empty: on resuming it has
+// no transfer of its own that the backend could stop, only the check of the operation itself.
+static void test_stop_while_waiting() {
+    pair_of_streams p;
+    CHECK(p.open(server_config(), client_config("cert.pem")));
+    outcome hs, hc;
+    auto server_hs = sk::connect(et::async_handshake(*p.server), outcome_receiver{&hs});
+    auto client_hs = sk::connect(et::async_handshake(*p.client), outcome_receiver{&hc});
+    server_hs.start();
+    client_hs.start();
+    CHECK(until(p.ctx, [&] { return hs.kind != 0 && hc.kind != 0; }) && hs.kind == 1 && hc.kind == 1);
+    // Output pending in the engine: the receive, started first, writes it.
+    auto room = p.server->engine().write_buffer();
+    room[0] = std::byte{'x'};
+    p.server->engine().commit(1);
+    std::uint8_t in[16];
+    const std::uint8_t out[1] = {'y'};
+    outcome received, sent;
+    sk::stop_source stop;
+    auto rcv = sk::connect(et::async_receive(*p.server, in, sizeof in), outcome_receiver{&received});
+    auto snd = sk::connect(et::async_send(*p.server, out, 0), outcome_receiver{&sent, stop.get_token()});
+    rcv.start(); // takes the writing turn
+    snd.start(); // waits for it
+    CHECK(sent.kind == 0);
+    stop.request_stop();
+    CHECK(until(p.ctx, [&] { return sent.kind != 0; }));
+    CHECK(sent.kind == 2);
+}
+
 int main() {
     test_exchange();
     test_full_duplex();
     test_wrong_pin();
     test_stop();
+    test_stop_while_waiting();
     test_https_status();
     test_w5500();
     if (failures == 0) std::printf("all passed\n");
