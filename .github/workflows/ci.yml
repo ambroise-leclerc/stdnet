@@ -241,7 +241,8 @@ jobs:
   esp-idf:
     # The built-in and the mbedTLS engines on ESP32 (#54): ESP-IDF 5.5 (its mbedTLS 3.6.7), built for
     # esp32 (Xtensa LX6) and esp32c3 (RISC-V), then run under Espressif's QEMU: a TLS 1.3 handshake in
-    # memory per engine, its time on the emulated chip, the engines' RAM and the heap low-water mark.
+    # memory per engine, its time on the emulated chip, the engines' RAM and the heap low-water mark;
+    # then TLS over lwIP's loopback sockets per engine (#6): the status page over TLS and a client stream.
     runs-on: ubuntu-24.04
     container: espressif/idf:release-v5.5
     strategy:
@@ -278,7 +279,7 @@ jobs:
           {
             echo "### ESP-IDF ${{ matrix.target }} (QEMU)"
             echo '```'
-            grep -E "^(built-in|mbedtls):" tests/embedded/esp-idf/build/uart.log || true
+            grep -E "^(built-in|mbedtls)" tests/embedded/esp-idf/build/uart.log || true
             tail -12 tests/embedded/esp-idf/size.txt || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

@@ -125,7 +125,8 @@ in 2 to 16 KB of RAM, [TLS.md](TLS.md)). The profile therefore:
 * makes `security_parameters{}` report `error::not_supported` at run time, never a silent
   fallback to cleartext; only `security_parameters::disabled()` works;
 * offers the built-in and the mbedTLS engines on the parts that can host them (Cortex-M with at
-  least 24 KiB of RAM per engine, ESP32).
+  least 24 KiB of RAM per engine, ESP32), over any backend's connection with
+  `stdnet_embedded/tls.hpp` (§11).
 
 ### 3.7 Coroutines
 
@@ -327,8 +328,9 @@ composition does not change, only the context and the connection objects. The ma
 `cyw43_arch_poll(); ctx.poll();`. The two contexts share their list-and-poll shape by copy; a common base is the
 next refactor, once a third backend asks for it.
 
-TLS on these parts is the built-in engine (§7 of TLS.md: the handshake on core 1 of the RP2040) or mbedTLS
-behind `security_parameters`; joining TLS to the lwIP sockets (`tls::stream` over `lwip_backend`) is not done.
+TLS on these parts is the built-in engine (§7 of TLS.md: the handshake on core 1 of the RP2040) or mbedTLS,
+over a connection of either backend with the TLS stream of §11 (`stdnet_embedded/tls.hpp`, whose backend calls
+match `lwip.hpp` and `w5500.hpp`; tested on the host against the W5500 model, not against lwIP).
 **Not run on hardware**: the images are built, not flashed; the lwIP backend has no host test (its callbacks
 need lwIP), so what it has beyond compiling against lwIP 2.2 is reading. STM32 with lwIP over Ethernet: not
 started. Throughput and latency figures: not measured.
@@ -386,4 +388,27 @@ the job summary of `esp-idf-net`.
 
 The sockets route's image of the status page, with Wi-Fi, is 505 KB of flash code and 95 KB of read-only data on the
 esp32. QEMU has no Wi-Fi, so that application is built, not run; the host test and the loopback programs above are
-what runs the code. Neither the WebSocket peer for a WebFront UI nor TLS over the sockets context is done yet.
+what runs the code.
+
+**TLS over the sockets context** (`embedded/include/stdnet_embedded/tls.hpp`): `tls::stream<Engine, Context,
+Connection>` puts a stdnet TLS engine (the built-in one, mbedTLS, OpenSSL on a host) on a connection of any backend, with
+the same vocabulary: `async_handshake`, `async_receive` (0 once the peer sent `close_notify`), `async_send` and
+`async_close` (`close_notify`, then the socket). The engine is sans-I/O; each operation sends what the engine has to
+send, then gives it what the backend receives, until its own condition holds; the backend's senders are found by
+argument-dependent lookup (`bsd.hpp`, `lwip.hpp`, `w5500.hpp`), and the engine's output goes out in pieces of at most
+2 KiB (the W5500's transmit buffer). A TLS failure completes with `errc::tls_failure` (the engine's `error()` says
+which). The peer is authenticated by pinning or a PSK: the trust-verification and identity-challenge senders of the
+hosted adaptors are not offered there. `embedded/examples/https_status_bsd.hpp` is the status page over TLS (one
+connection, a fresh engine per session). Tests:
+
+* `embedded/test/tls_test.cpp` (CTest `stdnet_embedded_tls_tests`, with the engine of the build: built-in, OpenSSL and
+  mbedTLS in their CI jobs): a handshake and an exchange over loopback sockets, a 60 000-byte message, `close_notify`, a
+  client that pins another certificate, a handshake stopped by its token, the HTTPS status page, and the stream over
+  the W5500 model with a 6000-byte message.
+* The CI job `esp-idf` (esp32 and esp32c3 under QEMU, `tests/embedded/esp-idf/`): the HTTPS status page and a client
+  stream over lwIP's loopback interface, once per engine. Two built-in engines of the default limits (75 KiB each) do not
+  fit beside lwIP in the esp32's heap regions, so that test uses 4 KiB records (`basic_builtin_engine<4096, 4096>`).
+  Handshake on the emulated esp32: 78 ms with the built-in engine, about 1 s with ESP-IDF's mbedTLS (software
+  arithmetic under QEMU; a board's figures are #54's).
+
+The WebSocket peer for a WebFront UI is not done yet.
