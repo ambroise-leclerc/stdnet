@@ -31,15 +31,19 @@ inline bool mbedtls_decrypt_key(view encrypted, std::string_view passphrase, std
     }
     std::vector<byte> buffer;
     bool ok = false;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {
+#endif
         buffer.resize(8192); // an RSA-8192 key in PKCS#1 fits
         const int size = mbedtls_pk_write_key_der(&key, buffer.data(), buffer.size());
         if (size > 0) { // written at the end of the buffer
             out.assign(buffer.end() - size, buffer.end());
             ok = true;
         }
-    } catch (...) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    } catch (...) { // an allocation failure (without exceptions, as on a part, it ends the program)
     }
+#endif
     wipe(buffer.data(), buffer.size());
     mbedtls_pk_free(&key);
     return ok;
