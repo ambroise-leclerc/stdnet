@@ -74,6 +74,10 @@ the generated code, see below); the application keeps its private keys out of re
 * **Differential test of the field arithmetic** (#55): Montgomery multiplication, squaring,
   addition, subtraction and inversion for P-256 (field and order) and Curve25519, against a
   schoolbook reference on edge and pseudo-random values (`tests/test_tls.cpp`).
+* **Against machine-checked code** (#55): the same operations, and the conversions to and from
+  the Montgomery form, against [fiat-crypto](https://github.com/mit-plv/fiat-crypto)'s generated
+  code, whose correctness is proved in Coq (`tests/test_fiat.cpp`, CTest `stdnet_fiat_tests`; the
+  CI job `tls` fetches fiat-crypto's files at a pinned commit). See below.
 * **Engine tests**: every engine against every engine (built-in, OpenSSL, mbedTLS, Schannel's
   client), through the engine concept: handshakes, data, truncation, pins, trust decisions,
   restrictions, resumption and its bindings, client certificates, SNI, key types.
@@ -118,12 +122,26 @@ the generated code, see below); the application keeps its private keys out of re
 6. The adaptors: the handshake slots and backlog of the secure listener, deadlines and cancellation
    of trust and identity callbacks, concurrency in `tls::stream`.
 
-## Possible machine-checked component
+## Machine-checked reference
 
-The field arithmetic (`field.hpp`) is the cheapest candidate: fiat-crypto generates verified
-Montgomery arithmetic for the same moduli (P-256's field and order, Curve25519's field), against
-which stdnet's code could be compared exhaustively on random inputs, or which could replace it.
-The differential test above is a first step; it needs no external toolchain.
+The field arithmetic (`field.hpp`) is compared with fiat-crypto's (`fiat-c/src`: `p256_64.c`,
+`p256_scalar_64.c`, `curve25519_64.c`), which fiat-crypto generates together with a Coq proof that
+it computes the field operations. P-256's field and order use the same Montgomery form in both
+(R = 2^256), so stdnet's results are compared with fiat-crypto's limb for limb: multiplication,
+squaring, addition, subtraction, conversion into and out of the Montgomery form. Curve25519's field
+is compared on canonical values (stdnet's Montgomery code entered and left around each operation,
+fiat-crypto's unsaturated code). Inversion is checked as `a * a^-1 = 1` with fiat-crypto's
+multiplication. The inputs are edge values (0, 1, 2, m - 1, m - 2, (m - 1) / 2, 2^255 and
+all-ones limbs), then pseudo-random values below the modulus, with whole limbs of zeros or ones
+mixed in so that carries and borrows run long. With the default 200 000 random pairs, about
+3.2 million results are compared, and all are equal. A seed and a count can be given, for longer
+runs. A mutation of the reduction (ignoring its carry) is caught at once.
+
+This is evidence, not a proof about stdnet's code: the inputs are sampled, not exhaustive. Replacing
+`field.hpp` with fiat-crypto's code would carry the proof over to the arithmetic. It would also
+change the code that the constant-time evidence above covers (the Cortex-M traces, Valgrind), and
+fiat-crypto's 32-bit code for ARMv6-M would need the same treatment of the long multiplications.
+That decision is left to the audit.
 
 ## After the audit
 
