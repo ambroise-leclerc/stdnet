@@ -582,11 +582,13 @@ private:
             if (c.in_len_ < 4) return read_more();
             length = std::uint32_t{c.in_[2]} << 8 | c.in_[3];
             header = 4;
+            if (length < 126) return fail_frame(close_protocol, errc::not_supported); // not the shortest form (§5.2)
         } else if (length == 127) {
             if (c.in_len_ < 10) return read_more();
             if (c.in_[2] | c.in_[3] | c.in_[4] | c.in_[5]) return fail_frame(close_too_big, errc::message_size);
             length = std::uint32_t{c.in_[6]} << 24 | std::uint32_t{c.in_[7]} << 16 | std::uint32_t{c.in_[8]} << 8 | c.in_[9];
             header = 10;
+            if (length < 65536) return fail_frame(close_protocol, errc::not_supported); // not the shortest form
         }
         if ((b0 & 0x70) != 0 || !masked) return fail_frame(close_protocol, errc::not_supported); // RSV bits, unmasked
         const bool control = (static_cast<std::uint8_t>(code) & 0x08) != 0;

@@ -231,6 +231,7 @@ static void test_protocol_errors() {
         {frame(8, std::string("\x03\xed", 2)), std::string("\x03\xea", 2)},         // 1005, which no peer sends
         {frame(8, std::string("\x03\xe8\xc0\xaf", 4)), std::string("\x03\xef", 2)}, // an overlong reason
         {frame(1, std::string("ok\xed\xa0\x80", 5)), std::string("\x03\xef", 2)},    // a surrogate in a text message
+        {std::string("\x82\xfe\x00\x03\0\0\0\0abc", 11), std::string("\x03\xea", 2)},  // 3 bytes in the 16-bit form
     };
     for (const auto& [sent, status] : invalid) {
         client c(e.l.port(), pump);
