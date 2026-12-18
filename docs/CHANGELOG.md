@@ -41,8 +41,8 @@ change. The spike has not run on hardware yet.
 ## [0.4.0] - 2026-11-30
 
 stdnet 0.4 adds TLS 1.3 behind the TAPS security parameters, with a built-in engine and OpenSSL, mbedTLS and Schannel engines, the
-named module `import stdnet;` and Happy Eyeballs. No breaking change is recorded. The external audit of the built-in engine and
-the measurements on ESP32 and RP2040 hardware remain open (#54, #55).
+named module `import stdnet;` and Happy Eyeballs. No breaking change is recorded. The measurements on ESP32 and
+RP2040 hardware remain open (#54).
 
 ### Added
 - Serve and connect with TLS 1.3 through `listen`, `initiate` and `tls::stream`, with pinning and the trust-verification sender (#33, #37, #38).

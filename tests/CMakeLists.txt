@@ -20,6 +20,20 @@ if(NOT STDNET_TLS_ENGINE STREQUAL "none")
     endif()
     add_test(NAME stdnet_tls_tests COMMAND stdnet_tls_tests)
 
+    # The built-in engine's field arithmetic against fiat-crypto's, proved correct: when STDNET_FIAT_CRYPTO_DIR
+    # names a directory with fiat-crypto's p256_64.c, p256_scalar_64.c and curve25519_64.c (fiat-c/src).
+    set(STDNET_FIAT_CRYPTO_DIR "" CACHE PATH "fiat-crypto's fiat-c/src, for the differential test of the field arithmetic")
+    if(STDNET_FIAT_CRYPTO_DIR)
+        enable_language(C)
+        add_executable(stdnet_fiat_tests test_fiat.cpp fiat/fiat_bridge.c)
+        target_include_directories(stdnet_fiat_tests PRIVATE ${STDNET_FIAT_CRYPTO_DIR})
+        target_link_libraries(stdnet_fiat_tests PRIVATE stdnet::stdnet)
+        if(NOT MSVC)
+            target_compile_options(stdnet_fiat_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+        endif()
+        add_test(NAME stdnet_fiat_tests COMMAND stdnet_fiat_tests)
+    endif()
+
     # Every engine against every engine (#33 phase 3): OpenSSL and mbedTLS when they are found.
     add_executable(stdnet_tls_engine_tests test_tls_engines.cpp)
     target_link_libraries(stdnet_tls_engine_tests PRIVATE stdnet::stdnet)

@@ -8,6 +8,9 @@ env:
   # WebFront.js for the WebFront peer of the embedded profile (#6): js/core/WebFront.js at this commit of
   # github.com/ambroise-leclerc/WebFront, run in Node against the peer and embedded in the ESP-IDF application.
   WEBFRONT_COMMIT: 22c748106fae00ceef50f7668259cbac40497a11
+  # fiat-crypto's generated field arithmetic (github.com/mit-plv/fiat-crypto, fiat-c/src), the proved reference of the
+  # built-in engine's (tests/test_fiat.cpp).
+  FIAT_CRYPTO_COMMIT: 321c4f02cdf48c55be224410468810315a126455
 
 jobs:
   build:
@@ -97,14 +100,21 @@ jobs:
 
   tls:
     # TLS (#33): constant-time regression under Valgrind (scalar multiplications, ECDSA signing,
-    # record protection), every engine against every engine, and the libFuzzer target for 60 s.
+    # record protection), every engine against every engine, the field arithmetic against fiat-crypto's,
+    # and the libFuzzer target for 60 s.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y valgrind ninja-build
-      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++-18 -DSTDNET_BUILD_FUZZ=ON -DSTDNET_BUILD_EXAMPLES=OFF
+      - name: fiat-crypto's field arithmetic (pinned), for the differential test
+        run: |
+          mkdir -p ~/fiat
+          for f in p256_64.c p256_scalar_64.c curve25519_64.c; do
+            curl -fsSL --retry 3 -o ~/fiat/$f "https://raw.githubusercontent.com/mit-plv/fiat-crypto/$FIAT_CRYPTO_COMMIT/fiat-c/src/$f"
+          done
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_C_COMPILER=clang-18 -DSTDNET_BUILD_FUZZ=ON -DSTDNET_BUILD_EXAMPLES=OFF -DSTDNET_FIAT_CRYPTO_DIR=$HOME/fiat
       - run: cmake --build build
-      - run: ctest --test-dir build --output-on-failure -R tls
+      - run: ctest --test-dir build --output-on-failure -R "tls|fiat"
       - name: Fuzz the TLS parsers and engine
         run: |
           mkdir -p corpus && cp tests/fuzz/corpus/* corpus/

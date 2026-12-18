@@ -381,7 +381,7 @@ TEST("tls: a ClientHello may carry any number of unknown extensions, but no type
     CHECK(d::parse_client_hello(with(hex("001c00024001")), false, parsed) == tls::errc::illegal_parameter); // record_size_limit again
 }
 
-// A reference for the field arithmetic (#55): schoolbook multiplication and bit-by-bit reduction,
+// A reference for the field arithmetic: schoolbook multiplication and bit-by-bit reduction,
 // as plain as possible, to check the Montgomery code of field.hpp on random and edge inputs.
 namespace field_reference {
 using limbs = std::array<std::uint32_t, 9>; // 288 bits: a value below 2p, during the reduction
@@ -462,7 +462,7 @@ void check_field(const d::integer& modulus) {
     }
 }
 
-TEST("tls: field arithmetic matches a schoolbook reference for P-256 (field and order) and Curve25519 (#55)") {
+TEST("tls: field arithmetic matches a schoolbook reference for P-256 (field and order) and Curve25519") {
     check_field<d::p256_field>(d::integer{0xffffffff, 0xffffffff, 0xffffffff, 0, 0, 0, 1, 0xffffffff});
     check_field<d::p256_order>(d::integer{0xfc632551, 0xf3b9cac2, 0xa7179e84, 0xbce6faad, 0xffffffff, 0xffffffff, 0, 0xffffffff});
     using curve25519 = d::field<d::integer{0xffffffed, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x7fffffff}>;
