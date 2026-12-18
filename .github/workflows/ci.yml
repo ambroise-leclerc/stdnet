@@ -9,7 +9,7 @@ env:
   # github.com/ambroise-leclerc/WebFront, run in Node against the peer and embedded in the ESP-IDF application.
   WEBFRONT_COMMIT: 22c748106fae00ceef50f7668259cbac40497a11
   # fiat-crypto's generated field arithmetic (github.com/mit-plv/fiat-crypto, fiat-c/src), the proved reference of the
-  # built-in engine's (#55, tests/test_fiat.cpp).
+  # built-in engine's (tests/test_fiat.cpp).
   FIAT_CRYPTO_COMMIT: 321c4f02cdf48c55be224410468810315a126455
 
 jobs:
@@ -100,13 +100,13 @@ jobs:
 
   tls:
     # TLS (#33): constant-time regression under Valgrind (scalar multiplications, ECDSA signing,
-    # record protection), every engine against every engine, the field arithmetic against fiat-crypto's
-    # (#55), and the libFuzzer target for 60 s.
+    # record protection), every engine against every engine, the field arithmetic against fiat-crypto's,
+    # and the libFuzzer target for 60 s.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y valgrind ninja-build
-      - name: fiat-crypto's field arithmetic (pinned), for the differential test (#55)
+      - name: fiat-crypto's field arithmetic (pinned), for the differential test
         run: |
           mkdir -p ~/fiat
           for f in p256_64.c p256_scalar_64.c curve25519_64.c; do

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // The field arithmetic of the built-in engine (include/stdnet/tls/detail/field.hpp) against fiat-crypto's, whose code
-// is generated with a machine-checked proof of its correctness (#55, docs/TLS-AUDIT.md): P-256's field and order,
+// is generated with a machine-checked proof of its correctness (docs/TLS-SECURITY.md): P-256's field and order,
 // whose Montgomery form is the same (R = 2^256), limb for limb; Curve25519's field on canonical values. Edge values,
 // then pseudo-random ones (a fixed seed unless one is given).
 //

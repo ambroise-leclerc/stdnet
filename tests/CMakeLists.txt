@@ -20,7 +20,7 @@ if(NOT STDNET_TLS_ENGINE STREQUAL "none")
     endif()
     add_test(NAME stdnet_tls_tests COMMAND stdnet_tls_tests)
 
-    # The built-in engine's field arithmetic against fiat-crypto's, proved correct (#55): when STDNET_FIAT_CRYPTO_DIR
+    # The built-in engine's field arithmetic against fiat-crypto's, proved correct: when STDNET_FIAT_CRYPTO_DIR
     # names a directory with fiat-crypto's p256_64.c, p256_scalar_64.c and curve25519_64.c (fiat-c/src).
     set(STDNET_FIAT_CRYPTO_DIR "" CACHE PATH "fiat-crypto's fiat-c/src, for the differential test of the field arithmetic")
     if(STDNET_FIAT_CRYPTO_DIR)

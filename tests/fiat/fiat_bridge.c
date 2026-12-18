@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
  * The field arithmetic of fiat-crypto (github.com/mit-plv/fiat-crypto, fiat-c/src: code generated with a machine-
- * checked proof of its correctness, MIT OR Apache-2.0 OR BSD-1-Clause) behind plain functions, for test_fiat.cpp
- * (#55). The generated files are not in this repository: STDNET_FIAT_CRYPTO_DIR names the directory that holds
+ * checked proof of its correctness, MIT OR Apache-2.0 OR BSD-1-Clause) behind plain functions, for test_fiat.cpp.
+ * The generated files are not in this repository: STDNET_FIAT_CRYPTO_DIR names the directory that holds
  * p256_64.c, p256_scalar_64.c and curve25519_64.c (the CI job tls fetches them at a pinned commit). */
 #include <stdint.h>
 

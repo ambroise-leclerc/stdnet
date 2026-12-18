@@ -12,8 +12,8 @@ library. The same adaptors also drive an **OpenSSL** engine (hosted systems, Web
 > decoding of a PEM key) is checked for secret-dependent branches and memory addresses with
 > Valgrind on x86-64, and for secret-dependent branches and variable-time instructions in the
 > Thumb code of the Cortex-M0, M3, M4 and M33 under QEMU ([Constant time](#constant-time)). No
-> third party has audited the engine; the audit is prepared in [TLS-AUDIT.md](TLS-AUDIT.md) (scope,
-> threat model, evidence, questions), not commissioned. Power or electromagnetic side channels are
+> third party has audited the engine; [TLS-SECURITY.md](TLS-SECURITY.md) gives its scope,
+> threat model, evidence and known limitations. Power or electromagnetic side channels are
 > out of scope. ECDSA and RSA *verification* handle public data only and are not constant time.
 
 ## Two surfaces
@@ -645,8 +645,7 @@ cleartext.
   mbedTLS. An asynchronous (sender-based) hardware signer.
 * Measurements on boards: both engines on ESP32, RP2040 and RP2350 hardware (so far the ESP32 runs
   under QEMU, and the RP2040 and RP2350 programs are built, not run).
-* An external audit (prepared in [TLS-AUDIT.md](TLS-AUDIT.md), #55); side channels other than
-  timing (power, electromagnetic, faults).
+* Side channels other than timing (power, electromagnetic, faults).
 
 ## Conformance and interoperability (#53)
 

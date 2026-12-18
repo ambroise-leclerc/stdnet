@@ -165,8 +165,8 @@ Available features (per-engine exceptions in [docs/TLS.md](docs/TLS.md)):
 
 The built-in engine is checked for constant time with Valgrind on x86-64 and under QEMU on
 Cortex-M0, M3, M4 and M33. It is tested against GnuTLS, BoringSSL, wolfSSL, rustls, NSS and Go,
-and run through tlsfuzzer and libFuzzer. **No third party has audited it**; the audit is prepared
-in [docs/TLS-AUDIT.md](docs/TLS-AUDIT.md).
+and run through tlsfuzzer and libFuzzer. **No third party has audited it**;
+[docs/TLS-SECURITY.md](docs/TLS-SECURITY.md) gives its threat model, evidence and limitations.
 
 ## Performance
 
@@ -272,8 +272,6 @@ Not done yet:
 
 * measurements on real ESP32 and RP2040 boards
   ([#54](https://github.com/ambroise-leclerc/stdnet/issues/54));
-* an external audit of the built-in TLS engine
-  ([#55](https://github.com/ambroise-leclerc/stdnet/issues/55));
 * TLS 0-RTT, and Web PKI in the built-in engine (by design, the job of the other engines);
 * QUIC and the other extensions listed in SPEC §10.
 
@@ -283,7 +281,7 @@ Not done yet:
 |---|---|
 | [docs/SPEC.md](docs/SPEC.md) | The specification: design decisions, API, semantics |
 | [docs/TLS.md](docs/TLS.md) | TLS: engines, trust policy, identities, resumption, footprint, constant time, conformance |
-| [docs/TLS-AUDIT.md](docs/TLS-AUDIT.md) | Scope and material for the external audit |
+| [docs/TLS-SECURITY.md](docs/TLS-SECURITY.md) | The built-in TLS engine: threat model, evidence, known limitations |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md) | What changed in each version, and what to do to migrate |
 | [docs/EMBEDDED.md](docs/EMBEDDED.md) | The embedded profile of `<network>`: subset, deviations, hardware layer (specification) |
 | [docs/PERF.md](docs/PERF.md) | Benchmarks against raw sockets and Asio: method, statistics, results |
