@@ -76,7 +76,7 @@ inline auto serve(bs::context& ctx, bs::listener& l, slot& s, const site& files)
     auto body = sk::just() | sk::let_value([&s] {
                     const std::uint32_t left = s.body_len - s.body_sent;
                     const auto n = static_cast<std::uint16_t>(left < 1024 ? left : 1024);
-                    const std::uint8_t* p = s.body + s.body_sent;
+                    const std::uint8_t* p = s.body ? s.body + s.body_sent : nullptr; // no body: an upgrade, a 404
                     s.body_sent += n;
                     return ws::async_write(s.conn, p, n);
                 })

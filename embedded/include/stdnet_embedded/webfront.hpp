@@ -262,6 +262,9 @@ public:
     const std::uint8_t* reply() const noexcept { return reply_; }
 
 private:
+    // The page writes its call ids, sizes and numbers in the byte order of the acknowledgement, the part's
+    // (WebFront.js sets its littleEndian from it): they are read natively. The handshake's own byte order byte
+    // only tells the part the page's, which nothing here needs.
     std::uint16_t call(std::span<const std::uint8_t> m) noexcept {
         if (!linked_ || m.size() < header_bytes) return 0;
         const std::uint8_t count = m[1];
