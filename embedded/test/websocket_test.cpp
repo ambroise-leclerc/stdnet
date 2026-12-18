@@ -226,6 +226,16 @@ static void test_protocol_errors() {
         CHECK(e.last_error == sk::errc::not_supported);
     }
     {
+        client c(e.l.port(), pump); // a reserved control opcode (0xB): close 1002
+        c.send(upgrade_request(nullptr));
+        CHECK(c.until(pump, [&] { return c.in.find("\r\n\r\n") != std::string::npos; }));
+        c.in.erase(0, c.in.find("\r\n\r\n") + 4);
+        c.send(frame(0xB, "x"));
+        CHECK(c.until(pump, [&] { return take_frame(c.in, f); }) && f.opcode == 8 && f.payload == std::string("\x03\xea", 2));
+        CHECK(c.closed(pump));
+        CHECK(e.last_error == sk::errc::not_supported);
+    }
+    {
         client c(e.l.port(), pump); // a message larger than the connection's capacity: close 1009
         c.send(upgrade_request(nullptr));
         CHECK(c.until(pump, [&] { return c.in.find("\r\n\r\n") != std::string::npos; }));

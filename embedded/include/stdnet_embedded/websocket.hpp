@@ -555,6 +555,8 @@ private:
         if ((b0 & 0x70) != 0 || !masked) return fail_frame(close_protocol, errc::not_supported); // RSV bits, unmasked
         const bool control = (static_cast<std::uint8_t>(code) & 0x08) != 0;
         if (control && (!fin || length > 125)) return fail_frame(close_protocol, errc::not_supported);
+        if (control && code != opcode::close && code != opcode::ping && code != opcode::pong) // 0xB to 0xF are reserved
+            return fail_frame(close_protocol, errc::not_supported);
         if (!control && code != opcode::continuation && code != opcode::text && code != opcode::binary)
             return fail_frame(close_protocol, errc::not_supported);
         // Compared without a sum that could wrap: the length may be anything up to 2^32 - 1.
