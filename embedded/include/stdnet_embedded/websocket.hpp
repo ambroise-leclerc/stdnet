@@ -12,9 +12,10 @@
 // The opening handshake reads one HTTP request; a GET without an upgrade can be answered on the same connection with
 // async_write (a page, a script). Messages are received whole, fragmented or not, up to Capacity bytes (a larger one
 // closes with 1009, errc::message_size); a ping is answered with a pong, a close with a close (the receive then
-// completes with 0). Messages are sent in one frame each. Any number of operations may be pending on a connection:
-// one writes at a time, one reads at a time, and the others wait and run again when that transfer ends. No
-// allocation, no exception: the buffers are part of the connection.
+// completes with 0 and closed() is true; an empty message completes with 0 too). Messages are sent in one frame
+// each. One receive at a time (the message is in the connection's buffer until the next receive), beside any number
+// of sends and a close: one operation writes at a time, so that frames never interleave, and the others wait and run
+// again when that transfer ends. No allocation, no exception: the buffers are part of the connection.
 #pragma once
 
 #include <cstddef>
@@ -207,7 +208,7 @@ public:
     // A new transport connection: no pending operation, every state cleared.
     void reset() noexcept {
         in_len_ = msg_len_ = 0;
-        fragmented_ = open_ = closing_ = upgrade_ = false;
+        fragmented_ = open_ = closing_ = upgrade_ = ended_ = false;
         key_len_ = path_len_ = 0;
         tx_ = rx_ = false;
         waiters_ = nullptr;
@@ -222,6 +223,9 @@ public:
     bool message_is_text() const noexcept { return text_; }
     // Whether the opening handshake is done and no close was sent or received.
     bool is_open() const noexcept { return open_ && !closing_; }
+    // Whether a receive completed with the end of the connection (a close received and answered, or the end of the
+    // stream) rather than with a message, which may be empty.
+    bool closed() const noexcept { return ended_; }
     Stream& stream() noexcept { return stream_; }
 
 private:
@@ -240,6 +244,7 @@ private:
     bool fragmented_ = false; // a message's first frame came without FIN
     bool open_ = false;
     bool closing_ = false; // a close frame was sent or received
+    bool ended_ = false;   // a receive completed with the end of the connection
     bool upgrade_ = false;
     char key_[32] = {};
     std::uint8_t key_len_ = 0;
@@ -498,6 +503,7 @@ private:
             wake();
             c.closing_ = true;
             if (mode_ == mode::receive) {
+                c.ended_ = true;
                 count_ = 0;
                 return finish(result::value);
             }
@@ -516,13 +522,19 @@ private:
     // A pending control frame (a pong, a close) is written first; then frames are parsed until a message is whole.
     void step_receive() noexcept {
         auto& c = *c_;
+        // The reading turn before the received bytes are looked at: another receive may be parsing them.
+        if (!holding_rx_) {
+            if (c.rx_) return wait();
+            c.rx_ = holding_rx_ = true;
+        }
         if (control_pending_) return write_control();
         if (fail_after_control_) return finish_error(failure_); // the close frame of a protocol error was written
         if (closed_after_control_) {
+            c.ended_ = true;
             count_ = 0;
             return finish(result::value);
         }
-        if (!c.open_) return finish_error(errc::connection_reset);
+        if (!c.open_ || c.ended_) return finish_error(errc::connection_reset);
         // A frame: 2 bytes, an extended length, a mask key, the payload.
         if (c.in_len_ < 2) return read_more();
         const std::uint8_t b0 = c.in_[0], b1 = c.in_[1];
@@ -545,7 +557,8 @@ private:
         if (control && (!fin || length > 125)) return fail_frame(close_protocol, errc::not_supported);
         if (!control && code != opcode::continuation && code != opcode::text && code != opcode::binary)
             return fail_frame(close_protocol, errc::not_supported);
-        if (!control && length + (code == opcode::continuation ? c.msg_len_ : 0) > Capacity_of())
+        // Compared without a sum that could wrap: the length may be anything up to 2^32 - 1.
+        if (!control && length > Capacity_of() - (code == opcode::continuation ? c.msg_len_ : 0u))
             return fail_frame(close_too_big, errc::message_size);
         if (c.in_len_ < header + 4 + length) return read_more();
         // The frame is whole: unmask its payload where it goes.
@@ -779,8 +792,8 @@ template <class S, std::uint16_t N>
 detail::sender<connection<S, N>, void> async_write(connection<S, N>& c, const std::uint8_t* data, std::uint16_t len) noexcept {
     return {&c, detail::mode::write, data, len};
 }
-// set_value(n): a whole message of n bytes is in c.message(); 0 once the connection is closed (a close received
-// and answered, or the end of the stream).
+// set_value(n): a whole message of n bytes is in c.message() (n may be 0); or set_value(0) with c.closed() once the
+// connection ended (a close received and answered, or the end of the stream).
 template <class S, std::uint16_t N>
 detail::sender<connection<S, N>, std::uint16_t> async_receive(connection<S, N>& c) noexcept {
     return {&c, detail::mode::receive};

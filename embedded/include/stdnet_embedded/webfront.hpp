@@ -354,12 +354,11 @@ auto async_call(peer<S, N>& p, std::span<std::uint8_t> buffer, std::string_view 
 template <class S, std::uint16_t N>
 auto async_serve(peer<S, N>& p) noexcept {
     return ws::async_receive(p.connection())
-         | stdnet::embedded::let_value([&p](std::uint16_t n) {
-               const std::uint16_t answer = n != 0 ? p.handle() : 0;
-               return ws::async_send(p.connection(), p.reply(), answer, answer != 0 ? ws::opcode::binary : ws::opcode::none)
-                    | stdnet::embedded::then([n](std::uint16_t) { return n; });
+         | stdnet::embedded::let_value([&p](std::uint16_t) {
+               const std::uint16_t answer = p.connection().closed() ? 0 : p.handle();
+               return ws::async_send(p.connection(), p.reply(), answer, answer != 0 ? ws::opcode::binary : ws::opcode::none);
            })
-         | stdnet::embedded::repeat_until([](std::uint16_t n) { return n == 0; });
+         | stdnet::embedded::repeat_until([&p](std::uint16_t) { return p.connection().closed(); });
 }
 
 } // namespace stdnet::embedded::webfront

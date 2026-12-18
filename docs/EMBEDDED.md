@@ -438,8 +438,10 @@ of the profile play WebFront's C++ side:
   (SHA-1 and base64, a few hundred bytes of code) and the protocol both ends name. `async_receive` gives whole
   messages, fragmented or not, up to the connection's capacity; it answers a ping with a pong and a close with a close,
   then gives 0. `async_send` sends a message in one frame. A frame that breaks the protocol (unmasked, reserved bits,
-  a fragmented control frame) closes with 1002, a message over the capacity with 1009. Any number of operations may
-  be pending on a connection: one writes at a time, one reads at a time, so that frames never interleave. No
+  a fragmented control frame) closes with 1002, a message over the capacity with 1009 (lengths are checked without
+  sums that could wrap). An empty message completes the receive with 0 like the end of the connection, which
+  `closed()` tells apart. One receive at a time (the message stays in the connection's buffer until the next one),
+  beside any number of sends and a close: one operation writes at a time, so that frames never interleave. No
   allocation: the buffers (a request or a frame header plus the capacity, and a message of the capacity) are in the
   connection.
 * `stdnet_embedded/webfront.hpp`: the bridge's subset a part needs.
@@ -461,9 +463,9 @@ because a browser keeps the WebSocket open while it loads the page's other files
 It is tested at three levels:
 
 * `embedded/test/websocket_test.cpp` (CTest `stdnet_embedded_websocket_tests`): a client written frame by frame
-  checks the RFC's accept key, the protocol, masking, a message in three frames with a ping between two of them, a
-  16-bit length split across two TCP writes, the close handshake, the errors 1002 and 1009, the page, the script and
-  404. For the bridge it checks the handshake, the calls and their exceptions, a call with id 0 (not answered), and a
+  checks the RFC's accept key, the protocol, masking, an empty message, a message in three frames with a ping between
+  two of them, a 16-bit length split across two TCP writes, the close handshake, the errors 1002 and 1009 (also for a
+  64-bit length near 2^32 after a fragment), the page, the script and 404. For the bridge it checks the handshake, the calls and their exceptions, a call with id 0 (not answered), and a
   call of the part to the page.
 * `embedded/test/webfront_peer.mjs` (CTest `stdnet_embedded_webfront_node`, when `STDNET_WEBFRONT_JS` names WebFront's
   `js/core/WebFront.js`; the CI job `linux-gcc14` fetches it at a pinned commit) runs the **real WebFront.js** in

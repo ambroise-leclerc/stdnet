@@ -144,10 +144,9 @@ static auto serve_echo(echo_state& e) {
     auto echo = ws::async_receive(e.conn)
               | sk::let_value([&e](std::uint16_t n) {
                     return ws::async_send(e.conn, e.conn.message().data(), n,
-                                          n == 0 ? ws::opcode::none : e.conn.message_is_text() ? ws::opcode::text : ws::opcode::binary)
-                         | sk::then([n](std::uint16_t) { return n; });
+                                          e.conn.closed() ? ws::opcode::none : e.conn.message_is_text() ? ws::opcode::text : ws::opcode::binary);
                 })
-              | sk::repeat_until([](std::uint16_t n) { return n == 0; });
+              | sk::repeat_until([&e](std::uint16_t) { return e.conn.closed(); });
     return bs::async_accept(e.ctx, e.l, e.sock)
          | sk::let_value([&e] { return ws::async_read_request(e.conn); })
          | sk::let_value([](ws::request r) { return sk::check(r == ws::request::upgrade, sk::errc::not_supported); })
@@ -190,6 +189,10 @@ static void test_echo() {
 
     c.send(frame(1, "hello"));
     CHECK(next() && f.opcode == 1 && f.fin && f.payload == "hello");
+    // an empty message is a message, not the end
+    c.send(frame(2, "") + frame(1, "after"));
+    CHECK(next() && f.opcode == 2 && f.payload.empty());
+    CHECK(next() && f.opcode == 1 && f.payload == "after");
     // a message in three frames, with a ping between two of them
     c.send(frame(2, "abc", false) + frame(0, "def", false) + frame(9, "ping!") + frame(0, "ghi"));
     CHECK(next() && f.opcode == 10 && f.payload == "ping!");
@@ -228,6 +231,18 @@ static void test_protocol_errors() {
         CHECK(c.until(pump, [&] { return c.in.find("\r\n\r\n") != std::string::npos; }));
         c.in.erase(0, c.in.find("\r\n\r\n") + 4);
         c.send(frame(2, std::string(1500, 'a'), false) + frame(0, std::string(1500, 'b')));
+        CHECK(c.until(pump, [&] { return take_frame(c.in, f); }) && f.opcode == 8 && f.payload == std::string("\x03\xf1", 2));
+        CHECK(c.closed(pump));
+        CHECK(e.last_error == sk::errc::message_size);
+    }
+    {
+        client c(e.l.port(), pump); // a fragment, then a continuation whose 64-bit length is near 2^32: close 1009
+        c.send(upgrade_request(nullptr));
+        CHECK(c.until(pump, [&] { return c.in.find("\r\n\r\n") != std::string::npos; }));
+        c.in.erase(0, c.in.find("\r\n\r\n") + 4);
+        std::string huge("\x00\xff", 2);
+        huge += std::string("\0\0\0\0\xff\xff\xff\xfe", 8) + std::string("\x12\x34\x56\x78", 4) + "payload";
+        c.send(frame(2, "abc", false) + huge);
         CHECK(c.until(pump, [&] { return take_frame(c.in, f); }) && f.opcode == 8 && f.payload == std::string("\x03\xf1", 2));
         CHECK(c.closed(pump));
         CHECK(e.last_error == sk::errc::message_size);
