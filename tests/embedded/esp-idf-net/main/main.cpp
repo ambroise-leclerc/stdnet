@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-// The status page of the embedded profile on an ESP32 (#6): Wi-Fi station, then the sender program of
-// http_status_bsd.hpp on lwIP's sockets, polled from the main task with a 1 ms tick.
+// The embedded profile on an ESP32 (#6): Wi-Fi station, then on lwIP's sockets, polled from the main task with a
+// 1 ms tick, the sender programs of http_status_bsd.hpp (the status page, port 8080) and of webfront_bsd.hpp (a
+// WebFront UI, port 80: the page calls uptime(), led() and toggle(), and the part calls the page's tick(n) every
+// second).
 #include <esp_event.h>
 #include <esp_log.h>
 #include <esp_netif.h>
@@ -14,6 +16,10 @@
 #include <cstring>
 
 #include "http_status_bsd.hpp"
+#include "webfront_bsd.hpp"
+
+extern "C" const std::uint8_t webfront_js_start[] asm("_binary_webfront_js_start");
+extern "C" const std::uint8_t webfront_js_end[] asm("_binary_webfront_js_end");
 
 #ifndef WIFI_SSID
 #define WIFI_SSID "ssid"
@@ -51,19 +57,32 @@ void wifi_up() {
 
 http_status_bsd::app status_page;
 
+namespace wf = stdnet::embedded::webfront;
+bool led = false; // a GPIO on a board
+void uptime(void*, const wf::arguments&, wf::result& out) noexcept { out.set(static_cast<double>(esp_timer_get_time() / 1000)); }
+void get_led(void*, const wf::arguments&, wf::result& out) noexcept { out.set(led); }
+void toggle(void*, const wf::arguments&, wf::result& out) noexcept { out.set(led = !led); }
+constexpr wf::binding functions[] = {{"uptime", &uptime}, {"led", &get_led}, {"toggle", &toggle}};
+webfront_bsd::app<3> ui({webfront_bsd::page, {webfront_js_start, static_cast<std::size_t>(webfront_js_end - webfront_js_start)}},
+                        functions);
+
 } // namespace
 
 extern "C" void app_main() {
     wifi_up();
-    if (!status_page.start()) {
-        ESP_LOGE(tag, "cannot listen on port 80");
+    if (!status_page.start(8080) || !ui.start(80)) {
+        ESP_LOGE(tag, "cannot listen on ports 80 and 8080");
         return;
     }
-    ESP_LOGI(tag, "status page on port 80");
+    ESP_LOGI(tag, "WebFront UI on port 80, status page on port 8080");
     std::int64_t last = esp_timer_get_time() / 1000;
-    for (;;) {
+    for (std::uint32_t seconds = 0;;) {
         const std::int64_t now = esp_timer_get_time() / 1000;
-        for (; last < now; ++last) status_page.tick(); // one tick per millisecond
-        if (status_page.poll() == 0) vTaskDelay(1);    // idle: let the idle task and its watchdog run
+        for (; last < now; ++last) { // one tick per millisecond
+            status_page.tick();
+            ui.tick();
+            if (last % 1000 == 0) ui.notify("tick", ++seconds);
+        }
+        if (status_page.poll() + ui.poll() == 0) vTaskDelay(1); // idle: let the idle task and its watchdog run
     }
 }
