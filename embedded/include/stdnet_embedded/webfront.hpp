@@ -234,6 +234,8 @@ struct binding {
 // The bridge of one connection: answers the page's messages with the functions given.
 template <class Stream, std::uint16_t Capacity = 1024>
 class peer {
+    static_assert(Capacity >= 128, "room for a reply's header, an exception and the connection's control frames");
+
 public:
     using connection_type = ws::connection<Stream, Capacity>;
     peer(connection_type& c, std::span<const binding> functions) noexcept : c_(&c), functions_(functions) {}
