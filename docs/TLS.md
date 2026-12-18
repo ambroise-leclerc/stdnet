@@ -547,8 +547,9 @@ The code (X25519 and P-256 ECDHE, P-256 signing and verification, RSA-PSS and PK
 verification, SHA-256, HMAC, ChaCha20-Poly1305, AES-128-GCM, both roles) fits the 2 MiB flash of an
 RP2040 and the 4 MiB of an ESP32 many times over. With the default limits, one connection needs
 75 KiB of RAM (an RP2040 has 264 KiB); with 2048 / 4096, 24 KiB.
-On the ESP32 both engines run (the CI job `esp-idf`, under QEMU): in memory, and over lwIP's
-sockets with the TLS stream of the embedded profile (`stdnet_embedded/tls.hpp`, docs/EMBEDDED.md §11).
+On the ESP32 both engines run (the CI jobs `esp-idf` and `esp-idf-net`, under QEMU): in memory,
+over lwIP's sockets with the TLS stream of the embedded profile (`stdnet_embedded/tls.hpp`), and
+the mbedTLS engine behind `security_parameters` with the hosted stdnet (docs/EMBEDDED.md §11).
 
 ## Constant time
 
@@ -618,7 +619,7 @@ size the built-in engine. Feature detection: `STDNET_LIB_TLS` (`202612L`) in `<s
 |---|---|
 | Hosted (Linux, macOS, Windows) | built-in engine (client and server), or OpenSSL (Web PKI); on Windows also Schannel (client) |
 | Cortex-M (#5) | built-in engine (measured above, smaller limits with RFC 8449), or mbedTLS |
-| ESP32 (#6) | mbedTLS (ESP-IDF's) or the built-in engine, over sockets with `stdnet_embedded/tls.hpp` |
+| ESP32 (#6) | mbedTLS (ESP-IDF's) or the built-in engine: behind `security_parameters` with the hosted stdnet, or over sockets with `stdnet_embedded/tls.hpp` |
 | 8-bit AVR (#3, #4) | none: 16 KiB records, the transcript and the certificate do not fit in 2–16 KB of RAM |
 
 With `none`, the TLS names stay declared and fail to compile when used, and

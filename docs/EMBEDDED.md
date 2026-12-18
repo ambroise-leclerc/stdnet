@@ -368,6 +368,10 @@ order it broke:
    `io_context`). That eventfd reads exactly 8 bytes and never answers `EAGAIN`, so the drain reads once.
 5. lwIP's `sendmsg()` refuses `MSG_NOSIGNAL` with `EOPNOTSUPP` (ESP-IDF defines the macro, and has no `SIGPIPE`):
    `send_flags` is 0 there.
+6. stdexec's `inplace_stop_source::request_stop()` calls `std::this_thread::get_id()`, and ESP-IDF's `pthread_self()`
+   aborts on a task that pthread did not create, as `app_main`'s: **run stdnet on a `std::thread`**, not on the main
+   task (the program does), with a pthread stack larger than ESP-IDF's default 3 KiB
+   (`CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=16384` in its `sdkconfig.defaults`).
 
 **Which route on ESP32.** The same program (echo and timer over loopback) is also written with the embedded kernel
 (`main/kernel.cpp`, `STDNET_ESP_ROUTE=kernel`: no stdexec, no thread, no exception) and built in its own image, so that
@@ -375,16 +379,27 @@ the job compares them on the same chip (ESP-IDF 5.5, `-Os`, QEMU):
 
 | esp32 | Flash code | Read-only data | IRAM | Static DRAM | Heap low-water |
 |---|---|---|---|---|---|
-| Hosted stdnet (stdexec, exceptions, a thread) | 161.4 KB | 99.6 KB | 47.5 KB | 17.3 KB | 276.7 KB |
+| Hosted stdnet (stdexec, exceptions, two threads) | 161.6 KB | 99.7 KB | 47.5 KB | 17.3 KB | 246.5 KB |
 | Embedded kernel (`bsd.hpp`) | 130.8 KB | 48.5 KB | 46.7 KB | 14.7 KB | 288.0 KB |
-| Difference | +30.7 KB | +51.1 KB | +0.7 KB | +2.6 KB | 11.3 KB less free |
+| Difference | +30.8 KB | +51.2 KB | +0.7 KB | +2.6 KB | 41.5 KB less free |
 
-(esp32c3: 202.5 KB and 160.7 KB of flash code, 305.8 KB and 317.4 KB of heap low-water.) About 82 KB of flash and
-14 KB of RAM is the price of stdexec, the exceptions and the thread on this program: a few percent of a 4 MB part with
-320 KB of RAM. **Decision:** on ESP32 both routes are supported. The hosted stdnet is the route for code shared with
+(esp32c3: 202.6 KB and 160.7 KB of flash code, 274.3 KB and 317.4 KB of heap low-water.) About 82 KB of flash is the
+price of stdexec and the exceptions on this program, and most of the RAM is the stacks of the two threads (the
+program's and the `io_context`'s, 16 KiB each): a few percent of a 4 MB part with 320 KB of RAM. **Decision:** on ESP32 both routes are supported. The hosted stdnet is the route for code shared with
 hosted targets (the same sources, coroutines, `task`, TAPS); the embedded kernel is the route for the smallest image,
 for builds without exceptions, and for code shared with the AVR and Cortex-M profiles. The figures of each image are in
 the job summary of `esp-idf-net`.
+
+**TLS behind `security_parameters`.** The third image of the job (`STDNET_ESP_ROUTE=taps`) adds to the hosted program
+TLS 1.3 through the TAPS layer: a `listen` with `security_parameters{}.local_identity(...)`, an `initiate` that pins
+the server's certificate, a message and `close_notify`, with ESP-IDF's mbedTLS as the engine of the TAPS layer
+(`STDNET_TLS_ENGINE_ID=3`, its TLS 1.3 turned on in `sdkconfig.taps`) and the default generator, ESP-IDF's
+`getentropy()` over `esp_fill_random()`, the generator of ESP-IDF's own mbedTLS and ESP-TLS. It is truly random only
+while an entropy source runs: the Wi-Fi or Bluetooth radio, or the SAR ADC's after `bootloader_random_enable()` in an
+application without a radio, which this one calls around its TLS (and which excludes the ADC meanwhile). An application
+that uses TLS before its radio is up, or without one, does the same. The image is 408.7 KB of flash code and 139.2 KB of read-only data on
+the esp32 (247 KB more than the hosted program: mbedTLS, X.509, PSA), with 76 KB of heap left at its low-water mark;
+the handshake of both ends takes 1.3 s on the emulated esp32, 0.95 s on the esp32c3 (software arithmetic under QEMU).
 
 The sockets route's image of the status page, with Wi-Fi, is 505 KB of flash code and 95 KB of read-only data on the
 esp32. QEMU has no Wi-Fi, so that application is built, not run; the host test and the loopback programs above are

@@ -287,8 +287,9 @@ jobs:
   esp-idf-net:
     # The sockets of ESP32 (#6): the status page on lwIP sockets (embedded/examples/http_status_bsd.hpp),
     # built for esp32 and esp32c3 (QEMU has no Wi-Fi: built, not run); then the same echo and timer over
-    # lwIP's loopback interface twice, run under Espressif's QEMU: with the hosted stdnet (poll backend,
-    # stdexec, a thread running the io_context) and with the embedded kernel, to compare their images.
+    # lwIP's loopback interface, run under Espressif's QEMU: with the hosted stdnet (poll backend,
+    # stdexec, a thread running the io_context) and with the embedded kernel, to compare their images;
+    # and the hosted stdnet with TLS 1.3 through the TAPS layer on ESP-IDF's mbedTLS (taps).
     runs-on: ubuntu-24.04
     container: espressif/idf:release-v5.5
     timeout-minutes: 30
@@ -307,7 +308,7 @@ jobs:
           idf.py set-target ${{ matrix.target }}
           idf.py build
           idf.py size | tee size.txt
-      - name: Hosted stdnet and embedded kernel (build)
+      - name: Hosted stdnet, embedded kernel, TAPS TLS (build)
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
@@ -315,15 +316,16 @@ jobs:
           cmake -S . -B /tmp/stdnet-cfg -DSTDNET_BACKEND=poll -DSTDNET_USE_STDEXEC=ON -DSTDNET_BUILD_TESTS=OFF -DSTDNET_BUILD_EXAMPLES=OFF
           export STDEXEC_PATH=$(find /tmp/stdnet-cfg/_deps -maxdepth 1 -type d -name 'stdexec-src' | head -1)
           export STDNET_GEN=/tmp/stdnet-cfg/stdnet-config
+          python3 tests/embedded/make_fixtures.py tests/embedded/esp-idf-hosted/main
           cd tests/embedded/esp-idf-hosted
-          for route in hosted kernel; do
+          for route in hosted kernel taps; do
             defaults="sdkconfig.defaults"
-            [ $route = kernel ] && defaults="sdkconfig.defaults;sdkconfig.kernel"
+            [ $route != hosted ] && defaults="sdkconfig.defaults;sdkconfig.$route"
             STDNET_ESP_ROUTE=$route idf.py -B build-$route -DIDF_TARGET=${{ matrix.target }} -DSDKCONFIG=build-$route/sdkconfig \
               -DSDKCONFIG_DEFAULTS="$defaults" build
             STDNET_ESP_ROUTE=$route idf.py -B build-$route -DSDKCONFIG=build-$route/sdkconfig size | tee size-$route.txt
           done
-      - name: Hosted stdnet and embedded kernel (run under QEMU)
+      - name: Hosted stdnet, embedded kernel, TAPS TLS (run under QEMU)
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
@@ -331,7 +333,7 @@ jobs:
           . "$IDF_PATH/export.sh"
           if [ "${{ matrix.target }}" = esp32 ]; then qemu=qemu-system-xtensa; else qemu=qemu-system-riscv32; fi
           cd tests/embedded/esp-idf-hosted
-          for route in hosted kernel; do
+          for route in hosted kernel taps; do
             (cd build-$route && esptool.py --chip ${{ matrix.target }} merge_bin --fill-flash-size 4MB -o flash.bin @flash_args)
             timeout 300 $qemu -nographic -no-reboot -machine ${{ matrix.target }} -drive file=build-$route/flash.bin,if=mtd,format=raw \
               > uart-$route.log 2>&1 || true
@@ -346,7 +348,7 @@ jobs:
             echo '```'
             tail -8 tests/embedded/esp-idf-net/size.txt || true
             echo '```'
-            for route in hosted kernel; do
+            for route in hosted kernel taps; do
               echo "### ESP-IDF ${{ matrix.target }}: echo and timer over loopback, $route (QEMU)"
               echo '```'
               grep -E "^$route:" tests/embedded/esp-idf-hosted/uart-$route.log || true
