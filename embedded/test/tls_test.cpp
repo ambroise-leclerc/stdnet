@@ -7,6 +7,7 @@
 #include <stdnet_embedded/tls.hpp>
 
 #include <stdnet_embedded/w5500.hpp>
+#include <stdnet_embedded/websocket.hpp>
 
 #include "../examples/https_status_bsd.hpp"
 #include "mock_w5500.hpp"
@@ -416,6 +417,53 @@ static void test_stop_while_waiting() {
     CHECK(sent.kind == 2);
 }
 
+// WebSocket over the TLS stream (wss://): the server's connection runs on a secure_stream; the client writes its
+// upgrade and a masked frame through its own TLS stream, and reads the 101 and the echo.
+static void test_websocket_over_tls() {
+    namespace ws = stdnet::embedded::websocket;
+    pair_of_streams p;
+    CHECK(p.open(server_config(), client_config("cert.pem")));
+    using secure = ws::secure_stream<stream>;
+    ws::connection<secure, 512> conn(secure{p.server.get()});
+    auto server = et::async_handshake(*p.server)
+                | sk::let_value([&] { return ws::async_read_request(conn); })
+                | sk::let_value([&](ws::request r) { return sk::check(r == ws::request::upgrade, sk::errc::not_supported); })
+                | sk::let_value([&] { return ws::async_upgrade(conn); })
+                | sk::let_value([&] { return ws::async_receive(conn); })
+                | sk::let_value([&](std::uint16_t n) { return ws::async_send(conn, conn.message().data(), n, ws::opcode::text); });
+    outcome served, hc;
+    auto server_op = sk::connect(server, outcome_receiver{&served});
+    auto client_hs = sk::connect(et::async_handshake(*p.client), outcome_receiver{&hc});
+    server_op.start();
+    client_hs.start();
+    CHECK(until(p.ctx, [&] { return hc.kind != 0; }) && hc.kind == 1);
+    // The upgrade, then a masked text frame "secure", in one write.
+    std::string out = "GET / HTTP/1.1\r\nHost: part\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    const char key[4] = {1, 2, 3, 4};
+    out += "\x81\x86";
+    out.append(key, 4);
+    for (int i = 0; i != 6; ++i) out += static_cast<char>("secure"[i] ^ key[i & 3]);
+    outcome sent;
+    auto snd = sk::connect(et::async_send(*p.client, reinterpret_cast<const std::uint8_t*>(out.data()), static_cast<std::uint16_t>(out.size())),
+                           outcome_receiver{&sent});
+    snd.start();
+    std::string in;
+    const std::string echo = "\x81\x06secure";
+    while (in.find(echo) == std::string::npos) {
+        std::uint8_t buf[256];
+        outcome part;
+        auto r = sk::connect(et::async_receive(*p.client, buf, sizeof buf), outcome_receiver{&part});
+        r.start();
+        if (!until(p.ctx, [&] { return part.kind != 0; }) || part.kind != 1 || part.n == 0) break;
+        in.append(reinterpret_cast<char*>(buf), part.n);
+    }
+    CHECK(in.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+    CHECK(in.find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") != std::string::npos);
+    CHECK(in.ends_with(echo));
+    CHECK(until(p.ctx, [&] { return served.kind != 0; }) && served.kind == 1 && served.n == 6);
+}
+
 int main() {
     test_exchange();
     test_full_duplex();
@@ -424,6 +472,7 @@ int main() {
     test_stop_while_waiting();
     test_https_status();
     test_w5500();
+    test_websocket_over_tls();
     if (failures == 0) std::printf("all passed\n");
     return failures == 0 ? 0 : 1;
 }

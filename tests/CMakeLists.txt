@@ -168,6 +168,25 @@ if(UNIX)
     target_compile_options(stdnet_embedded_bsd_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME stdnet_embedded_bsd_tests COMMAND stdnet_embedded_bsd_tests)
 
+    # WebSocket and the WebFront peer over that backend (#6).
+    add_executable(stdnet_embedded_websocket_tests ${PROJECT_SOURCE_DIR}/embedded/test/websocket_test.cpp)
+    target_include_directories(stdnet_embedded_websocket_tests PRIVATE ${PROJECT_SOURCE_DIR}/embedded/include)
+    target_compile_features(stdnet_embedded_websocket_tests PRIVATE cxx_std_23)
+    target_compile_options(stdnet_embedded_websocket_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME stdnet_embedded_websocket_tests COMMAND stdnet_embedded_websocket_tests)
+    # The real WebFront.js against that peer, in Node, when STDNET_WEBFRONT_JS names WebFront's js/core/WebFront.js.
+    add_executable(stdnet_embedded_webfront_demo ${PROJECT_SOURCE_DIR}/embedded/test/webfront_demo.cpp)
+    target_include_directories(stdnet_embedded_webfront_demo PRIVATE ${PROJECT_SOURCE_DIR}/embedded/include)
+    target_compile_features(stdnet_embedded_webfront_demo PRIVATE cxx_std_23)
+    target_compile_options(stdnet_embedded_webfront_demo PRIVATE -Wall -Wextra -Wpedantic)
+    set(STDNET_WEBFRONT_JS "" CACHE FILEPATH "WebFront's js/core/WebFront.js, for the WebFront peer's test in Node")
+    find_program(STDNET_NODE node)
+    if(STDNET_WEBFRONT_JS AND STDNET_NODE)
+        add_test(NAME stdnet_embedded_webfront_node
+                 COMMAND ${STDNET_NODE} ${PROJECT_SOURCE_DIR}/embedded/test/webfront_peer.mjs ${STDNET_WEBFRONT_JS}
+                         $<TARGET_FILE:stdnet_embedded_webfront_demo>)
+    endif()
+
     # TLS over that backend (#6): the engine of the build driven by the embedded senders.
     if(NOT STDNET_TLS_ENGINE STREQUAL "none")
         add_executable(stdnet_embedded_tls_tests ${PROJECT_SOURCE_DIR}/embedded/test/tls_test.cpp)

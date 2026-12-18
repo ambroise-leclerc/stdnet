@@ -1,0 +1,3 @@
+# The webfront route (STDNET_ESP_ROUTE=webfront): the kernel route with the WebFront peer; no exception, no RTTI.
+CONFIG_COMPILER_CXX_EXCEPTIONS=n
+CONFIG_COMPILER_CXX_RTTI=n

@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
 
+env:
+  # WebFront.js for the WebFront peer of the embedded profile (#6): js/core/WebFront.js at this commit of
+  # github.com/ambroise-leclerc/WebFront, run in Node against the peer and embedded in the ESP-IDF application.
+  WEBFRONT_COMMIT: 22c748106fae00ceef50f7668259cbac40497a11
+
 jobs:
   build:
     strategy:
@@ -21,13 +26,23 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        if: matrix.name == 'linux-gcc14'
+        with:
+          node-version: 22
       - name: Configure
         shell: bash
         run: |
           if [ "${{ matrix.cxx }}" = "cl" ]; then
             cmake -S . -B build
           else
-            cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} ${{ matrix.options }}
+            webfront=""
+            if [ "${{ matrix.name }}" = linux-gcc14 ]; then # the real WebFront.js against the embedded peer
+              curl -fsSL --retry 3 -o "$RUNNER_TEMP/WebFront.js" \
+                "https://raw.githubusercontent.com/ambroise-leclerc/WebFront/$WEBFRONT_COMMIT/js/core/WebFront.js"
+              webfront="-DSTDNET_WEBFRONT_JS=$RUNNER_TEMP/WebFront.js"
+            fi
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} ${{ matrix.options }} $webfront
           fi
       - name: Build
         run: cmake --build build --config Debug -j 4
@@ -285,11 +300,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   esp-idf-net:
-    # The sockets of ESP32 (#6): the status page on lwIP sockets (embedded/examples/http_status_bsd.hpp),
-    # built for esp32 and esp32c3 (QEMU has no Wi-Fi: built, not run); then the same echo and timer over
+    # The sockets of ESP32 (#6): a WebFront UI and the status page on lwIP sockets (embedded/examples/
+    # webfront_bsd.hpp, http_status_bsd.hpp), built for esp32 and esp32c3 (QEMU has no Wi-Fi: built, not run); then the same echo and timer over
     # lwIP's loopback interface, run under Espressif's QEMU: with the hosted stdnet (poll backend,
     # stdexec, a thread running the io_context) and with the embedded kernel, to compare their images;
-    # and the hosted stdnet with TLS 1.3 through the TAPS layer on ESP-IDF's mbedTLS (taps).
+    # the hosted stdnet with TLS 1.3 through the TAPS layer on ESP-IDF's mbedTLS (taps); and the kernel
+    # with the WebFront peer, driven by a client over loopback (webfront).
     runs-on: ubuntu-24.04
     container: espressif/idf:release-v5.5
     timeout-minutes: 30
@@ -300,10 +316,13 @@ jobs:
     name: esp-idf-net-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
-      - name: Status page on lwIP sockets
+      - name: WebFront UI and status page on lwIP sockets
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
+          curl -fsSL --retry 3 -o /tmp/WebFront.js \
+            "https://raw.githubusercontent.com/ambroise-leclerc/WebFront/$WEBFRONT_COMMIT/js/core/WebFront.js"
+          export STDNET_WEBFRONT_JS=/tmp/WebFront.js
           cd tests/embedded/esp-idf-net
           idf.py set-target ${{ matrix.target }}
           idf.py build
@@ -318,7 +337,7 @@ jobs:
           export STDNET_GEN=/tmp/stdnet-cfg/stdnet-config
           python3 tests/embedded/make_fixtures.py tests/embedded/esp-idf-hosted/main
           cd tests/embedded/esp-idf-hosted
-          for route in hosted kernel taps; do
+          for route in hosted kernel taps webfront; do
             defaults="sdkconfig.defaults"
             [ $route != hosted ] && defaults="sdkconfig.defaults;sdkconfig.$route"
             STDNET_ESP_ROUTE=$route idf.py -B build-$route -DIDF_TARGET=${{ matrix.target }} -DSDKCONFIG=build-$route/sdkconfig \
@@ -333,7 +352,7 @@ jobs:
           . "$IDF_PATH/export.sh"
           if [ "${{ matrix.target }}" = esp32 ]; then qemu=qemu-system-xtensa; else qemu=qemu-system-riscv32; fi
           cd tests/embedded/esp-idf-hosted
-          for route in hosted kernel taps; do
+          for route in hosted kernel taps webfront; do
             (cd build-$route && esptool.py --chip ${{ matrix.target }} merge_bin --fill-flash-size 4MB -o flash.bin @flash_args)
             timeout 300 $qemu -nographic -no-reboot -machine ${{ matrix.target }} -drive file=build-$route/flash.bin,if=mtd,format=raw \
               > uart-$route.log 2>&1 || true
@@ -344,11 +363,11 @@ jobs:
         shell: bash
         run: |
           {
-            echo "### ESP-IDF ${{ matrix.target }}: sockets backend (status page, Wi-Fi)"
+            echo "### ESP-IDF ${{ matrix.target }}: sockets backend (WebFront UI and status page, Wi-Fi)"
             echo '```'
             tail -8 tests/embedded/esp-idf-net/size.txt || true
             echo '```'
-            for route in hosted kernel taps; do
+            for route in hosted kernel taps webfront; do
               echo "### ESP-IDF ${{ matrix.target }}: echo and timer over loopback, $route (QEMU)"
               echo '```'
               grep -E "^$route:" tests/embedded/esp-idf-hosted/uart-$route.log || true

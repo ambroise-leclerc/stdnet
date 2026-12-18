@@ -401,8 +401,8 @@ that uses TLS before its radio is up, or without one, does the same. The image i
 the esp32 (247 KB more than the hosted program: mbedTLS, X.509, PSA), with 76 KB of heap left at its low-water mark;
 the handshake of both ends takes 1.3 s on the emulated esp32, 0.95 s on the esp32c3 (software arithmetic under QEMU).
 
-The sockets route's image of the status page, with Wi-Fi, is 505 KB of flash code and 95 KB of read-only data on the
-esp32. QEMU has no Wi-Fi, so that application is built, not run; the host test and the loopback programs above are
+The sockets route's image of the Wi-Fi application (the status page and a WebFront UI) is 544 KB of flash code and
+161 KB of read-only data on the esp32, of which 63 KB is WebFront.js. QEMU has no Wi-Fi, so that application is built, not run; the host test and the loopback programs above are
 what runs the code.
 
 **TLS over the sockets context** (`embedded/include/stdnet_embedded/tls.hpp`): `tls::stream<Engine, Context,
@@ -426,4 +426,59 @@ connection, a fresh engine per session). Tests:
   Handshake on the emulated esp32: 78 ms with the built-in engine, about 1 s with ESP-IDF's mbedTLS (software
   arithmetic under QEMU; a board's figures are #54's).
 
-The WebSocket peer for a WebFront UI is not done yet.
+**A WebFront UI served by the part.** [WebFront](https://github.com/ambroise-leclerc/WebFront) serves a browser UI from
+a C++ program over a WebSocket and a binary bridge (its ADR-003): the page calls C++ functions with
+`webFront.cppFunction(name)(args...)`, which return Promises, and C++ calls the page's functions. On a part, two headers
+of the profile play WebFront's C++ side:
+
+* `stdnet_embedded/websocket.hpp`: the server side of RFC 6455 over a byte stream of any backend (`plain_stream` over
+  a connection of `bsd.hpp`, `lwip.hpp` or `w5500.hpp`, or `secure_stream` over the TLS stream above, for `wss://`).
+  `async_read_request` reads the HTTP request of a connection and tells a WebSocket upgrade from another GET, which
+  the program answers with `async_write` (a page, a script). `async_upgrade` answers 101 with `Sec-WebSocket-Accept`
+  (SHA-1 and base64, a few hundred bytes of code) and the protocol both ends name. `async_receive` gives whole
+  messages, fragmented or not, up to the connection's capacity; it answers a ping with a pong and a close with a close,
+  then gives 0. `async_send` sends a message in one frame. A frame that breaks the protocol (unmasked, reserved bits,
+  a fragmented control frame, a reserved opcode, a close frame with a one-byte or reserved status) closes with 1002, a
+  text message or a close reason that is not UTF-8 with 1007, a message over the capacity with 1009 (lengths are
+  checked without sums that could wrap). `async_close` closes the transport even when its close frame cannot be
+  written, so that a peer that vanished does not keep a connection busy. An empty message completes the receive with 0 like the end of the connection, which
+  `closed()` tells apart. One receive at a time (the message stays in the connection's buffer until the next one),
+  beside any number of sends and a close: one operation writes at a time, so that frames never interleave. No
+  allocation: the buffers (a request or a frame header plus the capacity, and a message of the capacity) are in the
+  connection.
+* `stdnet_embedded/webfront.hpp`: the bridge's subset a part needs.
+  * The page's handshake is answered with the acknowledgement, which carries the part's endianness.
+  * The page's calls carry a name and up to eight arguments that are booleans, numbers, strings or absent. The
+    function's result is one such value or none, or an exception with its code: `webfront.notFound` for an unknown
+    name, `webfront.malformed` for an argument outside the subset, or the function's own code.
+  * The part calls the page with call id 0, the calls the page does not answer.
+  * Tuples, typed arrays, lists, streams and DOM batches are outside the subset.
+
+  The functions are a table of `{name, function, context}`. The argument strings are views of the received message,
+  valid while the function runs.
+
+`embedded/examples/webfront_bsd.hpp` puts them together on BSD sockets. On one port, `GET /` answers the page,
+`GET /WebFront.js` answers the bridge's script (embedded in the image), and the WebSocket is answered by the peer.
+`notify(name, args...)` calls a function of every linked page. The example handles three connections at a time,
+because a browser keeps the WebSocket open while it loads the page's other files.
+
+It is tested at three levels:
+
+* `embedded/test/websocket_test.cpp` (CTest `stdnet_embedded_websocket_tests`): a client written frame by frame
+  checks the RFC's accept key, the protocol, masking, an empty message, a message in three frames with a ping between
+  two of them, a 16-bit length split across two TCP writes, the close handshake, the errors 1002, 1007 and 1009 (malformed close frames, a
+  surrogate in a text message, a 64-bit length near 2^32 after a fragment), the page, the script and 404, and a
+  single connection that serves again after clients that reset their connection. For the bridge it checks the handshake, the calls and their exceptions, a call with id 0 (not answered), and a
+  call of the part to the page.
+* `embedded/test/webfront_peer.mjs` (CTest `stdnet_embedded_webfront_node`, when `STDNET_WEBFRONT_JS` names WebFront's
+  `js/core/WebFront.js`; the CI job `linux-gcc14` fetches it at a pinned commit) runs the **real WebFront.js** in
+  Node 22 against `embedded/test/webfront_demo.cpp`. It checks numbers, strings of 8 and 16-bit lengths, booleans,
+  null, a void function, the exceptions, twenty calls at once, and `tick(n)` pushed by the part. A wss variant
+  (`tls_test.cpp`) runs the WebSocket over the TLS stream.
+* The CI job `esp-idf-net` runs, under QEMU, a fourth image (`STDNET_ESP_ROUTE=webfront`): the kernel program with
+  the peer, which a client over loopback drives through the upgrade, the bridge's handshake, a call and a push. On
+  the esp32 it is 49.4 KB of flash code, 3.5 KB of read-only data and 12.7 KB of static RAM more than the kernel
+  image (two connections of 1 KiB messages). The Wi-Fi application (`tests/embedded/esp-idf-net/`) serves the
+  WebFront UI on port 80, with `WebFront.js` from `STDNET_WEBFRONT_JS`, and the status page on port 8080.
+
+Not run on a board, like the rest of this section.
