@@ -225,6 +225,23 @@ static void test_protocol_errors() {
         CHECK(c.closed(pump));
         CHECK(e.last_error == sk::errc::not_supported);
     }
+    // Close frames that break the protocol (1002), a reason and a text message that are not UTF-8 (1007).
+    const std::pair<std::string, std::string> invalid[] = {
+        {frame(8, std::string("\x03", 1)), std::string("\x03\xea", 2)},             // a one-byte status
+        {frame(8, std::string("\x03\xed", 2)), std::string("\x03\xea", 2)},         // 1005, which no peer sends
+        {frame(8, std::string("\x03\xe8\xc0\xaf", 4)), std::string("\x03\xef", 2)}, // an overlong reason
+        {frame(1, std::string("ok\xed\xa0\x80", 5)), std::string("\x03\xef", 2)},    // a surrogate in a text message
+    };
+    for (const auto& [sent, status] : invalid) {
+        client c(e.l.port(), pump);
+        c.send(upgrade_request(nullptr));
+        CHECK(c.until(pump, [&] { return c.in.find("\r\n\r\n") != std::string::npos; }));
+        c.in.erase(0, c.in.find("\r\n\r\n") + 4);
+        c.send(frame(1, "caf\xc3\xa9") + sent); // valid UTF-8 first: echoed
+        CHECK(c.until(pump, [&] { return take_frame(c.in, f); }) && f.opcode == 1 && f.payload == "caf\xc3\xa9");
+        CHECK(c.until(pump, [&] { return take_frame(c.in, f); }) && f.opcode == 8 && f.payload == status);
+        CHECK(c.closed(pump));
+    }
     {
         client c(e.l.port(), pump); // a reserved control opcode (0xB): close 1002
         c.send(upgrade_request(nullptr));
@@ -363,11 +380,42 @@ static void test_webfront_peer() {
     CHECK(app.linked() == 0);
 }
 
+// A client that leaves abruptly (a reset) while its WebSocket is open: the server's close frame cannot be written,
+// the transport is closed anyway, and the only slot serves the next client.
+static void test_slot_after_reset() {
+    const std::string script = "/* WebFront.js */";
+    webfront_bsd::app<1> app({webfront_bsd::page, {reinterpret_cast<const std::uint8_t*>(script.data()), script.size()}}, functions);
+    CHECK(app.start(0));
+    auto pump = [&] { app.poll(); };
+    for (int round = 0; round != 3; ++round) {
+        client c(app.port(), pump);
+        c.send(upgrade_request("WebFront_0.1"));
+        CHECK(c.until(pump, [&] { return c.in.find("\r\n\r\n") != std::string::npos; }));
+        c.in.erase(0, c.in.find("\r\n\r\n") + 4);
+        c.send(frame(2, std::string("\0\0", 2)));
+        server_frame f;
+        CHECK(c.until(pump, [&] { return take_frame(c.in, f); }) && f.payload == std::string("\1\0", 2));
+        const linger reset{1, 0};
+        ::setsockopt(c.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+        ::close(c.fd); // RST
+        c.fd = -1;
+        for (int i = 0; i != 200; ++i) {
+            app.poll();
+            ::usleep(50);
+        }
+    }
+    client c(app.port(), pump);
+    c.send("GET / HTTP/1.1\r\nHost: part\r\n\r\n");
+    CHECK(c.closed(pump));
+    CHECK(c.in.starts_with("HTTP/1.1 200 OK\r\n"));
+}
+
 int main() {
     test_accept_key();
     test_echo();
     test_protocol_errors();
     test_webfront_peer();
+    test_slot_after_reset();
     if (failures == 0) std::printf("all passed\n");
     return failures == 0 ? 0 : 1;
 }

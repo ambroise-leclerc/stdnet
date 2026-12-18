@@ -11,8 +11,9 @@
 //
 // The opening handshake reads one HTTP request; a GET without an upgrade can be answered on the same connection with
 // async_write (a page, a script). Messages are received whole, fragmented or not, up to Capacity bytes (a larger one
-// closes with 1009, errc::message_size); a ping is answered with a pong, a close with a close (the receive then
-// completes with 0 and closed() is true; an empty message completes with 0 too). Messages are sent in one frame
+// closes with 1009, errc::message_size; a text message that is not UTF-8 with 1007); a ping is answered with a pong,
+// a close with a close (the receive then completes with 0 and closed() is true; an empty message completes with 0
+// too). Messages are sent in one frame
 // each. One receive at a time (the message is in the connection's buffer until the next receive), beside any number
 // of sends and a close: one operation writes at a time, so that frames never interleave, and the others wait and run
 // again when that transfer ends. No allocation, no exception: the buffers are part of the connection.
@@ -185,6 +186,36 @@ inline bool has_token(std::string_view list, std::string_view token) noexcept {
     return false;
 }
 
+// Whether `n` bytes at `p` are UTF-8 (RFC 3629: no overlong form, no surrogate, at most U+10FFFF).
+inline bool valid_utf8(const std::uint8_t* p, std::size_t n) noexcept {
+    for (std::size_t i = 0; i < n;) {
+        const std::uint8_t b = p[i];
+        std::size_t more;
+        std::uint32_t cp, min;
+        if (b < 0x80) {
+            ++i;
+            continue;
+        }
+        if ((b & 0xe0) == 0xc0) more = 1, cp = b & 0x1f, min = 0x80;
+        else if ((b & 0xf0) == 0xe0) more = 2, cp = b & 0x0f, min = 0x800;
+        else if ((b & 0xf8) == 0xf0) more = 3, cp = b & 0x07, min = 0x10000;
+        else return false;
+        if (n - i <= more) return false;
+        for (std::size_t k = 1; k <= more; ++k) {
+            if ((p[i + k] & 0xc0) != 0x80) return false;
+            cp = cp << 6 | (p[i + k] & 0x3f);
+        }
+        if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+        i += more + 1;
+    }
+    return true;
+}
+
+// Whether a close frame may carry this status (RFC 6455 §7.4, and the IANA registry's 1012 to 1014).
+inline bool valid_close_status(std::uint16_t s) noexcept {
+    return (s >= 1000 && s <= 1003) || (s >= 1007 && s <= 1014) || (s >= 3000 && s <= 4999);
+}
+
 // An operation waiting for the reading or the writing turn of a connection.
 struct waiter {
     waiter* next = nullptr;
@@ -280,7 +311,7 @@ class op : waiter {
     struct sent_r {
         op* self;
         void set_value(std::uint16_t n) noexcept { self->on_sent(n); }
-        void set_error(errc e) noexcept { self->release_tx(), self->finish_error(e); }
+        void set_error(errc e) noexcept { self->on_send_failed(e); }
         void set_stopped() noexcept { self->release_tx(), self->finish_stopped(); }
         stop_token get_stop_token() const noexcept { return stdnet::embedded::get_stop_token(self->r_); }
     };
@@ -318,7 +349,7 @@ public:
     }
 
 private:
-    static constexpr std::uint16_t close_normal = 1000, close_protocol = 1002, close_too_big = 1009;
+    static constexpr std::uint16_t close_normal = 1000, close_protocol = 1002, close_invalid_data = 1007, close_too_big = 1009;
     static constexpr std::uint32_t Capacity_of() noexcept { return sizeof(std::declval<C&>().msg_); }
 
     enum class result : std::uint8_t { none, value, error, stopped };
@@ -475,6 +506,16 @@ private:
         written_ = static_cast<std::uint16_t>(written_ + n);
         run();
     }
+    // A close goes on to close the transport when its close frame cannot be written (the peer is gone);
+    // the other operations fail.
+    void on_send_failed(errc e) noexcept {
+        release_tx();
+        if (mode_ == mode::close) {
+            control_pending_ = false;
+            return run();
+        }
+        finish_error(e);
+    }
 
     // ---------------------------------------------------------------------- reading
 
@@ -583,6 +624,11 @@ private:
             return;
         case opcode::pong: again_ = true; return;
         case opcode::close: {
+            // A status takes two bytes, is one a peer may send, and its reason is UTF-8.
+            if (length == 1) return fail_frame(close_protocol, errc::not_supported);
+            if (length >= 2 && !valid_close_status(static_cast<std::uint16_t>(control_[2] << 8 | control_[3])))
+                return fail_frame(close_protocol, errc::not_supported);
+            if (length > 2 && !valid_utf8(control_ + 4, length - 2)) return fail_frame(close_invalid_data, errc::not_supported);
             // Answered with the status received (none if none), then the receive completes with 0.
             const bool sent_already = c.closing_;
             c.closing_ = true;
@@ -599,6 +645,7 @@ private:
             again_ = true;
             return;
         }
+        if (c.text_ && !valid_utf8(c.msg_, c.msg_len_)) return fail_frame(close_invalid_data, errc::not_supported);
         count_ = c.msg_len_;
         finish(result::value);
     }
@@ -810,7 +857,8 @@ detail::sender<connection<S, N>, std::uint16_t> async_send(connection<S, N>& c, 
                                                           opcode code = opcode::binary) noexcept {
     return {&c, detail::mode::send, data, len, code};
 }
-// Sends a close frame (1000) if the connection is open, then closes the stream.
+// Sends a close frame (1000) if the connection is open, then closes the stream, also when the close frame cannot
+// be written (the peer is gone).
 template <class S, std::uint16_t N>
 detail::sender<connection<S, N>, void> async_close(connection<S, N>& c) noexcept {
     return {&c, detail::mode::close};
