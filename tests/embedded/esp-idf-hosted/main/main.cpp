@@ -13,6 +13,7 @@
 #include <stdnet/senders.hpp>
 #include <stdnet/socket.hpp>
 #if defined(STDNET_ESP_TAPS_TLS)
+#include <bootloader_random.h>
 #include <stdnet/tls.hpp>
 
 #include "fixtures.hpp"
@@ -91,6 +92,12 @@ bool echo_and_timer() {
 // and close_notify.
 bool taps_tls() {
     namespace tls = stdnet::tls;
+    // The default generator is esp_fill_random(), truly random only while an entropy source runs: this
+    // program has no radio, so it turns on the SAR ADC's (which excludes the ADC meanwhile).
+    bootloader_random_enable();
+    struct entropy_off {
+        ~entropy_off() { bootloader_random_disable(); }
+    } disable_at_exit;
     net::io_context ctx;
     auto guard = ctx.make_work_guard();
     std::thread io([&] { ctx.run(); });

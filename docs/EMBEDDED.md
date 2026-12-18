@@ -394,7 +394,10 @@ the job summary of `esp-idf-net`.
 TLS 1.3 through the TAPS layer: a `listen` with `security_parameters{}.local_identity(...)`, an `initiate` that pins
 the server's certificate, a message and `close_notify`, with ESP-IDF's mbedTLS as the engine of the TAPS layer
 (`STDNET_TLS_ENGINE_ID=3`, its TLS 1.3 turned on in `sdkconfig.taps`) and the default generator, ESP-IDF's
-`getentropy()` (the ESP32's hardware generator). The image is 408.7 KB of flash code and 139.2 KB of read-only data on
+`getentropy()` over `esp_fill_random()`, the generator of ESP-IDF's own mbedTLS and ESP-TLS. It is truly random only
+while an entropy source runs: the Wi-Fi or Bluetooth radio, or the SAR ADC's after `bootloader_random_enable()` in an
+application without a radio, which this one calls around its TLS (and which excludes the ADC meanwhile). An application
+that uses TLS before its radio is up, or without one, does the same. The image is 408.7 KB of flash code and 139.2 KB of read-only data on
 the esp32 (247 KB more than the hosted program: mbedTLS, X.509, PSA), with 76 KB of heap left at its low-water mark;
 the handshake of both ends takes 1.3 s on the emulated esp32, 0.95 s on the esp32c3 (software arithmetic under QEMU).
 

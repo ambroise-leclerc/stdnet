@@ -42,7 +42,7 @@
 #if defined(_MSC_VER)
 #pragma comment(lib, "bcrypt")
 #endif
-#elif defined(__unix__) || defined(__APPLE__) || defined(ESP_PLATFORM) // ESP-IDF: getentropy() over esp_fill_random
+#elif defined(__unix__) || defined(__APPLE__) || defined(ESP_PLATFORM) // ESP-IDF: getentropy() over esp_fill_random()
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <sys/random.h>
@@ -55,10 +55,12 @@ namespace stdnet::inline STDNET_CONFIG_NAMESPACE::tls {
 enum class role { client, server };
 
 // Customisation point for randomness: fills the span, returns false on failure. The default uses
-// the operating system (getentropy, BCryptGenRandom; ESP-IDF's getentropy draws from the ESP32's
-// hardware generator); other embedded targets provide their own (a TRNG, the RP2040's ROSC...):
-// without an operating system the default always fails, and a handshake fails with
-// entropy_unavailable.
+// the operating system (getentropy, BCryptGenRandom). On ESP-IDF it is getentropy() over
+// esp_fill_random(), the generator of ESP-IDF's own mbedTLS and ESP-TLS, which is truly random only
+// while an entropy source runs: the Wi-Fi or Bluetooth radio, or bootloader_random_enable() in an
+// application without them (docs/EMBEDDED.md §11). Other embedded targets provide their own (a
+// TRNG, the RP2040's ROSC...): without an operating system the default always fails, and a
+// handshake fails with entropy_unavailable.
 using random_source = bool (*)(std::span<std::byte>) noexcept;
 
 inline bool system_random(std::span<std::byte> out) noexcept {
