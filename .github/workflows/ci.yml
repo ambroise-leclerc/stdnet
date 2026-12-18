@@ -377,8 +377,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   pico-sdk:
-    # The built-in engine on RP2040 and RP2350 (#54): pico-sdk 2.3.1, the ROSC as generator. Built
-    # only (QEMU has no RP2040): the image's size; the handshake on a board is not run in CI.
+    # The built-in and the mbedTLS engines on RP2040 and RP2350 (#54): pico-sdk 2.3.1 and its mbedTLS 3.6.6,
+    # the ROSC as generator. Built only (QEMU has no RP2040): the images' sizes; the handshake on a board is
+    # not run in CI.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -390,13 +391,15 @@ jobs:
       - uses: actions/checkout@v7
       - run: |
           .github/scripts/apt-install.sh gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib ninja-build
-      - run: git clone -q --depth 1 --branch 2.3.1 https://github.com/raspberrypi/pico-sdk.git ~/pico-sdk
+      - run: |
+          git clone -q --depth 1 --branch 2.3.1 https://github.com/raspberrypi/pico-sdk.git ~/pico-sdk
+          git -C ~/pico-sdk submodule update --init --depth 1 lib/mbedtls
       - name: Build
         run: |
           python3 tests/embedded/make_fixtures.py tests/embedded/pico
           PICO_SDK_PATH=~/pico-sdk cmake -S tests/embedded/pico -B pico-build -G Ninja -DPICO_BOARD=${{ matrix.board }} -DCMAKE_BUILD_TYPE=MinSizeRel
           cmake --build pico-build
-          arm-none-eabi-size pico-build/stdnet_tls_pico.elf | tee size.txt
+          arm-none-eabi-size pico-build/stdnet_tls_pico.elf pico-build/stdnet_tls_pico_mbedtls.elf | tee size.txt
       - name: Network backends (#5)
         # The W5500 echo server on SPI0 (every board) and, on the Pico W, the echo server over lwIP.
         run: |

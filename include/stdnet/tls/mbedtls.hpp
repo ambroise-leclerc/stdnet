@@ -93,7 +93,7 @@ inline const bool mbedtls_key_decryptor_registered = [] {
 }();
 
 struct mbedtls_ticket_keys {
-    std::mutex mutex;
+    store_mutex mutex; // no lock where the standard library has no threads (bare-metal newlib)
     mbedtls_ssl_ticket_context context;
     std::array<unsigned char, 32> binding{}; // the HMAC key that binds a ticket to its server_name (#49)
     bool ready = false;

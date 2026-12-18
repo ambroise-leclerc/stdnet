@@ -358,6 +358,15 @@ a received alert; there is no public accessor for either, hence the pinned line.
 6) is not supported yet.
 
 The SDKs' mbedTLS is in that range: ESP-IDF 5.4 and 5.5 ship 3.6.7, pico-sdk 2.3.1 ships 3.6.6.
+On pico-sdk, `tests/embedded/pico/` builds the engine's program (`stdnet_tls_pico_mbedtls`, the in-memory handshake of
+the built-in engine's program) on pico-sdk's mbedTLS with `mbedtls_config.h`: mbedTLS 3.6's defaults (TLS 1.3 and PSA
+included) without files, sockets, time or the platform's entropy (`MBEDTLS_ENTROPY_HARDWARE_ALT`, which pico-sdk
+implements with `pico_rand`). The engine catches its allocation failures, so that program is built with exceptions
+(`PICO_CXX_ENABLE_EXCEPTIONS`; the built-in engine's program still turns them off itself, 96 bytes larger for
+pico-sdk's `operator new`). On the RP2040 it is 392 KB of code and 34 KB of static RAM; its records (16 KiB each way
+per engine by default) and contexts are on the heap. On the RP2350, 374 KB and 34 KB. Built in CI (job `pico-sdk`), not
+run: QEMU has no RP2040 or RP2350. The engine no longer needs `std::mutex`: without threads (bare-metal newlib) its ticket
+keys are used without a lock, like the session cache.
 ESP-IDF's TLS 1.3 is off by default, and so are C++ exceptions, which the mbedTLS engine uses to report allocation failures: `tests/embedded/esp-idf/sdkconfig.defaults` turns both on (`CONFIG_MBEDTLS_SSL_PROTO_TLS1_3`, `CONFIG_COMPILER_CXX_EXCEPTIONS`).
 
 ## Identities by name and renewal
@@ -634,8 +643,8 @@ cleartext.
 * RSA and Ed25519 keys in the built-in engine (it verifies RSA-PSS since #51 but signs with ECDSA
   P-256 only), Ed25519 verification, and the decryption of encrypted keys without OpenSSL or
   mbedTLS. An asynchronous (sender-based) hardware signer.
-* Measurements of the mbedTLS engine on ESP32 and RP2040 hardware with ESP-IDF and pico-sdk, and
-  of the built-in engine on Xtensa.
+* Measurements on boards: both engines on ESP32, RP2040 and RP2350 hardware (so far the ESP32 runs
+  under QEMU, and the RP2040 and RP2350 programs are built, not run).
 * An external audit (prepared in [TLS-AUDIT.md](TLS-AUDIT.md), #55); side channels other than
   timing (power, electromagnetic, faults).
 
