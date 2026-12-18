@@ -75,7 +75,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get install -y ninja-build
+      - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y ninja-build
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++-18 -DSTDNET_BUILD_MODULE=ON
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure
@@ -86,7 +86,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get install -y valgrind ninja-build
+      - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y valgrind ninja-build
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++-18 -DSTDNET_BUILD_FUZZ=ON -DSTDNET_BUILD_EXAMPLES=OFF
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure -R tls
@@ -117,7 +117,7 @@ jobs:
       MBEDTLS_VERSION: ${{ matrix.mbedtls || '3.6.8' }}
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get install -y ninja-build
+      - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y ninja-build
       - name: Cache mbedTLS
         if: matrix.engine == 'mbedtls'
         id: mbedtls-cache
@@ -284,9 +284,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   esp-idf-net:
-    # The sockets backend on ESP32 (#6): the status page on lwIP sockets (embedded/examples/http_status_bsd.hpp),
-    # built for esp32 and esp32c3 (QEMU has no Wi-Fi: built, not run), and a probe of the hosted stdnet
-    # (poll backend, stdexec) built with the same toolchain, whose errors are the list of what breaks.
+    # The sockets of ESP32 (#6): the status page on lwIP sockets (embedded/examples/http_status_bsd.hpp),
+    # built for esp32 and esp32c3 (QEMU has no Wi-Fi: built, not run); then the same echo and timer over
+    # lwIP's loopback interface twice, run under Espressif's QEMU: with the hosted stdnet (poll backend,
+    # stdexec, a thread running the io_context) and with the embedded kernel, to compare their images.
     runs-on: ubuntu-24.04
     container: espressif/idf:release-v5.5
     timeout-minutes: 30
@@ -305,9 +306,7 @@ jobs:
           idf.py set-target ${{ matrix.target }}
           idf.py build
           idf.py size | tee size.txt
-      - name: Hosted stdnet probe
-        if: always()
-        continue-on-error: true
+      - name: Hosted stdnet and embedded kernel (build)
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
@@ -316,20 +315,43 @@ jobs:
           export STDEXEC_PATH=$(find /tmp/stdnet-cfg/_deps -maxdepth 1 -type d -name 'stdexec-src' | head -1)
           export STDNET_GEN=/tmp/stdnet-cfg/stdnet-config
           cd tests/embedded/esp-idf-hosted
-          idf.py set-target ${{ matrix.target }}
-          idf.py build 2>&1 | tee build.log
+          for route in hosted kernel; do
+            defaults="sdkconfig.defaults"
+            [ $route = kernel ] && defaults="sdkconfig.defaults;sdkconfig.kernel"
+            STDNET_ESP_ROUTE=$route idf.py -B build-$route -DIDF_TARGET=${{ matrix.target }} -DSDKCONFIG=build-$route/sdkconfig \
+              -DSDKCONFIG_DEFAULTS="$defaults" build
+            STDNET_ESP_ROUTE=$route idf.py -B build-$route -DSDKCONFIG=build-$route/sdkconfig size | tee size-$route.txt
+          done
+      - name: Hosted stdnet and embedded kernel (run under QEMU)
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          python3 "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
+          . "$IDF_PATH/export.sh"
+          if [ "${{ matrix.target }}" = esp32 ]; then qemu=qemu-system-xtensa; else qemu=qemu-system-riscv32; fi
+          cd tests/embedded/esp-idf-hosted
+          for route in hosted kernel; do
+            (cd build-$route && esptool.py --chip ${{ matrix.target }} merge_bin --fill-flash-size 4MB -o flash.bin @flash_args)
+            timeout 300 $qemu -nographic -no-reboot -machine ${{ matrix.target }} -drive file=build-$route/flash.bin,if=mtd,format=raw \
+              > uart-$route.log 2>&1 || true
+            tail -20 uart-$route.log
+            grep -q "^$route: ok" uart-$route.log
+          done
       - if: always()
         shell: bash
         run: |
           {
-            echo "### ESP-IDF ${{ matrix.target }}: sockets backend"
+            echo "### ESP-IDF ${{ matrix.target }}: sockets backend (status page, Wi-Fi)"
             echo '```'
             tail -8 tests/embedded/esp-idf-net/size.txt || true
             echo '```'
-            echo "### ESP-IDF ${{ matrix.target }}: hosted stdnet probe (errors)"
-            echo '```'
-            grep -E "error|Error" tests/embedded/esp-idf-hosted/build.log | head -20 || echo "no error"
-            echo '```'
+            for route in hosted kernel; do
+              echo "### ESP-IDF ${{ matrix.target }}: echo and timer over loopback, $route (QEMU)"
+              echo '```'
+              grep -E "^$route:" tests/embedded/esp-idf-hosted/uart-$route.log || true
+              sed -n '/Memory Type/,/Total image/p' tests/embedded/esp-idf-hosted/size-$route.txt || true
+              echo '```'
+            done
           } >> "$GITHUB_STEP_SUMMARY"
 
   pico-sdk:
