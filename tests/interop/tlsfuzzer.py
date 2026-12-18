@@ -101,7 +101,7 @@ def main():
     parser.add_argument("--tlsfuzzer", required=True, help="a tlsfuzzer checkout")
     parser.add_argument("--scripts", help="comma-separated subset of SCRIPTS")
     parser.add_argument("--long", action="store_true", help="every case of the sampled scripts (lengths: 16384 lengths)")
-    parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--timeout", type=int, help="seconds per script (default 900, 3600 for every length with --long)")
     parser.add_argument("--markdown")
     args = parser.parse_args()
     scripts = dict(SCRIPTS)
@@ -125,7 +125,7 @@ def main():
         for name, spec in scripts.items():
             command = [sys.executable, str(bootstrap), args.tlsfuzzer, str(Path(args.tlsfuzzer) / "scripts" / f"test-tls13-{name}.py"),
                        "-h", "127.0.0.1", "-p", str(port), *spec.get("args", [])]
-            timeout = spec.get("timeout", args.timeout)
+            timeout = args.timeout or spec.get("timeout", 900)
             try:
                 r = subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=args.tlsfuzzer)
                 output = r.stdout + r.stderr
