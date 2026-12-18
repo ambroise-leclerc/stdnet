@@ -3,7 +3,7 @@
 """tlsfuzzer's TLS 1.3 scripts against the built-in server (#53).
 
   tlsfuzzer.py --server build/tests/stdnet_tls_server --fixtures tests/fixtures/tls --tlsfuzzer DIR
-               [--scripts a,b,...] [--markdown FILE]
+               [--scripts a,b,...] [--markdown FILE] [--long] [--timeout SECONDS]
 
 Every script of SCRIPTS runs through tlsfuzzer_bootstrap.py (an ECDSA P-256 server: see there)
 against tests/tls_server.cpp with a session cache and an external PSK. A script passes when its
@@ -34,6 +34,7 @@ SCRIPTS = {
     "count-tickets": {"args": ["-t", "1"]},  # one ticket per handshake
     "connection-abort": {"expect": [(r"After NewSessionTicket", NO_MODES)]},
     "keyupdate": {},  # one KeyUpdate answers each request, at once (#53)
+    "lengths": {},  # application data of 1 to 16384 bytes, echoed (a sample of 1000; every length with --long)
     "no-unknown-groups": {"args": ["--groups", "x25519,secp256r1"]},  # the server's order of preference
     "session-resumption": {"expect": [(r"TLS 1\.2", TLS12), (r"PSK_ONLY", NO_MODES)]},
     "psk_dhe_ke": {"args": ["--psk", PSK_HEX, "--psk-iden", PSK_IDENTITY],
@@ -73,7 +74,6 @@ NOT_APPLICABLE = {
     "psk_ke": "psk_ke (a PSK without (EC)DHE) is refused: the engine requires psk_dhe_ke (forward secrecy)",
     "obsolete-curves": "expects illegal_parameter for obsolete groups in key_share; RFC 8446 §4.2.8 makes that check a MAY, "
                        "and the engine ignores them (or answers handshake_failure when nothing else is offered)",
-    "lengths": "runs for more than ten minutes; the nightly job runs it",
     "keyupdate-from-server": "needs a server that sends a KeyUpdate when an application request asks for one (GET "
                              "/keyupdate); the engine updates its keys when the peer asks or AES-GCM reaches its limit",
 }
@@ -100,13 +100,13 @@ def main():
     parser.add_argument("--fixtures", required=True)
     parser.add_argument("--tlsfuzzer", required=True, help="a tlsfuzzer checkout")
     parser.add_argument("--scripts", help="comma-separated subset of SCRIPTS")
-    parser.add_argument("--long", action="store_true", help="also the long scripts (lengths)")
+    parser.add_argument("--long", action="store_true", help="every case of the sampled scripts (lengths: 16384 lengths)")
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--markdown")
     args = parser.parse_args()
     scripts = dict(SCRIPTS)
     if args.long:
-        scripts["lengths"] = {}
+        scripts["lengths"] = {"args": ["-n", "0"], "timeout": 3600}
     if args.scripts:
         scripts = {k: scripts[k] for k in args.scripts.split(",")}
     fixtures = Path(args.fixtures).resolve()
@@ -125,11 +125,14 @@ def main():
         for name, spec in scripts.items():
             command = [sys.executable, str(bootstrap), args.tlsfuzzer, str(Path(args.tlsfuzzer) / "scripts" / f"test-tls13-{name}.py"),
                        "-h", "127.0.0.1", "-p", str(port), *spec.get("args", [])]
+            timeout = spec.get("timeout", args.timeout)
             try:
-                r = subprocess.run(command, capture_output=True, text=True, timeout=args.timeout, cwd=args.tlsfuzzer)
+                r = subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=args.tlsfuzzer)
                 output = r.stdout + r.stderr
             except subprocess.TimeoutExpired:
-                report.append(f"| {name} | – | – | **timeout** |")
+                report.append(f"| {name} | – | – | **timeout** after {timeout} s |")
+                print(report[-1], flush=True)
+                print(f"  unexpected failure in {name}: no result within {timeout} s", file=sys.stderr)
                 unexpected_total += 1
                 continue
             passed = re.search(r"^PASS: (\d+)", output, re.M)

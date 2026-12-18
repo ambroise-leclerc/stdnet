@@ -6,8 +6,10 @@
 // tickets: a session cache (resumption tickets, #46); psk=: an external PSK (#46). Both serve
 // tlsfuzzer's resumption and PSK scripts (#53).
 // Prints the port, then serves on four threads until standard input closes. GET / answers a short body, GET /big
-// one MiB, POST answers the number of body bytes received. Connection failures are written to
-// standard error as "connection: <message>".
+// one MiB, POST answers the number of body bytes received. A connection whose first bytes cannot begin
+// an HTTP request is an echo: what each receive returns is sent back (tlsfuzzer's lengths script expects
+// its data back, as from openssl s_server -rev). Connection failures are written to standard error as
+// "connection: <message>".
 #include <charconv>
 #include <coroutine>
 #include <cstdio>
@@ -29,16 +31,31 @@ using net::ip::tcp;
 
 namespace {
 
+// Whether `data`, the first bytes of a connection, can still begin a request of one of the methods served.
+inline bool may_be_http(std::string_view data) {
+    for (std::string_view method : {"GET ", "POST ", "HEAD "})
+        if (method.starts_with(data.substr(0, method.size())) && (data.size() < method.size() || data.starts_with(method))) return true;
+    return false;
+}
+
 template <class Stream>
 ex::task<void> serve_http(Stream& stream) {
     std::string request;
     char buf[16384];
-    for (;;) {
+    for (bool first = true;; first = false) {
         std::size_t head_end;
         while ((head_end = request.find("\r\n\r\n")) == std::string::npos) {
             std::size_t n = co_await net::async_receive(stream, net::buffer(buf));
             if (n == 0) co_return;
             request.append(buf, n);
+            if (first && !may_be_http(request)) { // an echo, to the end of the stream
+                co_await net::async_send(stream, net::buffer(std::string_view(request)));
+                for (;;) {
+                    n = co_await net::async_receive(stream, net::buffer(buf));
+                    if (n == 0) co_return;
+                    co_await net::async_send(stream, net::buffer(buf, n));
+                }
+            }
         }
         head_end += 4;
         std::size_t length = 0;

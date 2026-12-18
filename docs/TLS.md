@@ -689,6 +689,10 @@ are listed as not applicable with their reason. Running them found and fixed (#5
 Two deliberate differences remain, documented with the scripts: a client that lists no
 `psk_key_exchange_modes` the engine supports (psk_dhe_ke) gets no NewSessionTicket (RFC 8446
 §4.2.9: it could not use it), and repeated change_cipher_spec records are dropped (see above).
+The `lengths` script sends application data of every length from 1 to 16384 bytes and expects it
+back: the test server echoes a connection whose first bytes cannot begin an HTTP request, as
+`openssl s_server -rev` does. Each run takes a random sample of 1000 lengths; the nightly run
+(`--long`) takes all of them.
 
 **Public servers** (`public_servers.py`, nightly). The built-in client, accepting any chain
 through its trust-verification sender (the built-in engine has no Web PKI), against twenty public
