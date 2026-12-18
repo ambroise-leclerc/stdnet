@@ -202,6 +202,7 @@ template <class Stream, std::uint16_t Capacity = 1024>
 class connection {
 public:
     static_assert(Capacity >= 128, "room for control frames and a request line");
+    static_assert(Capacity <= 0xffff - 14, "the received bytes (a frame header and a message) are counted on 16 bits");
     explicit connection(Stream s, std::string_view protocol = {}) noexcept : stream_(s), protocol_(protocol) {}
     connection(const connection&) = delete;
 
@@ -272,15 +273,15 @@ class op : waiter {
     struct received_r {
         op* self;
         void set_value(std::uint16_t n) noexcept { self->on_received(n); }
-        void set_error(errc e) noexcept { self->c_->rx_ = false, self->wake(), self->finish_error(e); }
-        void set_stopped() noexcept { self->c_->rx_ = false, self->wake(), self->finish_stopped(); }
+        void set_error(errc e) noexcept { self->release_rx(), self->finish_error(e); }
+        void set_stopped() noexcept { self->release_rx(), self->finish_stopped(); }
         stop_token get_stop_token() const noexcept { return stdnet::embedded::get_stop_token(self->r_); }
     };
     struct sent_r {
         op* self;
         void set_value(std::uint16_t n) noexcept { self->on_sent(n); }
-        void set_error(errc e) noexcept { self->c_->tx_ = false, self->wake(), self->finish_error(e); }
-        void set_stopped() noexcept { self->c_->tx_ = false, self->wake(), self->finish_stopped(); }
+        void set_error(errc e) noexcept { self->release_tx(), self->finish_error(e); }
+        void set_stopped() noexcept { self->release_tx(), self->finish_stopped(); }
         stop_token get_stop_token() const noexcept { return stdnet::embedded::get_stop_token(self->r_); }
     };
     struct closed_r {
@@ -428,8 +429,7 @@ private:
         }
         while (piece_ != 2 && pieces_[piece_].len == written_) ++piece_, written_ = 0;
         if (piece_ == 2) {
-            c.tx_ = holding_tx_ = false;
-            wake();
+            release_tx();
             if (mode_ == mode::upgrade) c.open_ = true;
             if (mode_ == mode::upgrade || mode_ == mode::write) return finish(result::value);
             count_ = len_;
@@ -484,11 +484,7 @@ private:
             if (c.rx_) return wait();
             c.rx_ = holding_rx_ = true;
         }
-        if (c.in_len_ == sizeof c.in_) { // a request or a frame header larger than the buffer
-            c.rx_ = holding_rx_ = false;
-            wake();
-            return finish_error(errc::message_size);
-        }
+        if (c.in_len_ == sizeof c.in_) return finish_error(errc::message_size); // a request larger than the buffer
         auto& o = rx_op_.emplace([&] {
             return stdnet::embedded::connect(c.stream_.receive(c.in_ + c.in_len_, static_cast<std::uint16_t>(sizeof c.in_ - c.in_len_)),
                                              received_r{this});
@@ -499,8 +495,7 @@ private:
     void on_received(std::uint16_t n) noexcept {
         auto& c = *c_;
         if (n == 0) { // the end of the stream
-            c.rx_ = holding_rx_ = false;
-            wake();
+            release_rx();
             c.closing_ = true;
             if (mode_ == mode::receive) {
                 c.ended_ = true;
@@ -630,9 +625,8 @@ private:
             written_ = 0;
         }
         if (written_ == control_len_) {
-            c.tx_ = holding_tx_ = false;
             control_pending_ = false;
-            wake();
+            release_tx();
             again_ = true;
             return;
         }
@@ -714,14 +708,23 @@ private:
         result_ = r;
         if (!running_) deliver();
     }
+    // Each turn is given back once, then the waiting operations run again.
+    void release_tx() noexcept {
+        if (!holding_tx_) return;
+        holding_tx_ = false;
+        c_->tx_ = false;
+        wake();
+    }
+    void release_rx() noexcept {
+        if (!holding_rx_) return;
+        holding_rx_ = false;
+        c_->rx_ = false;
+        wake();
+    }
     void deliver() noexcept {
         unlink();
-        if (holding_tx_ || holding_rx_) { // stopped or failed during a transfer: give the turns back
-            if (holding_tx_) c_->tx_ = false;
-            if (holding_rx_) c_->rx_ = false;
-            holding_tx_ = holding_rx_ = false;
-            wake();
-        }
+        release_tx(); // completed while holding a turn (a receive, a failure): give it back
+        release_rx();
         switch (result_) {
         case result::value:
             if constexpr (std::is_void_v<V>) r_.set_value();
