@@ -18,7 +18,8 @@
 namespace stdnet::embedded {
 
 enum class errc : std::uint8_t {
-    operation_canceled = 1, connection_reset, no_buffer_space, not_supported, timed_out, connection_refused, message_size, host_not_found
+    operation_canceled = 1, connection_reset, no_buffer_space, not_supported, timed_out, connection_refused, message_size, host_not_found,
+    tls_failure // the TLS engine failed or the peer sent an alert (embedded/include/stdnet_embedded/tls.hpp)
 };
 
 // Single-threaded stop token: request_stop() may be called from an interrupt handler.
