@@ -75,7 +75,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get install -y ninja-build
+      - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y ninja-build
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++-18 -DSTDNET_BUILD_MODULE=ON
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure
@@ -86,7 +86,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get install -y valgrind ninja-build
+      - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y valgrind ninja-build
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++-18 -DSTDNET_BUILD_FUZZ=ON -DSTDNET_BUILD_EXAMPLES=OFF
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure -R tls
@@ -117,7 +117,7 @@ jobs:
       MBEDTLS_VERSION: ${{ matrix.mbedtls || '3.6.8' }}
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get install -y ninja-build
+      - run: for i in 1 2 3; do sudo timeout 120 apt-get update && break; done && sudo apt-get install -y ninja-build
       - name: Cache mbedTLS
         if: matrix.engine == 'mbedtls'
         id: mbedtls-cache
